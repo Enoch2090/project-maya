@@ -1,0 +1,27 @@
+check type=14 byte_mismatch=0 max_abs=0 max_value=0.00071156 nonzero=16384
+repeat_check type=14 mismatch=0
+controlled type=14 mode=moe_full med_ms=2.119749 min_ms=2.114080 Gval_s=63.318 weight_MB=110.100480 std_ms=0.0019400448701369353
+repeat_check type=14 mismatch=0
+controlled type=14 mode=dense_full med_ms=0.543474 min_ms=0.536823 Gval_s=246.962 weight_MB=110.100480 std_ms=0.003419945537461049
+repeat_check type=14 mismatch=0
+controlled type=14 mode=dense_full med_ms=0.544594 min_ms=0.533943 Gval_s=246.455 weight_MB=110.100480 std_ms=0.00516120634694521
+repeat_check type=14 mismatch=0
+controlled type=14 mode=moe_full med_ms=2.116046 min_ms=2.114469 Gval_s=63.429 weight_MB=110.100480 std_ms=0.0023435574855358867
+repeat_check type=14 mismatch=0
+controlled type=14 mode=dense_dot med_ms=0.479954 min_ms=0.471703 Gval_s=279.647 weight_MB=110.100480 std_ms=0.003805756694004335
+repeat_check type=14 mismatch=0
+controlled type=14 mode=post_only med_ms=0.139657 min_ms=0.128800 Gval_s=0.000 weight_MB=110.100480 std_ms=0.0030893040660002024
+check type=21 byte_mismatch=0 max_abs=0 max_value=0.000696421 nonzero=16384
+repeat_check type=21 mismatch=0
+controlled type=21 mode=moe_full med_ms=0.620114 min_ms=0.616686 Gval_s=216.440 weight_MB=57.671680 std_ms=0.0028256372367986477
+repeat_check type=21 mismatch=0
+controlled type=21 mode=dense_full med_ms=0.823657 min_ms=0.800891 Gval_s=162.953 weight_MB=57.671680 std_ms=0.008576644671839823
+repeat_check type=21 mismatch=0
+controlled type=21 mode=dense_full med_ms=0.823429 min_ms=0.804343 Gval_s=162.999 weight_MB=57.671680 std_ms=0.008785464750430499
+repeat_check type=21 mismatch=0
+controlled type=21 mode=moe_full med_ms=0.620503 min_ms=0.616320 Gval_s=216.305 weight_MB=57.671680 std_ms=0.0025987060857585623
+repeat_check type=21 mismatch=0
+controlled type=21 mode=dense_dot med_ms=0.761280 min_ms=0.739863 Gval_s=176.305 weight_MB=57.671680 std_ms=0.01048586201638342
+repeat_check type=21 mismatch=0
+controlled type=21 mode=post_only med_ms=0.137989 min_ms=0.126171 Gval_s=0.000 weight_MB=57.671680 std_ms=0.004181121400830515
+launch_errors=0

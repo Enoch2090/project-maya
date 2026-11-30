@@ -1,0 +1,34 @@
+{
+  "gpu_budget_bytes": {
+    "1": 67108864,
+    "2": 67108864
+  },
+  "metadata_bytes_per_slot": 32,
+  "admit_after_accesses": 4,
+  "layers": {
+    "3": {
+      "gpu": 1,
+      "experts": 16,
+      "blocks": 65536,
+      "alignment": 256,
+      "cost_ms": {
+        "compressed_compute": 0.150628582,
+        "expanded_compute": 0.08712000025,
+        "gpu_expand": 0.2034628615,
+        "h2d_compressed": 0.7092913985
+      }
+    },
+    "4": {
+      "gpu": 2,
+      "experts": 16,
+      "blocks": 65536,
+      "alignment": 256,
+      "cost_ms": {
+        "compressed_compute": 0.150628582,
+        "expanded_compute": 0.08712000025,
+        "gpu_expand": 0.2034628615,
+        "h2d_compressed": 0.7092913985
+      }
+    }
+  }
+}

@@ -1,0 +1,49 @@
+{
+  "source": "/root/autodl-tmp/models/Maya-L/GLM-5.3-Flash-Maya-L-IQ3_S-00001-of-00004.gguf",
+  "tensors": [
+    {
+      "name": "blk.3.ffn_gate_exps.weight",
+      "shape": [
+        4096,
+        2048,
+        288
+      ],
+      "type": "IQ3_S",
+      "data_offset": 3538028960,
+      "expert_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sha256": "028c5acf4cdfffdcee413401eeceffa6953eeb748d7b3c1f61c93aac953f6375"
+    },
+    {
+      "name": "blk.3.ffn_up_exps.weight",
+      "shape": [
+        4096,
+        2048,
+        288
+      ],
+      "type": "IQ3_S",
+      "data_offset": 4587735456,
+      "expert_ids": [
+        0,
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7
+      ],
+      "sha256": "d34575c0c503f8038466e464a0bf56e9cf882cdf3e3a0612e89ab3a52d6452f3"
+    }
+  ],
+  "real_bytes": 57671680,
+  "real_sha256": "2139a4d735066affc125043625d31628027aebf87026b4a1705a80d0cdc95afe"
+}

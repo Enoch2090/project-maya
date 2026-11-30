@@ -1,0 +1,5 @@
+# build products and large test data
+*.o *.bin *.mudmp
+*/controlled */dsa_dig */shared_test */random_test
+*/maya-r63 */mv_shape_bench */expand8 */replica */bisect */verify_exp
+*.log

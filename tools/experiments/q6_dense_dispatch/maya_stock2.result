@@ -1,0 +1,13 @@
+--- off (env=0) rc=0
+calib: experts the CPU takes 0 1 1 2 3 3 4 5 5
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+--- on (env=1) rc=0
+calib: experts the CPU takes 0 1 1 2 3 3 4 5 5
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+--- on2 (env=1) rc=0
+calib: experts the CPU takes 0 1 1 2 3 3 4 5 5
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+--- off2 (env=0) rc=0
+calib: experts the CPU takes 0 1 1 2 3 3 4 5 5
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+STOCK2_DONE

@@ -1,0 +1,452 @@
+diff --git a/include/strata/kernels/glm_fast.hpp b/include/strata/kernels/glm_fast.hpp
+index 9188c32..add34fd 100644
+--- a/include/strata/kernels/glm_fast.hpp
++++ b/include/strata/kernels/glm_fast.hpp
+@@ -111,6 +111,14 @@ void stage_ledger_wget(int device,
+                                   uint64_t passes, int64_t n_in, int64_t n_out),
+                        void* ctx, uint64_t* tokens);
+ 
++/// The launch-timed type table (R51): cb once a type - its own launches' ms and bytes, plus the bytes it read inside
++/// launches that served another type too.  type -1: those "mixed" launches, their time and bytes as one.
++void stage_ledger_tget(int device,
++                       void (*cb)(void* ctx, int type, double ms, double bytes, double fused, uint64_t launches),
++                       void* ctx);
++/// The type chain starts over (the prompt's launches are not the per-token work the table is about).
++void stage_ledger_treset_all();
++
+ /// The device's totals: cb once a (stage, type, columns) triple.
+ void stage_ledger_get(int device,
+                       void (*cb)(void* ctx, const char* stage, int type, int ncol, uint64_t jobs, double bytes,
+diff --git a/src/core/glm_fast_path.cu b/src/core/glm_fast_path.cu
+index e3028dc..d056294 100644
+--- a/src/core/glm_fast_path.cu
++++ b/src/core/glm_fast_path.cu
+@@ -4914,6 +4914,71 @@ void Glm5Model::fast_destroy() {
+             }
+         }
+     }
++    // R51: the same formats, each timed by its OWN launches (a device event right after each launch), so the GB/s
++    // is that format's.  A stage's ms is one interval over every type it read and cannot be divided by bytes; this
++    // table is the one that can.
++    if (gf::stage_ledger_on()) {
++        struct TRow {
++            int type = 0;
++            double ms = 0, bytes = 0, fused = 0;
++            uint64_t launches = 0;
++        };
++        std::vector<TRow> trows;
++        gf::stage_ledger_tget(
++            dev_,
++            [](void* c, int type, double ms, double bytes, double fused, uint64_t l) {
++                TRow r;
++                r.type = type;
++                r.ms = ms;
++                r.bytes = bytes;
++                r.fused = fused;
++                r.launches = l;
++                static_cast<std::vector<TRow>*>(c)->push_back(r);
++            },
++            &trows);
++        const auto tname = [](int t) -> const char* {
++            switch (t) {
++                case 21: return "IQ3_S";
++                case 23: return "IQ4_XS";
++                case 13: return "Q5_K";
++                case 14: return "Q6_K";
++                case 12: return "Q4_K";
++                case 8: return "Q8_0";
++                case 30: return "BF16";
++                case 16: return "IQ2_XXS";
++                case 18: return "IQ3_XXS";
++                case 22: return "IQ2_S";
++                case 1: return "F16";
++                case -1: return "mixed";
++                default: return "?";
++            }
++        };
++        // (only the part that runs the decode loop carries the count; the others print totals)
++        const double npos = (double) std::max<uint64_t>(1, spec_steps_);
++        const bool known = spec_steps_ > 0;
++        std::sort(trows.begin(), trows.end(), [](const TRow& a, const TRow& b) { return a.bytes > b.bytes; });
++        double tby = 0.0, tbm = 0.0;
++        for (const auto& r : trows) {
++            tby += r.bytes;
++            tbm += r.ms;
++        }
++        std::fprintf(stderr,
++                     "glm fast gemv type ledger CUDA%d (%llu positions%s, %.1f MB of weight rows, %.1f ms, %.1f "
++                     "GB/s): each type by its own launches' device events\n",
++                     dev_, (unsigned long long) spec_steps_, known ? "" : " not known on this part", tby / 1e6, tbm,
++                     tbm > 0.0 ? tby / tbm / 1e6 : 0.0);
++        for (const auto& r : trows) {
++            std::string extra;
++            if (r.type == -1) extra = "  (one launch, two formats: not divided)";
++            else if (r.fused > 1.0)
++                extra = "  (+" + std::to_string((long long) (r.fused / 1e6)) +
++                        " MB read inside a launch that served another type too)";
++            std::fprintf(stderr,
++                         "  type %-3d (%-7s) %8.3f ms/token %8.1f MB/token  %6.1f GB/s  launches=%-7.2f%s\n", r.type,
++                         tname(r.type), r.ms / npos, r.bytes / npos / 1e6, r.ms > 0.0 ? r.bytes / r.ms / 1e6 : 0.0,
++                         (double) r.launches / npos, extra.c_str());
++        }
++    }
+     for (auto e : F->pev) cudaEventDestroy(e);
+     if (snap_pool_) {
+         cudaFree(snap_pool_);
+@@ -7904,6 +7969,9 @@ bool Glm5Model::spec_kda_copy(bool restore, int slot) {
+ 
+ // the head half's layers for (p, token); the residual rows go to hop slot p & 1 (spec_ev_hop_ marks them)
+ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
++    // R51: the type ledger counts from the first decode position (the prompt's launches are not its subject)
++    static std::atomic<bool> led_started{false};
++    if (gf::stage_ledger_on() && !led_started.exchange(true)) gf::stage_ledger_treset_all();
+     FastState* F = fast_;
+     const Glm5Geometry& g = g_;
+     cudaSetDevice(dev_);
+diff --git a/src/kernels/cuda/glm_fast.cu b/src/kernels/cuda/glm_fast.cu
+index d9fa8a3..7a88a8d 100644
+--- a/src/kernels/cuda/glm_fast.cu
++++ b/src/kernels/cuda/glm_fast.cu
+@@ -5893,6 +5893,36 @@ struct WindowLedger {
+     uint64_t tokens = 0;                      // window tokens this device enqueued
+ };
+ std::map<int, WindowLedger> g_wled;           // device -> totals (guarded by g_led_mu)
++// MAYA_GLM_R63_STAGE, the type side (R51): a stage's ms is ONE interval covering every type it read, so the stage
++// table says how many bytes of a format went by but not how fast that format is.  This ledger times each GEMV
++// LAUNCH instead: a device event right after the launch on the caller's stream, and one with no type at the start of
++// every mv()/moe call, so the interval ending at an event is that one launch's own time and its bytes are the same
++// launch's rows.  A launch that serves two types at once (the MoE gate/up's fused shared-expert down on the dispatch
++// that fuses it, a dense batch of BF16 beside Q6_K) is one time for two formats: counted as "mixed", never divided.
++// The ring, not a per-token sum: decode's current enqueue path never reaches the profiler's collect(), so nothing is
++// committed per token - the oldest event's interval is read when its slot comes round again (a few tokens later, by
++// which time the stream has certainly passed it) and the rest at the report.
++constexpr size_t kTypeRing = 4096;
++struct LedgerLaunch {
++    int type = 0;      // 0: a start marker (the interval ending here is no launch's); else a type (mixed: the 1st)
++    int mixed = 0;     // 1: two types at once (type/bytes and type2/bytes2); 2: several, bytes only
++    int type2 = 0;
++    double bytes = 0, bytes2 = 0;
++};
++struct TypeTotal {
++    double ms = 0, bytes = 0;   // this type's own launches
++    double fused = 0;           // its bytes inside a launch that also served another type (no time of their own)
++    uint64_t launches = 0;
++};
++struct TypeRing {
++    cudaEvent_t ev[kTypeRing] = {};
++    LedgerLaunch what[kTypeRing];
++    size_t head = 0;                       // events recorded since the decode started
++    std::map<int, TypeTotal> ty;
++    TypeTotal mix;
++};
++std::mutex g_tr_mu;
++std::map<int, TypeRing> g_tr;              // device -> its ring and totals (guarded by g_tr_mu)
+ }  // namespace
+ 
+ bool stage_ledger_on() {
+@@ -5900,6 +5930,127 @@ bool stage_ledger_on() {
+     return on;
+ }
+ 
++namespace {
++// credit the interval [ev[a], ev[b]] to the launch recorded at b
++void ledger_read(TypeRing& R, size_t a, size_t b) {
++    const LedgerLaunch& w = R.what[b];
++    if (w.type == 0 && w.mixed == 0) return;   // a start marker: what ran before it is no launch's
++    float ms = 0.0f;
++    if (cudaEventElapsedTime(&ms, R.ev[a], R.ev[b]) != cudaSuccess) {
++        cudaGetLastError();   // (the event is not complete yet: one interval lost, not the run)
++        return;
++    }
++    if (w.mixed != 0) {
++        R.mix.ms += (double) ms;
++        R.mix.bytes += w.bytes + w.bytes2;
++        ++R.mix.launches;
++        if (w.type > 0) R.ty[w.type].fused += w.bytes;
++        if (w.type2 > 0) R.ty[w.type2].fused += w.bytes2;
++    } else {
++        TypeTotal& v = R.ty[w.type];
++        v.ms += (double) ms;
++        v.bytes += w.bytes;
++        ++v.launches;
++    }
++}
++
++void ledger_ev(int dev, cudaStream_t s, const LedgerLaunch& w) {
++    std::lock_guard<std::mutex> lk(g_tr_mu);
++    TypeRing& R = g_tr[dev];
++    const size_t i = R.head % kTypeRing;
++    // this slot is about to be overwritten: the interval that started in it ended at the next slot's event (kTypeRing
++    // events back, tens of milliseconds of stream work - it has long completed)
++    if (R.head >= kTypeRing) ledger_read(R, i, (i + 1) % kTypeRing);
++    if (R.ev[i] == nullptr) cudaEventCreate(&R.ev[i]);
++    cudaEventRecord(R.ev[i], s);
++    R.what[i] = w;
++    ++R.head;
++}
++}  // namespace
++
++void stage_ledger_tbegin(cudaStream_t s) {
++    if (!stage_ledger_on()) return;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) return;
++    ledger_ev(dev, s, LedgerLaunch{});
++}
++
++void stage_ledger_tev(cudaStream_t s, int type, double bytes) {
++    if (!stage_ledger_on() || type == 0) return;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) return;
++    LedgerLaunch w;
++    w.type = type;
++    w.bytes = bytes;
++    ledger_ev(dev, s, w);
++}
++
++// one launch, two types (t2 > 0: both named and counted; t2 == 0: several types, bytes only)
++void stage_ledger_tevm(cudaStream_t s, int t1, double b1, int t2, double b2) {
++    if (!stage_ledger_on()) return;
++    int dev = 0;
++    if (cudaGetDevice(&dev) != cudaSuccess) return;
++    LedgerLaunch w;
++    w.type = t1 > 0 ? t1 : 0;
++    w.mixed = t2 > 0 ? 1 : 2;
++    w.type2 = t2;
++    w.bytes = b1;
++    w.bytes2 = b2;
++    ledger_ev(dev, s, w);
++}
++
++// a set of MvJob's launched in one go (skip: the ones already counted): one type -> its own time, more -> mixed
++void stage_ledger_tjobs(cudaStream_t s, const MvJob* jobs, int n, const bool* skip) {
++    if (!stage_ledger_on()) return;
++    int t1 = 0, t2 = 0, nth = 0;
++    double b1 = 0.0, b2 = 0.0, all = 0.0;
++    for (int i = 0; i < n; ++i) {
++        if (skip != nullptr && skip[i]) continue;
++        const double by = (double) row_bytes(jobs[i].type, jobs[i].n_in) * (double) jobs[i].n_out;
++        if (by == 0.0) continue;
++        all += by;
++        if (t1 == 0) {
++            t1 = jobs[i].type;
++            b1 = by;
++        } else if (jobs[i].type == t1) {
++            b1 += by;
++        } else {
++            t2 = jobs[i].type;
++            b2 += by;
++            ++nth;
++        }
++    }
++    if (all == 0.0) return;
++    if (t2 != 0 && nth == 1) stage_ledger_tevm(s, t1, b1, t2, b2);
++    else if (t2 != 0) stage_ledger_tevm(s, 0, all, 0, 0.0);
++    else stage_ledger_tev(s, t1, all);
++}
++
++void stage_ledger_treset_all() {
++    if (!stage_ledger_on()) return;
++    std::lock_guard<std::mutex> lk(g_tr_mu);
++    for (auto& kv : g_tr) {
++        kv.second.head = 0;
++        kv.second.ty.clear();
++        kv.second.mix = TypeTotal{};
++    }
++}
++
++void stage_ledger_tget(int device,
++                       void (*cb)(void* ctx, int type, double ms, double bytes, double fused, uint64_t launches),
++                       void* ctx) {
++    if (!stage_ledger_on()) return;
++    std::lock_guard<std::mutex> lk(g_tr_mu);
++    auto it = g_tr.find(device);
++    if (it == g_tr.end()) return;
++    TypeRing& R = it->second;
++    // the intervals the ring has not come round to yet: read now, after the run's last stream sync
++    const size_t first = R.head >= kTypeRing ? R.head - kTypeRing : 0;
++    for (size_t k = first; k + 1 < R.head; ++k) ledger_read(R, k % kTypeRing, (k + 1) % kTypeRing);
++    for (const auto& kv : R.ty) cb(ctx, kv.first, kv.second.ms, kv.second.bytes, kv.second.fused, kv.second.launches);
++    if (R.mix.launches > 0) cb(ctx, -1, R.mix.ms, R.mix.bytes, 0.0, R.mix.launches);
++}
++
+ void stage_ledger_note(int type, int ncol, int64_t n_in, int64_t n_out, uint64_t jobs) {
+     if (!stage_ledger_on() || jobs == 0 || n_out <= 0) return;
+     const size_t rb = row_bytes(type, n_in);
+@@ -6290,6 +6441,7 @@ static bool mv_inputs_ok(const MvJob* jobs, int n, const char* who) {
+ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+     if (n <= 0 || n > kMaxMvJobs) return false;
+     note_jobs(jobs, n);
++    stage_ledger_tbegin(s);
+     for (int i = 0; i < n; ++i)
+         if (jobs[i].ncol < 1 || jobs[i].ncol > kMaxMvCols) {
+             std::fprintf(stderr, "glm_fast mv: %d columns (1..%d)\n", jobs[i].ncol, kMaxMvCols);
+@@ -6307,6 +6459,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+     static const bool typed = getenv("MAYA_GLM_MV_GENERIC") == nullptr;
+     constexpr int kTyped[] = {14, 8, 12, 13};
+     bool done[kMaxMvJobs] = {};
++    bool led_done[kMaxMvJobs] = {};   // R51: the jobs a launch event already covers
+     ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves
+     // EXL3 weights (w: an exl3::Mat): their own kernels, F32 input when the job has it, else the q8_1 - a job of
+     // several columns (a verify window's tokens) as one EXL3 job a column
+@@ -6314,7 +6467,10 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+     {
+         bool all = true;
+         for (int i = 0; i < n; ++i) all = all && done[i];
+-        if (all) return true;
++        if (all) {
++            stage_ledger_tjobs(s, jobs, n, nullptr);   // (the ext's own launches: one event over them)
++            return true;
++        }
+     }
+ #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
+     // (one-column batches only: a verify window's several-column jobs go to the tiled kernels below)
+@@ -6322,6 +6478,19 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+     for (int i = 0; i < n; ++i) one_col = one_col && jobs[i].ncol == 1;
+     if (typed && one_col) {
+         mv_rdna(jobs, n, 1, done, s);
++        {   // R51: mv_rdna's own launch - BF16 and Q6_K go out in it together
++            MvBatch lb{};
++            int lm = 0;
++            for (int i = 0; i < n; ++i)
++                if (done[i] && !led_done[i] && (jobs[i].type == kTypeBF16 || jobs[i].type == 14)) {
++                    lb.j[lm++] = jobs[i];
++                    led_done[i] = true;
++                }
++            if (lm > 0) {
++                lb.n = lm;
++                stage_ledger_tjobs(s, lb.j, lb.n, nullptr);
++            }
++        }
+     } else if (typed && mv_rdna_device()) {
+         // a verify window's several-column jobs whose columns sit one after another (mv_nt's layout): the RDNA3 kernel
+         // takes them as NT activations, each column bit for bit its one-column result - the token path's on the APUs
+@@ -6485,6 +6654,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+                     acc += (jobs[i].n_out + per - 1) / per;
+                     b.blk_end[m++] = acc;
+                     done[i] = true;
++                    led_done[i] = true;   // R51: this launch, this type
+                 }
+             if (m == 0) continue;
+             b.n = m;
+@@ -6501,6 +6671,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+                 case 12: mv_kernel_t<12><<<acc, 256, 0, s>>>(b); break;
+                 case 13: mv_kernel_t<13><<<acc, 256, 0, s>>>(b); break;
+             }
++            stage_ledger_tjobs(s, b.j, b.n, nullptr);   // R51: this launch's own interval
+         }
+     }
+     MvBatch b{};
+@@ -6516,6 +6687,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
+         b.n = m;
+         mv_kernel<<<acc, 256, 0, s>>>(b);
+     }
++    stage_ledger_tjobs(s, jobs, n, led_done);   // whatever those launches did not carry
+     launch_check("mv");
+     return true;
+ }
+@@ -6574,6 +6746,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
+     static const bool typed = getenv("MAYA_GLM_MV_GENERIC") == nullptr;
+     bool done[kMaxMvJobs] = {};
+     if (!exl3_jobs(jobs, n, nt, done, s)) return false;   // (EXL3: one EXL3 job an activation)
++    stage_ledger_tbegin(s);
+     if (nt > 8) {
+         // more activations than the kernels take (a verify window's rows, MAYA_GLM_MULTI_MTP): the rest in groups of
+         // 8 - each activation's output is mv()'s for it alone either way (the EXL3 jobs above took all nt at once)
+@@ -6614,6 +6787,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
+                 default: mv_nt_launch<8>(part, n, typed, pd, s); break;
+             }
+         }
++        stage_ledger_tjobs(s, jobs, n, nullptr);
+         launch_check("mv_nt");
+         return true;
+     }
+@@ -6629,6 +6803,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
+         case 7: mv_nt_launch<7>(jobs, n, typed, done, s); break;
+         default: mv_nt_launch<8>(jobs, n, typed, done, s); break;
+     }
++    stage_ledger_tjobs(s, jobs, n, nullptr);
+     launch_check("mv_nt");
+     return true;
+ }
+@@ -7718,9 +7893,22 @@ void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit,
+             d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
+             (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
+     }
++    {   // R51: this template's own launches - the gate/up grid, then the shared expert's down in its own tail
++        const double gu_b = (double) row_bytes(T, n_embd) * 2.0 * (double) n_ff * (double) std::max(0, k);
++        if constexpr (SPLIT) {
++            stage_ledger_tev(s, T, gu_b);
++        } else if (shared) {
++            stage_ledger_tevm(s, T, gu_b, sh_type, (double) row_bytes(sh_type, n_ff_sh) * (double) n_embd);
++        } else {
++            stage_ledger_tev(s, T, gu_b);
++        }
++    }
+     if constexpr (SPLIT) {
+-        if (shared) rdna_shared_down_kernel<<<(n_embd + 7) / 8, 256, 0, s>>>(
+-            (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
++        if (shared) {
++            rdna_shared_down_kernel<<<(n_embd + 7) / 8, 256, 0, s>>>(
++                (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
++            stage_ledger_tev(s, sh_type, (double) row_bytes(sh_type, n_ff_sh) * (double) n_embd);
++        }
+     }
+ }
+ template<int T, int NR, bool GLOBAL = false, bool LUT = true, bool DIRECT = false, bool WIDE = false>
+@@ -7739,6 +7927,7 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
+     // the ledger: the routed experts' gate and up rows (the shared down, when fused here, its own)
+     stage_ledger_note(gu_type, 1, n_embd, 2 * n_ff, (uint64_t) std::max(0, k));
+     if (sh_down != nullptr && sh_out != nullptr) stage_ledger_note(sh_type, 1, n_ff_sh, n_embd, 1);
++    stage_ledger_tbegin(s);
+ #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
+     // R1: types 21 (IQ3_S) and 23 (IQ4_XS) join the tuned dispatch.  Every piece the tuned kernel needs is already
+     // there for 21 - TabWords<21> (the iq3s_grid codebook in shared memory, 512 words), dw_rdna<21> (which is dw<21>,
+@@ -7839,6 +8028,11 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
+             g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+             return;
+     }
++    {   // R51: the legacy dispatch fuses the shared expert's down into this one launch (grid.y = k + 1)
++        const double gu_b = (double) row_bytes(gu_type, n_embd) * 2.0 * (double) n_ff * (double) std::max(0, k);
++        if (sh) stage_ledger_tevm(s, gu_type, gu_b, sh_type, (double) row_bytes(sh_type, n_ff_sh) * (double) n_embd);
++        else stage_ledger_tev(s, gu_type, gu_b);
++    }
+     launch_check("moe_gate_up");
+ }
+ 
+@@ -7930,6 +8124,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
+     MoeDev d = d_in;
+     d.skip = g_skip;
+     stage_ledger_note(d_type, 1, n_ff, n_embd, (uint64_t) std::max(0, k));   // the routed experts' down rows
++    stage_ledger_tbegin(s);
+ #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
+     // IQ3_XXS down regresses on gfx1151; let it use the original dispatch below.
+     if ((d_type == 22 || d_type == 18) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(d_type == 22)) {
+@@ -7937,6 +8132,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
+         // while the smaller IQ3_XXS grid is faster in LDS on gfx1100.
+         if (d_type == 22) launch_expert_down<22, 2, true, true, true>(d, k, n_embd, n_ff, down_off, hq, sh_out, out, s);
+         else launch_expert_down<18, 2, false, true, true>(d, k, n_embd, n_ff, down_off, hq, sh_out, out, s);
++        stage_ledger_tev(s, d_type, (double) row_bytes(d_type, n_ff) * (double) n_embd * (double) std::max(0, k));
+         launch_check("moe_down RDNA3");
+         return;
+     }
+@@ -7966,7 +8162,11 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
+             }
+         }
+ #undef GLMF_DN_R
+-        if (done) { launch_check("moe_down rows"); return; }
++        if (done) {
++            stage_ledger_tev(s, d_type, (double) row_bytes(d_type, n_ff) * (double) n_embd * (double) std::max(0, k));
++            launch_check("moe_down rows");
++            return;
++        }
+     }
+     const int blocks = n_embd / DOWN_ROWS;   // n_embd % DOWN_ROWS == 0 (4096)
+     const auto* H = (const block_q8_1*) hq;
+@@ -7981,6 +8181,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
+             g_launch_errors.fetch_add(1, std::memory_order_relaxed);
+             return;
+     }
++    stage_ledger_tev(s, d_type, (double) row_bytes(d_type, n_ff) * (double) n_embd * (double) std::max(0, k));
+     launch_check("moe_down");
+ }
+ 

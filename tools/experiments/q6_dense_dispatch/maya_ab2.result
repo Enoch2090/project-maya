@@ -1,0 +1,11 @@
+--- off (env=0) rc=0
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+--- on (env=1) rc=0
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+q6 dense process totals: requested=336 taken=0 format=336 shape=0 scratch=0 plan=0 shared=0 shared_type=0 unsafe=0
+--- on2 (env=1) rc=0
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+q6 dense process totals: requested=336 taken=0 format=336 shape=0 scratch=0 plan=0 shared=0 shared_type=0 unsafe=0
+--- off2 (env=0) rc=0
+T 785 T 10053 T 18745 T 374 T 264 T 26844 T 1868 T 476 
+MAYA_AB2_DONE

@@ -1,0 +1,1064 @@
+Archive member included to satisfy reference by file (symbol)
+
+/root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+                              /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o (strata::kernels::glmb::mla_decode_v70(float const*, unsigned short const*, int const*, int, int, int, float, float*, float*, int, MUstream_st*, bool))
+/root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+                              /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o (strata::kernels::exl3::mv(strata::kernels::exl3::MvJob const*, int, MUstream_st*))
+/usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS)
+                              /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o (atexit)
+
+Merging program properties
+
+Removed property 0xc0000002 to merge /lib/x86_64-linux-gnu/crt1.o (0x3) and /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o (not found)
+Removed property 0xc0000002 to merge /lib/x86_64-linux-gnu/crt1.o (not found) and /usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS) (0x3)
+Removed property 0xc0000002 to merge /lib/x86_64-linux-gnu/crt1.o (not found) and /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o (0x3)
+Removed property 0xc0000002 to merge /lib/x86_64-linux-gnu/crt1.o (not found) and /lib/x86_64-linux-gnu/crtn.o (0x3)
+
+As-needed library included to satisfy reference by file (symbol)
+
+libmusart.so.5                /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o (musaGetErrorString)
+libstdc++.so.6                /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o (std::__throw_length_error(char const*)@@GLIBCXX_3.4)
+libm.so.6                     /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o (sqrtf@@GLIBC_2.2.5)
+libgcc_s.so.1                 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o (_Unwind_Resume@@GCC_3.0)
+libc.so.6                     /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o (pthread_mutex_lock@@GLIBC_2.2.5)
+
+Discarded input sections
+
+ .note.GNU-stack
+                0x0000000000000000        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .note.gnu.property
+                0x0000000000000000       0x20 /lib/x86_64-linux-gnu/crti.o
+ .note.GNU-stack
+                0x0000000000000000        0x0 /lib/x86_64-linux-gnu/crti.o
+ .note.GNU-stack
+                0x0000000000000000        0x0 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+ .note.gnu.property
+                0x0000000000000000       0x20 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .group         0x0000000000000000        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .linker-options
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .note.GNU-stack
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .llvm_addrsig  0x0000000000000000        0x2 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .group         0x0000000000000000       0x20 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x14 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .group         0x0000000000000000        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .linker-options
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .note.GNU-stack
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .llvm_addrsig  0x0000000000000000      0x521 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .linker-options
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+ .llvm_addrsig  0x0000000000000000       0x33 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+ .linker-options
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+ .llvm_addrsig  0x0000000000000000        0x0 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS)
+ .note.gnu.property
+                0x0000000000000000       0x20 /usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS)
+ .note.GNU-stack
+                0x0000000000000000        0x0 /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+ .note.gnu.property
+                0x0000000000000000       0x20 /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+ .note.gnu.property
+                0x0000000000000000       0x20 /lib/x86_64-linux-gnu/crtn.o
+ .note.GNU-stack
+                0x0000000000000000        0x0 /lib/x86_64-linux-gnu/crtn.o
+
+Memory Configuration
+
+Name             Origin             Length             Attributes
+*default*        0x0000000000000000 0xffffffffffffffff
+
+Linker script and memory map
+
+LOAD /lib/x86_64-linux-gnu/crt1.o
+LOAD /lib/x86_64-linux-gnu/crti.o
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+LOAD /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+LOAD /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+LOAD /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a
+LOAD /usr/local/musa/lib/libmusart.so
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/libstdc++.so
+LOAD /lib/x86_64-linux-gnu/libm.so
+START GROUP
+LOAD /lib/x86_64-linux-gnu/libm.so.6
+LOAD /lib/x86_64-linux-gnu/libmvec.so.1
+END GROUP
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/libgcc_s.so
+START GROUP
+LOAD /lib/x86_64-linux-gnu/libgcc_s.so.1
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/libgcc.a
+END GROUP
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/libgcc.a
+LOAD /lib/x86_64-linux-gnu/libc.so
+START GROUP
+LOAD /lib/x86_64-linux-gnu/libc.so.6
+LOAD /usr/lib/x86_64-linux-gnu/libc_nonshared.a
+LOAD /lib64/ld-linux-x86-64.so.2
+END GROUP
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/libgcc_s.so
+START GROUP
+LOAD /lib/x86_64-linux-gnu/libgcc_s.so.1
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/libgcc.a
+END GROUP
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/libgcc.a
+LOAD /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+LOAD /lib/x86_64-linux-gnu/crtn.o
+                [!provide]                        PROVIDE (__executable_start = SEGMENT_START ("text-segment", 0x400000))
+                0x0000000000400350                . = (SEGMENT_START ("text-segment", 0x400000) + SIZEOF_HEADERS)
+
+.interp         0x0000000000400350       0x1c
+ *(.interp)
+ .interp        0x0000000000400350       0x1c /lib/x86_64-linux-gnu/crt1.o
+
+.note.gnu.property
+                0x0000000000400370       0x20
+ .note.gnu.property
+                0x0000000000400370       0x20 /lib/x86_64-linux-gnu/crt1.o
+
+.note.ABI-tag   0x0000000000400390       0x20
+ .note.ABI-tag  0x0000000000400390       0x20 /lib/x86_64-linux-gnu/crt1.o
+
+.note.gnu.build-id
+ *(.note.gnu.build-id)
+
+.hash
+ *(.hash)
+
+.gnu.hash       0x00000000004003b0       0x44
+ *(.gnu.hash)
+ .gnu.hash      0x00000000004003b0       0x44 /lib/x86_64-linux-gnu/crt1.o
+
+.dynsym         0x00000000004003f8      0x858
+ *(.dynsym)
+ .dynsym        0x00000000004003f8      0x858 /lib/x86_64-linux-gnu/crt1.o
+
+.dynstr         0x0000000000400c50      0x6ea
+ *(.dynstr)
+ .dynstr        0x0000000000400c50      0x6ea /lib/x86_64-linux-gnu/crt1.o
+
+.gnu.version    0x000000000040133a       0xb2
+ *(.gnu.version)
+ .gnu.version   0x000000000040133a       0xb2 /lib/x86_64-linux-gnu/crt1.o
+
+.gnu.version_d  0x00000000004013f0        0x0
+ *(.gnu.version_d)
+ .gnu.version_d
+                0x00000000004013f0        0x0 /lib/x86_64-linux-gnu/crt1.o
+
+.gnu.version_r  0x00000000004013f0       0xe0
+ *(.gnu.version_r)
+ .gnu.version_r
+                0x00000000004013f0       0xe0 /lib/x86_64-linux-gnu/crt1.o
+
+.rela.dyn       0x00000000004014d0       0x78
+ *(.rela.init)
+ *(.rela.text .rela.text.* .rela.gnu.linkonce.t.*)
+ .rela.text     0x00000000004014d0        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .rela.text.startup
+                0x00000000004014d0        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .rela.text._ZN6strata8platform11env_aliasesEv
+                0x00000000004014d0        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .rela.text._ZNSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS5_ESaISt4pairIKS5_dEEEixEOS5_
+                0x00000000004014d0        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .rela.text._ZNSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS5_ESaISt4pairIKS5_dEEEixERS9_
+                0x00000000004014d0        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .rela.text._ZZN4glmd19random_routing_seedEvENKUlvE_clEv
+                0x00000000004014d0        0x0 /lib/x86_64-linux-gnu/crt1.o
+ *(.rela.fini)
+ *(.rela.rodata .rela.rodata.* .rela.gnu.linkonce.r.*)
+ *(.rela.data .rela.data.* .rela.gnu.linkonce.d.*)
+ .rela.data.rel.ro
+                0x00000000004014d0        0x0 /lib/x86_64-linux-gnu/crt1.o
+ *(.rela.tdata .rela.tdata.* .rela.gnu.linkonce.td.*)
+ *(.rela.tbss .rela.tbss.* .rela.gnu.linkonce.tb.*)
+ *(.rela.ctors)
+ *(.rela.dtors)
+ *(.rela.got)
+ .rela.got      0x00000000004014d0       0x30 /lib/x86_64-linux-gnu/crt1.o
+ *(.rela.bss .rela.bss.* .rela.gnu.linkonce.b.*)
+ .rela.bss      0x0000000000401500       0x48 /lib/x86_64-linux-gnu/crt1.o
+ *(.rela.ldata .rela.ldata.* .rela.gnu.linkonce.l.*)
+ *(.rela.lbss .rela.lbss.* .rela.gnu.linkonce.lb.*)
+ *(.rela.lrodata .rela.lrodata.* .rela.gnu.linkonce.lr.*)
+ *(.rela.ifunc)
+ .rela.eh_frame
+                0x0000000000401548        0x0 /lib/x86_64-linux-gnu/crt1.o
+
+.rela.plt       0x0000000000401548      0x768
+ *(.rela.plt)
+ .rela.plt      0x0000000000401548      0x768 /lib/x86_64-linux-gnu/crt1.o
+                [!provide]                        PROVIDE (__rela_iplt_start = .)
+ *(.rela.iplt)
+ .rela.iplt     0x0000000000401cb0        0x0 /lib/x86_64-linux-gnu/crt1.o
+                [!provide]                        PROVIDE (__rela_iplt_end = .)
+
+.relr.dyn
+ *(.relr.dyn)
+                0x0000000000402000                . = ALIGN (CONSTANT (MAXPAGESIZE))
+
+.init           0x0000000000402000       0x1b
+ *(SORT_NONE(.init))
+ .init          0x0000000000402000       0x16 /lib/x86_64-linux-gnu/crti.o
+                0x0000000000402000                _init
+ .init          0x0000000000402016        0x5 /lib/x86_64-linux-gnu/crtn.o
+
+.plt            0x0000000000402020      0x500
+ *(.plt)
+ .plt           0x0000000000402020      0x500 /lib/x86_64-linux-gnu/crt1.o
+                0x0000000000402030                musaMalloc
+                0x0000000000402040                __errno_location@@GLIBC_2.2.5
+                0x0000000000402050                printf@@GLIBC_2.2.5
+                0x0000000000402060                strtoll@@GLIBC_2.2.5
+                0x0000000000402070                std::_Rb_tree_insert_and_rebalance(bool, std::_Rb_tree_node_base*, std::_Rb_tree_node_base*, std::_Rb_tree_node_base&)@@GLIBCXX_3.4
+                0x0000000000402080                musaMemset
+                0x0000000000402090                std::terminate()@@GLIBCXX_3.4
+                0x00000000004020a0                musaGetErrorString
+                0x00000000004020b0                std::__throw_bad_alloc()@@GLIBCXX_3.4
+                0x00000000004020c0                strchr@@GLIBC_2.2.5
+                0x00000000004020d0                __cxa_begin_catch@@CXXABI_1.3
+                0x00000000004020e0                musaDeviceGetAttribute
+                0x00000000004020f0                strlen@@GLIBC_2.2.5
+                0x0000000000402100                memcmp@@GLIBC_2.2.5
+                0x0000000000402110                strncmp@@GLIBC_2.2.5
+                0x0000000000402120                musaLaunchKernel
+                0x0000000000402130                std::__throw_length_error(char const*)@@GLIBCXX_3.4
+                0x0000000000402140                memset@@GLIBC_2.2.5
+                0x0000000000402150                abort@@GLIBC_2.2.5
+                0x0000000000402160                std::_Rb_tree_rebalance_for_erase(std::_Rb_tree_node_base*, std::_Rb_tree_node_base&)@@GLIBCXX_3.4
+                0x0000000000402170                __cxa_guard_abort@@CXXABI_1.3
+                0x0000000000402180                __cxa_guard_release@@CXXABI_1.3
+                0x0000000000402190                std::__throw_system_error(int)@@GLIBCXX_3.4.11
+                0x00000000004021a0                musaHostAlloc
+                0x00000000004021b0                std::_Rb_tree_increment(std::_Rb_tree_node_base*)@@GLIBCXX_3.4
+                0x00000000004021c0                __musaPushCallConfiguration
+                0x00000000004021d0                musaGetDevice
+                0x00000000004021e0                pthread_mutex_unlock@@GLIBC_2.2.5
+                0x00000000004021f0                strtod@@GLIBC_2.2.5
+                0x0000000000402200                memcpy@@GLIBC_2.14
+                0x0000000000402210                musaGetDeviceProperties_v2
+                0x0000000000402220                __musaRegisterFatBinary
+                0x0000000000402230                musaEventDestroy
+                0x0000000000402240                __cxa_atexit@@GLIBC_2.2.5
+                0x0000000000402250                musaDeviceSynchronize
+                0x0000000000402260                operator delete(void*)@@GLIBCXX_3.4
+                0x0000000000402270                __isoc99_sscanf@@GLIBC_2.7
+                0x0000000000402280                operator new(unsigned long)@@GLIBCXX_3.4
+                0x0000000000402290                __musaRegisterVar
+                0x00000000004022a0                bcmp@@GLIBC_2.2.5
+                0x00000000004022b0                std::_Rb_tree_decrement(std::_Rb_tree_node_base*)@@GLIBCXX_3.4
+                0x00000000004022c0                __musaPopCallConfiguration
+                0x00000000004022d0                musaHostGetDevicePointer
+                0x00000000004022e0                __musaUnregisterFatBinary
+                0x00000000004022f0                musaEventSynchronize
+                0x0000000000402300                std::_Rb_tree_increment(std::_Rb_tree_node_base const*)@@GLIBCXX_3.4
+                0x0000000000402310                fflush@@GLIBC_2.2.5
+                0x0000000000402320                musaMemcpyFromSymbol
+                0x0000000000402330                musaFuncSetAttribute
+                0x0000000000402340                musaGetLastError
+                0x0000000000402350                exit@@GLIBC_2.2.5
+                0x0000000000402360                getenv@@GLIBC_2.2.5
+                0x0000000000402370                fputc@@GLIBC_2.2.5
+                0x0000000000402380                musaStreamSynchronize
+                0x0000000000402390                musaOccupancyMaxActiveBlocksPerMultiprocessorWithFlags
+                0x00000000004023a0                ldexpf@@GLIBC_2.2.5
+                0x00000000004023b0                strtol@@GLIBC_2.2.5
+                0x00000000004023c0                musaFree
+                0x00000000004023d0                musaMemcpyAsync
+                0x00000000004023e0                fprintf@@GLIBC_2.2.5
+                0x00000000004023f0                std::__throw_out_of_range(char const*)@@GLIBCXX_3.4
+                0x0000000000402400                __cxa_rethrow@@CXXABI_1.3
+                0x0000000000402410                pthread_mutex_lock@@GLIBC_2.2.5
+                0x0000000000402420                musaEventCreate
+                0x0000000000402430                setenv@@GLIBC_2.2.5
+                0x0000000000402440                __musaRegisterFunction
+                0x0000000000402450                puts@@GLIBC_2.2.5
+                0x0000000000402460                snprintf@@GLIBC_2.2.5
+                0x0000000000402470                memmove@@GLIBC_2.2.5
+                0x0000000000402480                __cxa_end_catch@@CXXABI_1.3
+                0x0000000000402490                __gxx_personality_v0@@CXXABI_1.3
+                0x00000000004024a0                __cxa_thread_atexit@@CXXABI_1.3.7
+                0x00000000004024b0                _Unwind_Resume@@GCC_3.0
+                0x00000000004024c0                __cxa_guard_acquire@@CXXABI_1.3
+                0x00000000004024d0                sqrtf@@GLIBC_2.2.5
+                0x00000000004024e0                musaEventElapsedTime
+                0x00000000004024f0                musaMemcpy
+                0x0000000000402500                fwrite@@GLIBC_2.2.5
+                0x0000000000402510                musaEventRecord
+ *(.iplt)
+ .iplt          0x0000000000402520        0x0 /lib/x86_64-linux-gnu/crt1.o
+
+.plt.got        0x0000000000402520        0x0
+ *(.plt.got)
+ .plt.got       0x0000000000402520        0x0 /lib/x86_64-linux-gnu/crt1.o
+
+.plt.sec
+ *(.plt.sec)
+
+.text           0x0000000000402520    0x72db2
+ *(.text.unlikely .text.*_unlikely .text.unlikely.*)
+ *(.text.exit .text.exit.*)
+ *(.text.startup .text.startup.*)
+ .text.startup  0x0000000000402520       0x47 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ *fill*         0x0000000000402567        0x9 
+ .text.startup  0x0000000000402570       0xe0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ *(.text.hot .text.hot.*)
+ *(SORT_BY_NAME(.text.sorted.*))
+ *(.text .stub .text.* .gnu.linkonce.t.*)
+ .text          0x0000000000402650       0x35 /lib/x86_64-linux-gnu/crt1.o
+                0x0000000000402650                _start
+                0x0000000000402680                _dl_relocate_static_pie
+ .text          0x0000000000402685        0x0 /lib/x86_64-linux-gnu/crti.o
+ *fill*         0x0000000000402685        0xb 
+ .text          0x0000000000402690       0xa6 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+ *fill*         0x0000000000402736        0xa 
+ .text          0x0000000000402740     0x4226 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                0x0000000000402740                main
+ *fill*         0x0000000000406966        0xa 
+ .text._ZN3ArmD2Ev
+                0x0000000000406970       0x30 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                0x0000000000406970                Arm::~Arm()
+ .text._ZNSt6vectorIhSaIhEE17_M_default_appendEm
+                0x00000000004069a0      0x10a /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                0x00000000004069a0                std::vector<unsigned char, std::allocator<unsigned char> >::_M_default_append(unsigned long)
+ *fill*         0x0000000000406aaa        0x6 
+ .text._ZSt16__introsort_loopIN9__gnu_cxx17__normal_iteratorIPdSt6vectorIdSaIdEEEElNS0_5__ops15_Iter_less_iterEEvT_S9_T0_T1_
+                0x0000000000406ab0      0x2bf /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                0x0000000000406ab0                void std::__introsort_loop<__gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, long, __gnu_cxx::__ops::_Iter_less_iter>(__gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, __gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, long, __gnu_cxx::__ops::_Iter_less_iter)
+ *fill*         0x0000000000406d6f        0x1 
+ .text._ZSt22__final_insertion_sortIN9__gnu_cxx17__normal_iteratorIPdSt6vectorIdSaIdEEEENS0_5__ops15_Iter_less_iterEEvT_S9_T0_
+                0x0000000000406d70      0x768 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                0x0000000000406d70                void std::__final_insertion_sort<__gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, __gnu_cxx::__ops::_Iter_less_iter>(__gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, __gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, __gnu_cxx::__ops::_Iter_less_iter)
+ *fill*         0x00000000004074d8        0x8 
+ .text._ZSt11__make_heapIN9__gnu_cxx17__normal_iteratorIPdSt6vectorIdSaIdEEEENS0_5__ops15_Iter_less_iterEEvT_S9_RT0_
+                0x00000000004074e0      0x1b4 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                0x00000000004074e0                void std::__make_heap<__gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, __gnu_cxx::__ops::_Iter_less_iter>(__gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, __gnu_cxx::__normal_iterator<double*, std::vector<double, std::allocator<double> > >, __gnu_cxx::__ops::_Iter_less_iter&)
+ *fill*         0x0000000000407694        0xc 
+ .text._ZNSt6vectorIfSaIfEE17_M_default_appendEm
+                0x00000000004076a0      0x128 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                0x00000000004076a0                std::vector<float, std::allocator<float> >::_M_default_append(unsigned long)
+ *fill*         0x00000000004077c8        0x8 
+ .text          0x00000000004077d0    0x6525f /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x00000000004077d0                strata::kernels::glmf::mv_supported(int)
+                0x0000000000407820                strata::kernels::glmf::mv_supported_ext(int)
+                0x0000000000407830                strata::kernels::glmf::mv_dsa(strata::kernels::glmf::MvJob const*, int, MUstream_st*, int)
+                0x0000000000409480                strata::kernels::glmf::moe_supported(int)
+                0x00000000004094a0                strata::kernels::glmf::launch_errors()
+                0x00000000004094b0                strata::kernels::glmf::row_bytes(int, long)
+                0x00000000004096d0                strata::kernels::glmf::stage_ledger_on()
+                0x0000000000409720                strata::kernels::glmf::stage_ledger_tbegin(MUstream_st*)
+                0x0000000000409be0                strata::kernels::glmf::stage_ledger_tev(MUstream_st*, int, double)
+                0x0000000000409cb0                strata::kernels::glmf::stage_ledger_tevm(MUstream_st*, int, double, int, double)
+                0x0000000000409da0                strata::kernels::glmf::stage_ledger_tjobs(MUstream_st*, strata::kernels::glmf::MvJob const*, int, bool const*)
+                0x000000000040a140                strata::kernels::glmf::stage_ledger_treset_all()
+                0x000000000040a240                strata::kernels::glmf::stage_ledger_tget(int, void (*)(void*, int, double, double, double, unsigned long), void*)
+                0x000000000040a590                strata::kernels::glmf::stage_ledger_note(int, int, long, long, unsigned long)
+                0x000000000040ab10                strata::kernels::glmf::stage_ledger_flush(int, MUstream_st*, char const*)
+                0x000000000040b950                strata::kernels::glmf::stage_ledger_discard()
+                0x000000000040bb40                strata::kernels::glmf::stage_ledger_commit(int, MUstream_st*, bool)
+                0x000000000040c7f0                strata::kernels::glmf::stage_ledger_get(int, void (*)(void*, char const*, int, int, unsigned long, double, unsigned long, long, long, double), void*, unsigned long*)
+                0x000000000040cbf0                strata::kernels::glmf::stage_ledger_wcommit(int, int)
+                0x000000000040d5f0                strata::kernels::glmf::stage_ledger_wget(int, void (*)(void*, char const*, int, int, unsigned long, double, unsigned long, long, long), void*, unsigned long*)
+                0x000000000040d780                strata::kernels::glmf::hip_expert_bench::mv_config(int, int, int, int)
+                0x000000000040d7a0                strata::kernels::glmf::mv(strata::kernels::glmf::MvJob const*, int, MUstream_st*)
+                0x00000000004158a0                strata::kernels::glmf::mv_nt(strata::kernels::glmf::MvJob const*, int, int, MUstream_st*)
+                0x000000000041ac10                strata::kernels::glmf::quantize_q8_1(float const*, void*, int, MUstream_st*)
+                0x000000000041ada0                strata::kernels::glmf::hc_rows(strata::kernels::glmf::HcArgs const*, int, MUstream_st*)
+                0x000000000041b650                strata::kernels::glmf::hc(strata::kernels::glmf::HcArgs const&, MUstream_st*)
+                0x000000000041ba70                strata::kernels::glmf::hc_post(float const*, float const*, float const*, float const*, int, float*, MUstream_st*)
+                0x000000000041bc90                strata::kernels::glmf::head_prep(float const*, float const*, float, int, float*, void*, MUstream_st*)
+                0x000000000041bed0                strata::kernels::glmf::embed_streams(float const*, float*, int, MUstream_st*)
+                0x000000000041c060                strata::kernels::glmf::kda_prep(strata::kernels::glmf::KdaPrepArgs const&, MUstream_st*)
+                0x000000000041c220                strata::kernels::glmf::kda_rec(float const*, float const*, float const*, float const*, float const*, float*, float const*, float const*, float, int, int, void*, MUstream_st*)
+                0x000000000041c5b0                strata::kernels::glmf::kda_layers(strata::kernels::glmf::KdaPrepArgs const*, strata::kernels::glmf::KdaRecArgs const*, int, float, MUstream_st*)
+                0x000000000041cce0                strata::kernels::glmf::__device_stub__kda_gather_kernel(strata::kernels::glmf::KdaGatherArgs)
+                0x000000000041cd40                strata::kernels::glmf::kda_gather(strata::kernels::glmf::KdaGatherArgs const&, MUstream_st*)
+                0x000000000041ce70                strata::kernels::glmf::dsa_prep(strata::kernels::glmf::DsaPrepArgs const&, MUstream_st*)
+                0x000000000041cfc0                strata::kernels::glmf::dsa_score(float const*, float const*, float const*, int, int, int, float*, MUstream_st*, bool)
+                0x000000000041e600                strata::kernels::glmf::dsa_score_rows(strata::kernels::glmf::DsaScoreRows const&, int, int, int, MUstream_st*)
+                0x000000000041e940                strata::kernels::glmf::dsa_select(float const*, int, int, int, int, int, int*, MUstream_st*)
+                0x000000000041eb60                strata::kernels::glmf::__device_stub__dsa_select_all_kernel(int, int, int, int, int*)
+                0x000000000041ec00                strata::kernels::glmf::dsa_select_all_on()
+                0x000000000041ec70                strata::kernels::glmf::dsa_select_rows(strata::kernels::glmf::DsaSelectRows const&, int, int, MUstream_st*)
+                0x000000000041ede0                strata::kernels::glmf::dsa_select_all(int, int, int, int, int*, MUstream_st*)
+                0x000000000041ef20                strata::kernels::glmf::hip_expert_bench::dsa_score_config(char const*)
+                0x000000000041f230                strata::kernels::glmf::hip_expert_bench::mla_attn_config(char const*)
+                0x000000000041f520                strata::kernels::glmf::hip_expert_bench::lanes_kind(MUstream_st*)
+                0x000000000041f690                strata::kernels::glmf::hip_expert_bench::warp_reduce_check(float const*, float*, float*, float*, float*, int, MUstream_st*)
+                0x000000000041f8b0                strata::kernels::glmf::mla_q_abs(float const*, long, unsigned short const*, int, int, int, int, float*, long, MUstream_st*)
+                0x000000000041fb80                strata::kernels::glmf::mla_attend(float const*, unsigned short const*, int const*, int, int, int, int, float*, MUstream_st*, bool)
+                0x00000000004214e0                strata::kernels::glmf::mla_out(float const*, long, unsigned short const*, int, int, int, int, void*, long, MUstream_st*)
+                0x00000000004216c0                strata::kernels::glmf::mla_attend_batch(float const*, long, unsigned short const*, int const*, long, int const*, int, int, int, int, float*, long, MUstream_st*, bool)
+                0x0000000000421e80                strata::kernels::glmf::mla_rows_part_floats(int, int)
+                0x0000000000421ea0                strata::kernels::glmf::mla_rows_ok(int)
+                0x0000000000421f60                strata::kernels::glmf::mla_attend_rows(float const*, long, unsigned short const* const*, int const* const*, int const*, int, int, int, int, float*, long, float*, int, MUstream_st*, bool)
+                0x0000000000422740                strata::kernels::glmf::mla(float const*, unsigned short const*, unsigned short const*, unsigned short const*, int const*, int, int, int, int, int, void*, MUstream_st*, bool, strata::kernels::glmf::MlaMarks const*, bool)
+                0x00000000004231e0                strata::kernels::glmf::swiglu_q8(float const*, float const*, float, int, void*, MUstream_st*)
+                0x00000000004233d0                strata::kernels::glmf::moe_route(float const*, float const*, int, int, float, bool, int, float const*, int, strata::kernels::glmf::MoeDev const&, float const*, float const*, float, int, void*, MUstream_st*, float const*, float const*, int, float const*, float const* const*, int, int, unsigned long long, int, int, int, int, unsigned int*, int, int, float, float, int, bool, int)
+                0x0000000000423ec0                strata::kernels::glmf::moe_wait(strata::kernels::glmf::MoeDev const&, int, MUstream_st*)
+                0x0000000000424050                strata::kernels::glmf::moe_cpu_wait_streams(strata::kernels::glmf::MoeDev const&, int, float const*, float*, int, MUstream_st*)
+                0x0000000000424230                strata::kernels::glmf::moe_cpu_wait(strata::kernels::glmf::MoeDev const&, int, float*, MUstream_st*)
+                0x0000000000424400                strata::kernels::glmf::moe_prefetch(strata::kernels::glmf::MoeDev const&, unsigned long, MUstream_st*)
+                0x0000000000424660                strata::kernels::glmf::__device_stub__moe_pf_need_kernel(int const*, unsigned int const*, unsigned int*)
+                0x00000000004246e0                strata::kernels::glmf::__device_stub__moe_pf_wait_kernel(unsigned int const*, unsigned int const*)
+                0x0000000000424750                strata::kernels::glmf::moe_pf_need(strata::kernels::glmf::MoeDev const&, unsigned int*, MUstream_st*)
+                0x0000000000424860                strata::kernels::glmf::moe_pf_wait(unsigned int const*, unsigned int const*, MUstream_st*)
+                0x0000000000424950                strata::kernels::glmf::moe_fetch(strata::kernels::glmf::MoeDev const&, int, unsigned long, MUstream_st*)
+                0x0000000000424b40                strata::kernels::glmf::moe_wait_fetch(strata::kernels::glmf::MoeDev const&, int, int, unsigned long, MUstream_st*)
+                0x0000000000424d40                strata::kernels::glmf::moe_cpu_wait_rows(strata::kernels::glmf::CpuWaitRows const&, int, int, MUstream_st*)
+                0x0000000000424eb0                strata::kernels::glmf::q6_dense_gu_enabled()
+                0x0000000000424ee0                strata::kernels::glmf::q6_dense_stats()
+                0x0000000000424f60                strata::kernels::glmf::moe_gate_up(int, strata::kernels::glmf::MoeDev const&, int, int, int, float, void const*, void*, void const*, int, void const*, int, float*, MUstream_st*)
+                0x000000000042a5a0                strata::kernels::glmf::hip_expert_bench::gate_up(strata::kernels::glmf::hip_expert_bench::Variant, int, strata::kernels::glmf::MoeDev const&, int, int, int, float, void const*, void*, void const*, int, void const*, int, float*, MUstream_st*)
+                0x000000000043d450                strata::kernels::glmf::hip_expert_bench::down(strata::kernels::glmf::hip_expert_bench::Variant, int, strata::kernels::glmf::MoeDev const&, int, int, int, unsigned long, void const*, float const*, float*, MUstream_st*)
+                0x000000000043de80                strata::kernels::glmf::moe_down(int, strata::kernels::glmf::MoeDev const&, int, int, int, unsigned long, void const*, float const*, float*, MUstream_st*)
+                0x0000000000445470                strata::kernels::glmf::rows_experts(int, int, unsigned char const*, unsigned long, unsigned long, int const*, int, int const*, float const*, int, int, int, float, int, int, void*, void*, float*, int, MUstream_st*)
+                0x0000000000448440                strata::kernels::glmf::moe_experts_multi(int, int, strata::kernels::glmf::MoeDev const&, int, int, int, float, unsigned long, void const*, void*, void const*, int, void const*, int, float*, float*, MUstream_st*)
+                0x000000000044ca40                strata::kernels::glmf::moe_win_experts(int, int, strata::kernels::glmf::MoeWin const&, MUstream_st*, bool)
+                0x000000000044e120                strata::kernels::glmf::moe_win_group(strata::kernels::glmf::MoeWin const&, MUstream_st*, bool)
+                0x000000000044e270                strata::kernels::glmf::tab_update(unsigned long long*, int const*, unsigned long long const*, int, MUstream_st*)
+                0x000000000044e420                strata::kernels::glmf::mtp_in(float const*, float const*, float const*, float const*, float, int, void*, MUstream_st*)
+                0x000000000044e830                strata::kernels::glmf::rms_q8(float*, float const*, float const*, float, int, float*, void*, MUstream_st*)
+                0x000000000044ec40                strata::kernels::glmf::set_skip(int const*)
+                0x000000000044ec50                strata::kernels::glmf::skip_gate(int const volatile*, int, int*, MUstream_st*)
+                0x000000000044edc0                strata::kernels::glmf::embed_tok(void const*, int, int, int const*, int, float*, MUstream_st*)
+                0x000000000044efd0                strata::kernels::glmf::argmax(float const*, int, int*, MUstream_st*, int const*, int)
+                0x000000000044f1a0                strata::kernels::glmf::argmax_nonfinite()
+                0x000000000044f1f0                strata::kernels::glmf::__device_stub__argmax_pair_kernel(float const*, int, int*)
+                0x000000000044f270                strata::kernels::glmf::__device_stub__argmax_join_kernel(int const*, int const*, int, int*)
+                0x000000000044f300                strata::kernels::glmf::argmax_pair(float const*, int, int*, MUstream_st*)
+                0x000000000044f3f0                strata::kernels::glmf::argmax_join(int const*, int const*, int, int*, MUstream_st*)
+ *fill*         0x000000000046ca2f        0x1 
+ .text._ZN6strata8platform11env_aliasesEv
+                0x000000000046ca30      0x353 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046ca30                strata::platform::env_aliases()
+ *fill*         0x000000000046cd83        0xd 
+ .text._ZNSt3mapIiS_INSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS5_ESaISt4pairIKS5_dEEES6_IiESaIS8_IKiSC_EEED2Ev
+                0x000000000046cd90       0x14 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046cd90                std::map<int, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >, std::less<int>, std::allocator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > > >::~map()
+ *fill*         0x000000000046cda4        0xc 
+ .text._ZNSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS5_ESaISt4pairIKS5_dEEEixEOS5_
+                0x000000000046cdb0      0x141 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046cdb0                std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::operator[](std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&&)
+ *fill*         0x000000000046cef1        0xf 
+ .text._ZNSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS5_ESaISt4pairIKS5_dEEEixERS9_
+                0x000000000046cf00      0x141 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046cf00                std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::operator[](std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)
+ *fill*         0x000000000046d041        0xf 
+ .text._ZNSt6vectorISt4pairINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES6_ESaIS7_EE12emplace_backIJRKS6_S6_EEERS7_DpOT_
+                0x000000000046d050      0x104 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046d050                std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >& std::vector<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > > >::emplace_back<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&&)
+ *fill*         0x000000000046d154        0xc 
+ .text._ZNSt6vectorISt4pairINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES6_ESaIS7_EED2Ev
+                0x000000000046d160       0x69 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046d160                std::vector<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > > >::~vector()
+ *fill*         0x000000000046d1c9        0x7 
+ .text._ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE10_M_replaceEmmPKcm
+                0x000000000046d1d0      0x207 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046d1d0                std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::_M_replace(unsigned long, unsigned long, char const*, unsigned long)
+ *fill*         0x000000000046d3d7        0x9 
+ .text._ZNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEE9_M_mutateEmmPKcm
+                0x000000000046d3e0      0x167 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046d3e0                std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::_M_mutate(unsigned long, unsigned long, char const*, unsigned long)
+ *fill*         0x000000000046d547        0x9 
+ .text.__clang_call_terminate
+                0x000000000046d550        0xb /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046d550                __clang_call_terminate
+ *fill*         0x000000000046d55b        0x5 
+ .text._ZNSt6vectorISt4pairINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES6_ESaIS7_EE17_M_realloc_insertIJRKS6_S6_EEEvN9__gnu_cxx17__normal_iteratorIPS7_S9_EEDpOT_
+                0x000000000046d560      0x389 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046d560                void std::vector<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > > >::_M_realloc_insert<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >(__gnu_cxx::__normal_iterator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >*, std::vector<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > > > > >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&&)
+ *fill*         0x000000000046d8e9        0x7 
+ .text._ZN6strata6glmenv5parseEPKc
+                0x000000000046d8f0      0x35c /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046d8f0                strata::glmenv::parse(char const*)
+ *fill*         0x000000000046dc4c        0x4 
+ .text._ZN6strata6glmenv3ieqEPKcS2_
+                0x000000000046dc50       0x5d /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046dc50                strata::glmenv::ieq(char const*, char const*)
+ *fill*         0x000000000046dcad        0x3 
+ .text._ZNSt8_Rb_treeIiSt4pairIKiSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS8_ESaIS0_IKS8_dEEEESt10_Select1stISF_ES9_IiESaISF_EE8_M_eraseEPSt13_Rb_tree_nodeISF_E
+                0x000000000046dcb0       0x4b /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046dcb0                std::_Rb_tree<int, std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > >, std::_Select1st<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >, std::less<int>, std::allocator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > > >::_M_erase(std::_Rb_tree_node<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >*)
+ *fill*         0x000000000046dcfb        0x5 
+ .text._ZNSt8_Rb_treeIiSt4pairIKiSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS8_ESaIS0_IKS8_dEEEESt10_Select1stISF_ES9_IiESaISF_EE12_M_drop_nodeEPSt13_Rb_tree_nodeISF_E
+                0x000000000046dd00       0x22 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046dd00                std::_Rb_tree<int, std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > >, std::_Select1st<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >, std::less<int>, std::allocator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > > >::_M_drop_node(std::_Rb_tree_node<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >*)
+ *fill*         0x000000000046dd22        0xe 
+ .text._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE8_M_eraseEPSt13_Rb_tree_nodeIS8_E
+                0x000000000046dd30       0x5a /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046dd30                std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double>, std::_Select1st<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::_M_erase(std::_Rb_tree_node<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >*)
+ *fill*         0x000000000046dd8a        0x6 
+ .text._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE12_M_drop_nodeEPSt13_Rb_tree_nodeIS8_E
+                0x000000000046dd90       0x1f /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046dd90                std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double>, std::_Select1st<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::_M_drop_node(std::_Rb_tree_node<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >*)
+ *fill*         0x000000000046ddaf        0x1 
+ .text._ZZN4glmd19random_routing_seedEvENKUlvE_clEv
+                0x000000000046ddb0      0x124 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046ddb0                glmd::random_routing_seed()::{lambda()#1}::operator()() const
+ *fill*         0x000000000046ded4        0xc 
+ .text._ZNSt8_Rb_treeIiSt4pairIKiSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS8_ESaIS0_IKS8_dEEEESt10_Select1stISF_ES9_IiESaISF_EE22_M_emplace_hint_uniqueIJRKSt21piecewise_construct_tSt5tupleIJRS1_EESP_IJEEEEESt17_Rb_tree_iteratorISF_ESt23_Rb_tree_const_iteratorISF_EDpOT_
+                0x000000000046dee0       0xf0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046dee0                std::_Rb_tree_iterator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > > std::_Rb_tree<int, std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > >, std::_Select1st<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >, std::less<int>, std::allocator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > > >::_M_emplace_hint_unique<std::piecewise_construct_t const&, std::tuple<int const&>, std::tuple<> >(std::_Rb_tree_const_iterator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >, std::piecewise_construct_t const&, std::tuple<int const&>&&, std::tuple<>&&)
+ .text._ZNSt8_Rb_treeIiSt4pairIKiSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS8_ESaIS0_IKS8_dEEEESt10_Select1stISF_ES9_IiESaISF_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorISF_ERS1_
+                0x000000000046dfd0      0x1e0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046dfd0                std::_Rb_tree<int, std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > >, std::_Select1st<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >, std::less<int>, std::allocator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > > >::_M_get_insert_hint_unique_pos(std::_Rb_tree_const_iterator<std::pair<int const, std::map<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, double, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > > > >, int const&)
+ .text._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE22_M_emplace_hint_uniqueIJRKSt21piecewise_construct_tSt5tupleIJOS5_EESJ_IJEEEEESt17_Rb_tree_iteratorIS8_ESt23_Rb_tree_const_iteratorIS8_EDpOT_
+                0x000000000046e1b0      0x15c /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046e1b0                std::_Rb_tree_iterator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double>, std::_Select1st<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::_M_emplace_hint_unique<std::piecewise_construct_t const&, std::tuple<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&&>, std::tuple<> >(std::_Rb_tree_const_iterator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::piecewise_construct_t const&, std::tuple<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >&&>&&, std::tuple<>&&)
+ *fill*         0x000000000046e30c        0x4 
+ .text._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE29_M_get_insert_hint_unique_posESt23_Rb_tree_const_iteratorIS8_ERS7_
+                0x000000000046e310      0x2b3 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046e310                std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double>, std::_Select1st<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::_M_get_insert_hint_unique_pos(std::_Rb_tree_const_iterator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)
+ *fill*         0x000000000046e5c3        0xd 
+ .text._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE24_M_get_insert_unique_posERS7_
+                0x000000000046e5d0      0x136 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046e5d0                std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double>, std::_Select1st<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::_M_get_insert_unique_pos(std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&)
+ *fill*         0x000000000046e706        0xa 
+ .text._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE22_M_emplace_hint_uniqueIJRKSt21piecewise_construct_tSt5tupleIJRS7_EESJ_IJEEEEESt17_Rb_tree_iteratorIS8_ESt23_Rb_tree_const_iteratorIS8_EDpOT_
+                0x000000000046e710      0x13a /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046e710                std::_Rb_tree_iterator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double>, std::_Select1st<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::_M_emplace_hint_unique<std::piecewise_construct_t const&, std::tuple<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&>, std::tuple<> >(std::_Rb_tree_const_iterator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::piecewise_construct_t const&, std::tuple<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&>&&, std::tuple<>&&)
+ *fill*         0x000000000046e84a        0x6 
+ .text._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE17_M_construct_nodeIJRKSt21piecewise_construct_tSt5tupleIJRS7_EESJ_IJEEEEEvPSt13_Rb_tree_nodeIS8_EDpOT_
+                0x000000000046e850       0xbb /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000046e850                void std::_Rb_tree<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >, std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double>, std::_Select1st<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >, std::less<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > >, std::allocator<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> > >::_M_construct_node<std::piecewise_construct_t const&, std::tuple<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&>, std::tuple<> >(std::_Rb_tree_node<std::pair<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const, double> >*, std::piecewise_construct_t const&, std::tuple<std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> > const&>&&, std::tuple<>&&)
+ *fill*         0x000000000046e90b        0x5 
+ .text          0x000000000046e910     0x659f /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+                0x000000000046e910                strata::kernels::glmb::launch_errors()
+                0x000000000046e920                strata::kernels::glmb::bf16_to_f32(unsigned short const*, float*, long, MUstream_st*)
+                0x000000000046eab0                strata::kernels::glmb::bf16_to_f16(unsigned short const*, void*, long, MUstream_st*)
+                0x000000000046ec40                strata::kernels::glmb::f32_to_f16(float const*, void*, long, MUstream_st*)
+                0x000000000046edd0                strata::kernels::glmb::embed_rows(float const*, float*, int, int, MUstream_st*)
+                0x000000000046efa0                strata::kernels::glmb::hc_update(float const*, float*, float const*, float const*, float*, int, int, MUstream_st*)
+                0x000000000046f1c0                strata::kernels::glmb::hc_finish(strata::kernels::glmb::HcFinishArgs const&, MUstream_st*)
+                0x000000000046f390                strata::kernels::glmb::kda_conv(float const* const*, float const* const*, float const*, float* const*, int, int, int, MUstream_st*)
+                0x0000000000470360                strata::kernels::glmb::kda_conv_state(float const* const*, float*, int, int, int, MUstream_st*)
+                0x0000000000470580                strata::kernels::glmb::kda_rec(float const*, float const*, float const*, float const*, float const*, float const*, float, float const*, float*, float const*, float const*, float, int, int, void*, MUstream_st*)
+                0x0000000000470950                strata::kernels::glmb::kda_rec_split(float*, float*, float*, float*, float const*, float const*, float, float const*, float*, float const*, float const*, float, int, int, void*, MUstream_st*, int)
+                0x00000000004711c0                strata::kernels::glmb::dsa_prep(strata::kernels::glmb::DsaPrepArgs const&, MUstream_st*)
+                0x0000000000471320                strata::kernels::glmb::dsa_pool(float const*, float const*, float const*, float*, int, int, int, int, MUstream_st*, int)
+                0x00000000004715a0                strata::kernels::glmb::dsa_score(float const*, float const*, float const*, int, int, int, int, int, int, float*, int, MUstream_st*)
+                0x0000000000471b50                strata::kernels::glmb::dsa_select(float const*, int, int, int, int, int, int, int, int*, int*, MUstream_st*)
+                0x0000000000471de0                strata::kernels::glmb::mla_decode_v70(float const*, unsigned short const*, int const*, int, int, int, float, float*, float*, int, MUstream_st*, bool)
+                0x0000000000471df0                strata::kernels::glmb::mla_attn(float const*, unsigned short const*, int const*, int const*, int, int, int, float, int, float*, MUstream_st*, bool)
+                0x00000000004720e0                strata::kernels::glmb::mla_attn_f16q(unsigned short const*, unsigned short const*, int const*, int const*, int, int, int, float, int, float*, MUstream_st*, bool)
+                0x00000000004723d0                strata::kernels::glmb::mla_wmma2_supported()
+                0x0000000000472530                strata::kernels::glmb::mla_wmma2_default()
+                0x0000000000472550                strata::kernels::glmb::mla_attn_wmma2(float const*, unsigned short const*, int const*, int const*, int, int, int, float, int, float*, MUstream_st*, bool)
+                0x0000000000472830                strata::kernels::glmb::rows_shape_ok(char const*, int)
+                0x0000000000472870                strata::kernels::glmb::head_rows(float const*, float const*, float, int, int, float*, MUstream_st*)
+                0x0000000000472bd0                strata::kernels::glmb::mtp_in_rows(float const*, float const*, float const*, float const*, float, int, int, void*, MUstream_st*)
+                0x0000000000473000                strata::kernels::glmb::rms_rows(float const*, float const*, float, int, int, float*, void*, MUstream_st*)
+                0x00000000004733d0                strata::kernels::glmb::route(float const*, float const*, int, int, float, bool, int, int*, float*, MUstream_st*)
+                0x0000000000473650                strata::kernels::glmb::__device_stub__copy_i32_kernel(int const*, int*, int)
+                0x00000000004736d0                strata::kernels::glmb::copy_i32(int const*, int*, int, MUstream_st*)
+                0x00000000004737e0                strata::kernels::glmb::expert_count(int const*, int, int, int*, int*, MUstream_st*)
+                0x0000000000473980                strata::kernels::glmb::expert_scatter(int const*, int const*, int const*, int, int, int*, int*, MUstream_st*)
+                0x0000000000473bc0                strata::kernels::glmb::swiglu_rows(float const*, float*, int, int, float, MUstream_st*, int)
+                0x0000000000473df0                strata::kernels::glmb::swiglu_rows_h16(float const*, void*, int, int, float, MUstream_st*, int)
+                0x0000000000474020                strata::kernels::glmb::swiglu_f16(float const*, float const*, void*, long, float, MUstream_st*)
+                0x0000000000474220                strata::kernels::glmb::moe_combine_add(float const*, int, int, int, int const*, float const*, int, int, int, float*, MUstream_st*)
+                0x00000000004744b0                strata::kernels::glmb::moe_combine(float const*, int const*, float const*, float const*, int, int, int, float*, MUstream_st*)
+ *fill*         0x0000000000474eaf        0x1 
+ .text          0x0000000000474eb0      0x403 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+                0x0000000000474eb0                strata::kernels::exl3::view(strata::kernels::exl3::Mat const&, int, int)
+                0x0000000000474f20                strata::kernels::exl3::k2_supported(int, int)
+                0x0000000000474f30                strata::kernels::exl3::supported(strata::kernels::exl3::Mat const&)
+                0x0000000000474f40                strata::kernels::exl3::mv(strata::kernels::exl3::MvJob const*, int, MUstream_st*)
+                0x0000000000474f80                strata::kernels::exl3::set_skip(int const*)
+                0x0000000000474f90                strata::kernels::exl3::mv_splits(strata::kernels::exl3::Mat const&)
+                0x0000000000474fa0                strata::kernels::exl3::mv_cols(strata::kernels::exl3::Mat const&)
+                0x0000000000474fb0                strata::kernels::exl3::prepare(MUstream_st*)
+                0x0000000000474fc0                strata::kernels::exl3::mixed_supported(strata::kernels::exl3::ExpertLayout const&)
+                0x0000000000474fd0                strata::kernels::exl3::moe_gate_up(strata::kernels::exl3::MoeArgs const&, float const*, float*, MUstream_st*)
+                0x0000000000475000                strata::kernels::exl3::moe_down(strata::kernels::exl3::MoeArgs const&, float const*, float const*, float*, MUstream_st*)
+                0x0000000000475030                strata::kernels::exl3::win_experts(strata::kernels::exl3::WinArgs const&, MUstream_st*)
+                0x0000000000475070                strata::kernels::exl3::several_ok()
+                0x0000000000475080                strata::kernels::exl3::mma_supported()
+                0x0000000000475090                strata::kernels::exl3::prompt_tc()
+                0x00000000004750a0                strata::kernels::exl3::prompt_wmma()
+                0x00000000004750b0                strata::kernels::exl3::set_gate_up(strata::kernels::exl3::SetArgs const&, float const*, int, int const*, unsigned short*, int, MUstream_st*)
+                0x00000000004750e0                strata::kernels::exl3::set_down(strata::kernels::exl3::SetArgs const&, unsigned short const*, int, float*, int, MUstream_st*)
+                0x0000000000475110                strata::kernels::exl3::gemm_rows(strata::kernels::exl3::Mat const&, unsigned short const*, int, int, float*, int, float, MUstream_st*)
+                0x0000000000475140                strata::kernels::exl3::reconstruct_rows(strata::kernels::exl3::Mat const&, unsigned short*, bool, MUstream_st*)
+                0x0000000000475170                strata::kernels::exl3::reconstruct_inner_rows(strata::kernels::exl3::Mat const&, unsigned short*, MUstream_st*)
+                0x00000000004751a0                strata::kernels::exl3::rows_rot_f16(float const*, int, int const*, int, int, unsigned short const*, unsigned short*, MUstream_st*)
+                0x00000000004751d0                strata::kernels::exl3::rows_rot_out(float*, int, int, int, unsigned short const*, MUstream_st*)
+                0x0000000000475200                strata::kernels::exl3::reconstruct_inner(strata::kernels::exl3::Mat const&, unsigned short*, MUstream_st*)
+                0x0000000000475230                strata::kernels::exl3::rows_f16(float const*, int, int const*, int, int, unsigned short*, MUstream_st*)
+                0x0000000000475260                strata::kernels::exl3::legacy_f32()
+                0x0000000000475270                strata::kernels::exl3::prefer_legacy_f32(int)
+                0x0000000000475280                strata::kernels::exl3::legacy_decode_table(int, bool, float*, MUstream_st*)
+                0x00000000004752b0                strata::kernels::exl3::launch_errors()
+ *fill*         0x00000000004752b3        0xd 
+ .text          0x00000000004752c0       0x12 /usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS)
+                0x00000000004752c0                atexit
+ .text          0x00000000004752d2        0x0 /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+ .text          0x00000000004752d2        0x0 /lib/x86_64-linux-gnu/crtn.o
+ *(.gnu.warning)
+
+.fini           0x00000000004752d4        0xd
+ *(SORT_NONE(.fini))
+ .fini          0x00000000004752d4        0x8 /lib/x86_64-linux-gnu/crti.o
+                0x00000000004752d4                _fini
+ .fini          0x00000000004752dc        0x5 /lib/x86_64-linux-gnu/crtn.o
+                [!provide]                        PROVIDE (__etext = .)
+                [!provide]                        PROVIDE (_etext = .)
+                [!provide]                        PROVIDE (etext = .)
+                0x0000000000476000                . = ALIGN (CONSTANT (MAXPAGESIZE))
+                0x0000000000476000                . = SEGMENT_START ("rodata-segment", (ALIGN (CONSTANT (MAXPAGESIZE)) + (. & (CONSTANT (MAXPAGESIZE) - 0x1))))
+
+.rodata         0x0000000000476000    0x13688
+ *(.rodata .rodata.* .gnu.linkonce.r.*)
+ .rodata.cst4   0x0000000000476000        0x4 /lib/x86_64-linux-gnu/crt1.o
+                0x0000000000476000                _IO_stdin_used
+ .rodata.cst4   0x0000000000476004       0x14 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ *fill*         0x0000000000476018        0x8 
+ .rodata.cst16  0x0000000000476020       0xc0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                                         0xe0 (size before relaxing)
+ .rodata.cst8   0x00000000004760e0       0x18 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                                         0x20 (size before relaxing)
+ .rodata        0x00000000004760f8      0x100 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .rodata.str1.1
+                0x00000000004761f8      0x664 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                                        0x684 (size before relaxing)
+ *fill*         0x000000000047685c        0x4 
+ .rodata.cst32  0x0000000000476860       0x40 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .rodata        0x00000000004768a0     0x1874 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ *fill*         0x0000000000478114        0xc 
+ .rodata.cst16  0x0000000000478120       0xa0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                                        0xbc0 (size before relaxing)
+ .rodata.cst8   0x00000000004781c0       0x18 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                                         0x20 (size before relaxing)
+ .rodata.cst4   0x00000000004781d8        0x4 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                                          0x8 (size before relaxing)
+ *fill*         0x00000000004781dc        0x4 
+ .rodata._ZN6strata6glmenv5parseEPKc
+                0x00000000004781e0       0xa0 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .rodata.str1.1
+                0x0000000000478280    0x101ff /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                                      0x10247 (size before relaxing)
+ .rodata._ZSt19piecewise_construct
+                0x000000000048847f        0x1 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x000000000048847f                std::piecewise_construct
+ .rodata.str1.16
+                0x0000000000488480       0xc9 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ *fill*         0x0000000000488549        0x7 
+ .rodata        0x0000000000488550       0x40 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+ .rodata.str1.1
+                0x0000000000488590      0xffd /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+                                       0x1029 (size before relaxing)
+ .rodata.str1.1
+                0x000000000048958d       0xfb /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+                                        0x11f (size before relaxing)
+
+.mt_fatbin      0x0000000000489688  0x1552a11
+ .mt_fatbin     0x0000000000489688  0x14f4201 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ *fill*         0x000000000197d889        0x7 
+ .mt_fatbin     0x000000000197d890    0x5e809 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+
+.mtFatBinSegment
+                0x00000000019dc0a0       0x30
+ .mtFatBinSegment
+                0x00000000019dc0a0       0x18 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .mtFatBinSegment
+                0x00000000019dc0b8       0x18 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+
+.rodata1
+ *(.rodata1)
+
+.eh_frame_hdr   0x00000000019dc0d0     0x2104
+ *(.eh_frame_hdr)
+ .eh_frame_hdr  0x00000000019dc0d0     0x2104 /lib/x86_64-linux-gnu/crt1.o
+                0x00000000019dc0d0                __GNU_EH_FRAME_HDR
+ *(.eh_frame_entry .eh_frame_entry.*)
+
+.eh_frame       0x00000000019de1d8     0xde58
+ *(.eh_frame)
+ .eh_frame      0x00000000019de1d8       0x40 /lib/x86_64-linux-gnu/crt1.o
+                                         0x5c (size before relaxing)
+ *fill*         0x00000000019de218        0x0 
+ .eh_frame      0x00000000019de218       0x28 /lib/x86_64-linux-gnu/crt1.o
+                                         0x40 (size before relaxing)
+ .eh_frame      0x00000000019de240        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .eh_frame      0x00000000019de240      0x5b8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                                        0x5d0 (size before relaxing)
+ .eh_frame      0x00000000019de7f8     0xc518 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                                       0xc550 (size before relaxing)
+ .eh_frame      0x00000000019ead10     0x1090 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+                                       0x10a8 (size before relaxing)
+ .eh_frame      0x00000000019ebda0      0x278 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+                                        0x290 (size before relaxing)
+ .eh_frame      0x00000000019ec018       0x14 /usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS)
+                                         0x30 (size before relaxing)
+ .eh_frame      0x00000000019ec02c        0x4 /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+ *(.eh_frame.*)
+
+.gcc_except_table
+                0x00000000019ec030      0x590
+ *(.gcc_except_table .gcc_except_table.*)
+ .gcc_except_table
+                0x00000000019ec030      0x1b4 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .gcc_except_table.__cxx_global_var_init
+                0x00000000019ec1e4        0xc /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZN6strata8platform11env_aliasesEv
+                0x00000000019ec1f0       0x44 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table
+                0x00000000019ec234      0x25c /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt3mapIiS_INSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS5_ESaISt4pairIKS5_dEEES6_IiESaIS8_IKiSC_EEED2Ev
+                0x00000000019ec490       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt6vectorISt4pairINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES6_ESaIS7_EE17_M_realloc_insertIJRKS6_S6_EEEvN9__gnu_cxx17__normal_iteratorIPS7_S9_EEDpOT_
+                0x00000000019ec4a0       0x44 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt8_Rb_treeIiSt4pairIKiSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS8_ESaIS0_IKS8_dEEEESt10_Select1stISF_ES9_IiESaISF_EE8_M_eraseEPSt13_Rb_tree_nodeISF_E
+                0x00000000019ec4e4       0x14 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt8_Rb_treeIiSt4pairIKiSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS8_ESaIS0_IKS8_dEEEESt10_Select1stISF_ES9_IiESaISF_EE12_M_drop_nodeEPSt13_Rb_tree_nodeISF_E
+                0x00000000019ec4f8       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt8_Rb_treeIiSt4pairIKiSt3mapINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEdSt4lessIS8_ESaIS0_IKS8_dEEEESt10_Select1stISF_ES9_IiESaISF_EE22_M_emplace_hint_uniqueIJRKSt21piecewise_construct_tSt5tupleIJRS1_EESP_IJEEEEESt17_Rb_tree_iteratorISF_ESt23_Rb_tree_const_iteratorISF_EDpOT_
+                0x00000000019ec508       0x30 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE22_M_emplace_hint_uniqueIJRKSt21piecewise_construct_tSt5tupleIJOS5_EESJ_IJEEEEESt17_Rb_tree_iteratorIS8_ESt23_Rb_tree_const_iteratorIS8_EDpOT_
+                0x00000000019ec538       0x2c /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE22_M_emplace_hint_uniqueIJRKSt21piecewise_construct_tSt5tupleIJRS7_EESJ_IJEEEEESt17_Rb_tree_iteratorIS8_ESt23_Rb_tree_const_iteratorIS8_EDpOT_
+                0x00000000019ec564       0x2c /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .gcc_except_table._ZNSt8_Rb_treeINSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEESt4pairIKS5_dESt10_Select1stIS8_ESt4lessIS5_ESaIS8_EE17_M_construct_nodeIJRKSt21piecewise_construct_tSt5tupleIJRS7_EESJ_IJEEEEEvPSt13_Rb_tree_nodeIS8_EDpOT_
+                0x00000000019ec590       0x30 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+
+.gnu_extab
+ *(.gnu_extab*)
+
+.exception_ranges
+ *(.exception_ranges*)
+                0x00000000019edda8                . = DATA_SEGMENT_ALIGN (CONSTANT (MAXPAGESIZE), CONSTANT (COMMONPAGESIZE))
+
+.eh_frame
+ *(.eh_frame)
+ *(.eh_frame.*)
+
+.gnu_extab
+ *(.gnu_extab)
+
+.gcc_except_table
+ *(.gcc_except_table .gcc_except_table.*)
+
+.exception_ranges
+ *(.exception_ranges*)
+
+.tdata          0x00000000019edda8        0x8
+                [!provide]                        PROVIDE (__tdata_start = .)
+ *(.tdata .tdata.* .gnu.linkonce.td.*)
+ .tdata         0x00000000019edda8        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+
+.tbss           0x00000000019eddb0       0xcb
+ *(.tbss .tbss.* .gnu.linkonce.tb.*)
+ .tbss          0x00000000019eddb0       0xcb /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ *(.tcommon)
+
+.preinit_array  0x00000000019eddb0        0x0
+                [!provide]                        PROVIDE (__preinit_array_start = .)
+ *(.preinit_array)
+                [!provide]                        PROVIDE (__preinit_array_end = .)
+
+.init_array     0x00000000019eddb0       0x28
+                [!provide]                        PROVIDE (__init_array_start = .)
+ *(SORT_BY_INIT_PRIORITY(.init_array.*) SORT_BY_INIT_PRIORITY(.ctors.*))
+ *(.init_array EXCLUDE_FILE(*crtend?.o *crtend.o *crtbegin?.o *crtbegin.o) .ctors)
+ .init_array    0x00000000019eddb0        0x8 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+ .init_array    0x00000000019eddb8        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .init_array    0x00000000019eddc0       0x10 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .init_array    0x00000000019eddd0        0x8 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+                [!provide]                        PROVIDE (__init_array_end = .)
+
+.fini_array     0x00000000019eddd8        0x8
+                [!provide]                        PROVIDE (__fini_array_start = .)
+ *(SORT_BY_INIT_PRIORITY(.fini_array.*) SORT_BY_INIT_PRIORITY(.dtors.*))
+ *(.fini_array EXCLUDE_FILE(*crtend?.o *crtend.o *crtbegin?.o *crtbegin.o) .dtors)
+ .fini_array    0x00000000019eddd8        0x8 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+                [!provide]                        PROVIDE (__fini_array_end = .)
+
+.ctors
+ *crtbegin.o(.ctors)
+ *crtbegin?.o(.ctors)
+ *(EXCLUDE_FILE(*crtend?.o *crtend.o) .ctors)
+ *(SORT_BY_NAME(.ctors.*))
+ *(.ctors)
+
+.dtors
+ *crtbegin.o(.dtors)
+ *crtbegin?.o(.dtors)
+ *(EXCLUDE_FILE(*crtend?.o *crtend.o) .dtors)
+ *(SORT_BY_NAME(.dtors.*))
+ *(.dtors)
+
+.jcr
+ *(.jcr)
+
+.data.rel.ro    0x00000000019edde0        0x0
+ *(.data.rel.ro.local* .gnu.linkonce.d.rel.ro.local.*)
+ *(.data.rel.ro .data.rel.ro.* .gnu.linkonce.d.rel.ro.*)
+ .data.rel.ro   0x00000000019edde0        0x0 /lib/x86_64-linux-gnu/crt1.o
+
+.dynamic        0x00000000019edde0      0x210
+ *(.dynamic)
+ .dynamic       0x00000000019edde0      0x210 /lib/x86_64-linux-gnu/crt1.o
+                0x00000000019edde0                _DYNAMIC
+
+.got            0x00000000019edff0       0x10
+ *(.got)
+ .got           0x00000000019edff0       0x10 /lib/x86_64-linux-gnu/crt1.o
+ *(.igot)
+                0x00000000019eefe8                . = DATA_SEGMENT_RELRO_END (., (SIZEOF (.got.plt) >= 0x18)?0x18:0x0)
+
+.got.plt        0x00000000019ee000      0x290
+ *(.got.plt)
+ .got.plt       0x00000000019ee000      0x290 /lib/x86_64-linux-gnu/crt1.o
+                0x00000000019ee000                _GLOBAL_OFFSET_TABLE_
+ *(.igot.plt)
+ .igot.plt      0x00000000019ee290        0x0 /lib/x86_64-linux-gnu/crt1.o
+
+.data           0x00000000019ee290       0x88
+ *(.data .data.* .gnu.linkonce.d.*)
+ .data          0x00000000019ee290        0x4 /lib/x86_64-linux-gnu/crt1.o
+                0x00000000019ee290                data_start
+                0x00000000019ee290                __data_start
+ .data          0x00000000019ee294        0x0 /lib/x86_64-linux-gnu/crti.o
+ *fill*         0x00000000019ee294        0x4 
+ .data          0x00000000019ee298        0x8 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+                0x00000000019ee298                __dso_handle
+ .data          0x00000000019ee2a0        0x4 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ *fill*         0x00000000019ee2a4        0xc 
+ .data          0x00000000019ee2b0       0x40 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .data._ZZN6strata4core7glmknob5slotsEvE1s
+                0x00000000019ee2f0       0x28 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x00000000019ee2f0                strata::core::glmknob::slots()::s
+ .data          0x00000000019ee318        0x0 /usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS)
+ .data          0x00000000019ee318        0x0 /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+ .data          0x00000000019ee318        0x0 /lib/x86_64-linux-gnu/crtn.o
+
+.tm_clone_table
+                0x00000000019ee318        0x0
+ .tm_clone_table
+                0x00000000019ee318        0x0 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+ .tm_clone_table
+                0x00000000019ee318        0x0 /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+
+.data1
+ *(.data1)
+                0x00000000019ee318                _edata = .
+                [!provide]                        PROVIDE (edata = .)
+                0x00000000019ee318                . = .
+                0x00000000019ee318                __bss_start = .
+
+.bss            0x00000000019ee320      0x7f0
+ *(.dynbss)
+ .dynbss        0x00000000019ee320       0x48 /lib/x86_64-linux-gnu/crt1.o
+                0x00000000019ee320                stdout@@GLIBC_2.2.5
+                0x00000000019ee340                __environ@@GLIBC_2.2.5
+                0x00000000019ee340                _environ@@GLIBC_2.2.5
+                0x00000000019ee340                environ@@GLIBC_2.2.5
+                0x00000000019ee360                stderr@@GLIBC_2.2.5
+ *(.bss .bss.* .gnu.linkonce.b.*)
+ .bss           0x00000000019ee368        0x0 /lib/x86_64-linux-gnu/crt1.o
+ .bss           0x00000000019ee368        0x0 /lib/x86_64-linux-gnu/crti.o
+ .bss           0x00000000019ee368        0x1 /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+ *fill*         0x00000000019ee369        0x3 
+ .bss           0x00000000019ee36c        0x4 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+ .bss._ZN6strata8platform20env_aliases_at_startE
+                0x00000000019ee370        0x1 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x00000000019ee370                strata::platform::env_aliases_at_start
+ *fill*         0x00000000019ee371        0x7 
+ .bss._ZGVN6strata8platform20env_aliases_at_startE
+                0x00000000019ee378        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x00000000019ee378                guard variable for strata::platform::env_aliases_at_start
+ .bss           0x00000000019ee380      0x648 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .bss._ZZN4glmd19random_routing_seedEvE4seed
+                0x00000000019ee9c8        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x00000000019ee9c8                glmd::random_routing_seed()::seed
+ .bss._ZGVZN4glmd19random_routing_seedEvE4seed
+                0x00000000019ee9d0        0x8 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+                0x00000000019ee9d0                guard variable for glmd::random_routing_seed()::seed
+ *fill*         0x00000000019ee9d8        0x8 
+ .bss           0x00000000019ee9e0      0x128 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+ .bss           0x00000000019eeb08        0x1 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+ .bss           0x00000000019eeb09        0x0 /usr/lib/x86_64-linux-gnu/libc_nonshared.a(atexit.oS)
+ .bss           0x00000000019eeb09        0x0 /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+ .bss           0x00000000019eeb09        0x0 /lib/x86_64-linux-gnu/crtn.o
+ *(COMMON)
+                0x00000000019eeb10                . = ALIGN ((. != 0x0)?0x8:0x1)
+ *fill*         0x00000000019eeb09        0x7 
+
+.lbss
+ *(.dynlbss)
+ *(.lbss .lbss.* .gnu.linkonce.lb.*)
+ *(LARGE_COMMON)
+                0x00000000019eeb10                . = ALIGN (0x8)
+                0x00000000019eeb10                . = SEGMENT_START ("ldata-segment", .)
+
+.lrodata
+ *(.lrodata .lrodata.* .gnu.linkonce.lr.*)
+
+.ldata          0x00000000019f0b10        0x0
+ *(.ldata .ldata.* .gnu.linkonce.l.*)
+                0x00000000019f0b10                . = ALIGN ((. != 0x0)?0x8:0x1)
+                0x00000000019f0b10                . = ALIGN (0x8)
+                0x00000000019eeb10                _end = .
+                [!provide]                        PROVIDE (end = .)
+                0x00000000019f0b10                . = DATA_SEGMENT_END (.)
+
+.stab
+ *(.stab)
+
+.stabstr
+ *(.stabstr)
+
+.stab.excl
+ *(.stab.excl)
+
+.stab.exclstr
+ *(.stab.exclstr)
+
+.stab.index
+ *(.stab.index)
+
+.stab.indexstr
+ *(.stab.indexstr)
+
+.comment        0x0000000000000000       0xa4
+ *(.comment)
+ .comment       0x0000000000000000       0x2d /usr/lib/gcc/x86_64-linux-gnu/11/crtbegin.o
+                                         0x2e (size before relaxing)
+ .comment       0x000000000000002d       0x77 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test.o
+                                         0x78 (size before relaxing)
+ .comment       0x00000000000000a4       0x78 /root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/glm_fast.cu.o
+ .comment       0x00000000000000a4       0x78 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(glm_batch.cu.o)
+ .comment       0x00000000000000a4       0x78 /root/autodl-tmp/project-maya/build-musa/libstrata_kernels.a(exl3_stub_musa.cpp.o)
+ .comment       0x00000000000000a4       0x2e /usr/lib/gcc/x86_64-linux-gnu/11/crtend.o
+
+.gnu.build.attributes
+ *(.gnu.build.attributes .gnu.build.attributes.*)
+
+.debug
+ *(.debug)
+
+.line
+ *(.line)
+
+.debug_srcinfo
+ *(.debug_srcinfo)
+
+.debug_sfnames
+ *(.debug_sfnames)
+
+.debug_aranges
+ *(.debug_aranges)
+
+.debug_pubnames
+ *(.debug_pubnames)
+
+.debug_info
+ *(.debug_info .gnu.linkonce.wi.*)
+
+.debug_abbrev
+ *(.debug_abbrev)
+
+.debug_line
+ *(.debug_line .debug_line.* .debug_line_end)
+
+.debug_frame
+ *(.debug_frame)
+
+.debug_str
+ *(.debug_str)
+
+.debug_loc
+ *(.debug_loc)
+
+.debug_macinfo
+ *(.debug_macinfo)
+
+.debug_weaknames
+ *(.debug_weaknames)
+
+.debug_funcnames
+ *(.debug_funcnames)
+
+.debug_typenames
+ *(.debug_typenames)
+
+.debug_varnames
+ *(.debug_varnames)
+
+.debug_pubtypes
+ *(.debug_pubtypes)
+
+.debug_ranges
+ *(.debug_ranges)
+
+.debug_addr
+ *(.debug_addr)
+
+.debug_line_str
+ *(.debug_line_str)
+
+.debug_loclists
+ *(.debug_loclists)
+
+.debug_macro
+ *(.debug_macro)
+
+.debug_names
+ *(.debug_names)
+
+.debug_rnglists
+ *(.debug_rnglists)
+
+.debug_str_offsets
+ *(.debug_str_offsets)
+
+.debug_sup
+ *(.debug_sup)
+
+.gnu.attributes
+ *(.gnu.attributes)
+
+/DISCARD/
+ *(.note.GNU-stack)
+ *(.gnu_debuglink)
+ *(.gnu.lto_*)
+OUTPUT(/root/autodl-tmp/project-maya/tools/experiments/q6_dense_dispatch/shared_test elf64-x86-64)

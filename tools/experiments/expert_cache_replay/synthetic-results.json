@@ -1,0 +1,62 @@
+[
+  {
+    "condition_only": true,
+    "policy": "compressed_only",
+    "stats": {
+      "accesses": 55,
+      "misses": 17,
+      "h2d_bytes": 122552320,
+      "peak_bytes_gpu_1": 64880928,
+      "compressed_hits": 38,
+      "evictions": 8
+    },
+    "per_gpu": {
+      "1": {
+        "compute_ms": 8.284572010000009,
+        "h2d_ms": 12.057953774499996,
+        "expand_ms": 0.0,
+        "serial_ms": 20.34252578449998,
+        "perfect_overlap_lower_bound_ms": 17.781839890499985
+      }
+    },
+    "model_limits": [
+      "RAM compressed copy always available; no disk",
+      "synchronous build publication after each expert; no real asynchronous timing",
+      "shared byte-budget LRU with causal cumulative-count admission",
+      "costs are standalone expert measurements, not production kernel measurements",
+      "overlap figure is optimistic bound, not a schedulable timeline"
+    ]
+  },
+  {
+    "condition_only": true,
+    "policy": "selective_expanded",
+    "stats": {
+      "accesses": 55,
+      "misses": 17,
+      "h2d_bytes": 122552320,
+      "peak_bytes_gpu_1": 64880928,
+      "compressed_hits": 3,
+      "builds": 2,
+      "expand_read_bytes": 14417920,
+      "expand_write_bytes": 34340864,
+      "expanded_hits": 35,
+      "evictions": 11
+    },
+    "per_gpu": {
+      "1": {
+        "compute_ms": 6.061771648749995,
+        "h2d_ms": 12.057953774499996,
+        "expand_ms": 0.406925723,
+        "serial_ms": 18.526651146249986,
+        "perfect_overlap_lower_bound_ms": 15.81533667024999
+      }
+    },
+    "model_limits": [
+      "RAM compressed copy always available; no disk",
+      "synchronous build publication after each expert; no real asynchronous timing",
+      "shared byte-budget LRU with causal cumulative-count admission",
+      "costs are standalone expert measurements, not production kernel measurements",
+      "overlap figure is optimistic bound, not a schedulable timeline"
+    ]
+  }
+]

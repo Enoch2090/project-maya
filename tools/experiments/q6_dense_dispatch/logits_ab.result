@@ -1,0 +1,5 @@
+off rc=0 T 785 
+on rc=0 T 785 
+off2 rc=0 T 785 
+on2 rc=0 T 785 
+LOGITS_AB_DONE
