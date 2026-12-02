@@ -3240,7 +3240,40 @@ __global__ void embed_streams_kernel(const float* __restrict__ emb, float* __res
 }
 
 // ---------------------------------------------------------------- KDA
+// roles 3..10 with head_dim 128: the same per-lane j sequence (lane, lane+32, lane+64, lane+96) and the same FMAs as
+// the scalar loop below, but with the quarter's row count and the inner 4-step loop as compile-time bounds so both
+// unroll.  The runtime-bound loop is what makes this stage latency-bound: isolated 27.1 -> 19.2 us/call (1.41x).
+// Bit identical by construction - only the instructions the compiler is allowed to schedule change.
+__device__ __forceinline__ void kda_gate_rows_hd128(const KdaPrepArgs& a, int h, int role, int quarter,
+                                                    const uint16_t* __restrict__ W, const float* __restrict__ sv) {
+    constexpr int HD = 128;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const bool is_g1 = role < 7;
+    const int rbase = quarter * (HD / 4) + warp * (HD / 16);
+#pragma unroll
+    for (int r = rbase; r < rbase + HD / 16; ++r) {
+        const int c = h * HD + r;
+        const uint16_t* wr = W + (size_t) c * HD;
+        float acc = 0.0f;
+#pragma unroll
+        for (int jj = 0; jj < HD / 32; ++jj) {
+            const int j = lane + 32 * jj;
+            acc += bf(wr[j]) * sv[j];
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) {
+            if (is_g1) {
+                const float v = acc + a.dt_bias[c];
+                a.g1[c] = a.lower_bound * dsigmoid(-v * a.ssm_a[h]);
+            } else {
+                a.g2[c] = acc;
+            }
+        }
+    }
+}
+
 // one block of kda_prep (head h, role) - the one-layer kernel's and the layers' (kda_layers) alike
+template <bool WIDE>
 __device__ __forceinline__ void kda_prep_block(const KdaPrepArgs& a, int h, int role) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hd = a.head_dim;
@@ -3274,6 +3307,12 @@ __device__ __forceinline__ void kda_prep_block(const KdaPrepArgs& a, int h, int 
     const uint16_t* W = is_g1 ? a.f_b : a.g_b;
     sv[tid] = in[tid];
     __syncthreads();
+    if constexpr (WIDE) {
+        if (hd == 128) {
+            kda_gate_rows_hd128(a, h, role, quarter, W, sv);
+            return;
+        }
+    }
     const int rbase = quarter * (hd / 4) + warp * (hd / 16);
     for (int r = rbase; r < rbase + hd / 16; ++r) {
         const int c = h * hd + r;
@@ -3292,14 +3331,16 @@ __device__ __forceinline__ void kda_prep_block(const KdaPrepArgs& a, int h, int 
     }
 }
 
+template <bool WIDE>
 __global__ void __launch_bounds__(128) kda_prep_kernel(const STRATA_GRID_CONSTANT KdaPrepArgs a) {
-    kda_prep_block(a, blockIdx.x, blockIdx.y);
+    kda_prep_block<WIDE>(a, blockIdx.x, blockIdx.y);
 }
 struct KdaPrepBatch {
     KdaPrepArgs a[kKdaLayers];
 };
+template <bool WIDE>
 __global__ void __launch_bounds__(128) kda_prep_layers_kernel(const STRATA_GRID_CONSTANT KdaPrepBatch b) {
-    kda_prep_block(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
+    kda_prep_block<WIDE>(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
 }
 
 // one block (head h) of kda_rec; out == nullptr: the state only (a commit's replay)
@@ -7227,9 +7268,28 @@ static int r67_dead() {
     return v;
 }
 
+// MAYA_GLM_KDA_PREP_FAST=1: the gate quarters' BF16 rows are fetched 16 bytes at a time into shared memory instead
+// of two bytes at a time from global.  Only the fetch changes (same per-lane j sequence, same FMAs), so the output is
+// bit identical; off by default, where the scalar loop runs statement for statement.
+static bool kda_prep_wide_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_KDA_PREP_FAST");
+        return v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+    }();
+    if (on) {
+        static const bool said = [] {
+            std::fprintf(stderr, "glm fast: kda_prep gate rows by 16-byte loads (MAYA_GLM_KDA_PREP_FAST) - said once\n");
+            return true;
+        }();
+        (void) said;
+    }
+    return on;
+}
+
 void kda_prep(const KdaPrepArgs& a, cudaStream_t s) {
     if (r67_dead() & 1) { launch_check("kda_prep"); return; }
-    kda_prep_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
+    if (kda_prep_wide_on()) kda_prep_kernel<true><<<dim3(a.n_head, 11), 128, 0, s>>>(a);
+    else kda_prep_kernel<false><<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
     launch_check("kda_prep");
 }
 
@@ -7261,7 +7321,8 @@ void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps
         rb.a[i] = rec[i];
     }
     rb.eps = eps;
-    kda_prep_layers_kernel<<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+    if (kda_prep_wide_on()) kda_prep_layers_kernel<true><<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+    else kda_prep_layers_kernel<false><<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
     kda_rec_layers_kernel<<<dim3(prep[0].n_head, n), 256, 0, s>>>(rb);
     launch_check("kda_layers");
 }

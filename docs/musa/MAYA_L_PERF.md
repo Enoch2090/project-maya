@@ -10,7 +10,7 @@ campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_
 
 | | delivered configuration | engine default |
 |---|---|---|
-| **decode**, 32K context + 32K output, one stream | **20.20 tok/s** (49.5 ms/token) | 18.81 tok/s |
+| **decode**, 32K context + 32K output, one stream | **20.25 tok/s** (49.4 ms/token) | 18.81 tok/s |
 | **prefill**, 32K prompt | **960 tok/s** (34.1 s) | 780.6 tok/s |
 | start to `READY` | ~40 s | |
 
@@ -22,12 +22,13 @@ MAYA_GLM_HC_SPLIT=1
 MAYA_GLM_DEQ_FAST=1
 MAYA_GLM_PREFILL_BAND_PACK=1
 MAYA_GLM_Q6_MERGED=1
+MAYA_GLM_KDA_PREP_FAST=1
 ```
 
 `tools/run_mayal_final.sh` is the launcher that was measured. Two independent runs of it agree
 to 0.02% on prefill.
 
-## The six changes that paid
+## The seven changes that paid
 
 Each is a separate effect; they do not add up into one number.
 
@@ -202,6 +203,31 @@ registers climb 37/51/75/116 across R=1/2/4/8 and occupancy falls 54% → 17% (t
 dsa_attn ILP attempt). The earlier claim that these GEMVs run at 46–61% of the pure-read ceiling was
 also wrong: a flat 1–2 GB read on this card reaches **745–752 GB/s**, not 340 (340 was a 57.7 MB
 working set); against the same-format probes these kernels run at 87–94%, the same place MoE sits.
+
+### 7. `MAYA_GLM_KDA_PREP_FAST=1`: head_dim as a compile-time 128 (decode +0.235%)
+
+`kda_prep` ran its two loops over `hd` as a runtime parameter, so neither could unroll and the four
+loads a row became a serial dependency chain. Making `head_dim == 128` a compile-time constant and
+unrolling both loops — same per-lane j sequence, same FMA order, hence bit identical — took it from
+33.75 to **25.24 µs a call (1.34×)**, 124.3 → 166.2 GB/s, 0.304 → 0.227 ms/token.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **20.200 → 20.2475 tok/s (+0.235%)**, the two arms fully separated |
+| bit identity | OFF and ON both give `448d3cf7` / `297f8d5a` / `00dd6a7b` |
+
+**What did not work here on the way**: widening the 2-byte loads through shared memory, which is the
+trick that gave Q6_MERGED its 2.53% — it made this one **35.3 against 33.8 µs**, because 32 lanes
+each reading 2 B already is one 64 B coalesced access with no redundant instruction. The trick was
+specific to "two 16-bit loads assembling one word", not to "loads are narrow".
+
+**Two sibling kernels were measured and rejected** (bit-exact implementations, both slower): `dsa_select`
+with a 4-pass stable LSD radix (129.9 → 143.9 µs) and `kda_rec` with the state staged in shared memory
+(52.7 → 78.3–98.3 µs). Both taught a hard number: a `__syncthreads()` in a 1024-thread block costs
+**31 ns** here, so barriers are not the problem; `uint16` shared traffic is expensive (the same radix
+with `uint32` histograms ran 201.7 → 143.8 µs); and `__match_any_sync` is unusable on MUSA
+(**355 µs a call** — only ballot works). With 72 bit-identical test cases the radix was correct, just
+slower: the sort's serial segments sit on one CTA and the bitonic reaches ~64.8 µs against ~78.7.
 
 ## What was tried and did not work — and the one pattern behind it
 
