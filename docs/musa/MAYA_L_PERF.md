@@ -10,7 +10,7 @@ campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_
 
 | | delivered configuration | engine default |
 |---|---|---|
-| **decode**, 32K context + 32K output, one stream | **20.25 tok/s** (49.4 ms/token) | 18.81 tok/s |
+| **decode**, 32K context + 32K output, one stream | **20.31 tok/s** (49.2 ms/token) | 18.81 tok/s |
 | **prefill**, 32K prompt | **960 tok/s** (34.1 s) | 780.6 tok/s |
 | start to `READY` | ~40 s | |
 
@@ -23,12 +23,13 @@ MAYA_GLM_DEQ_FAST=1
 MAYA_GLM_PREFILL_BAND_PACK=1
 MAYA_GLM_Q6_MERGED=1
 MAYA_GLM_KDA_PREP_FAST=1
+MAYA_GLM_MV_SHAPE=2,1,4,-1
 ```
 
 `tools/run_mayal_final.sh` is the launcher that was measured. Two independent runs of it agree
 to 0.02% on prefill.
 
-## The seven changes that paid
+## The eight changes that paid
 
 Each is a separate effect; they do not add up into one number.
 
@@ -228,6 +229,33 @@ with a 4-pass stable LSD radix (129.9 → 143.9 µs) and `kda_rec` with the stat
 with `uint32` histograms ran 201.7 → 143.8 µs); and `__match_any_sync` is unusable on MUSA
 (**355 µs a call** — only ballot works). With 72 bit-identical test cases the radix was correct, just
 slower: the sort's serial segments sit on one CTA and the bitonic reaches ~64.8 µs against ~78.7.
+
+### 8. `MAYA_GLM_MV_SHAPE=2,1,4,-1`: four waves a block, not eight (decode +0.22%)
+
+`wpb` (waves a block) takes 4 or 8 and the engine used 8. **That default came from a Radeon 8065S
+APU sweep and had never been re-run on MUSA.** Re-sweeping the same knob on this card, with everything
+else at the delivered settings, puts 4 ahead on five of six shapes (head +4.3%, dense_down +2.5%,
+kda_out +2.3%, kda_proj +1.6%, dining_gu +1.5%, and `shexp_gu` −2.5%): PROF 28.57 → 28.33 ms/token.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **20.265 → 20.310 tok/s (+0.22%)**, the two arms fully separated (B's lowest 20.29 > A's highest 20.27) |
+| per token | 49.3475 → 49.245 ms |
+| bit identity | token md5 unchanged on all three baselines |
+
+**No code changed** — `MAYA_GLM_MV_SHAPE` already existed. The lesson is the same one this campaign kept
+running into: a number measured on one platform is not a default on another.
+
+**The decode GEMV is priced by the row, not by the byte.** IQ3_S costs **19.15 ns a row** (1760 B) and
+dense Q6_K **15.38 ns a row** (3360 B): the bytes differ 1.91×, the cost only 1.245×. Against this
+card's flat read (747–751 GB/s) MoE's 105 GB/s looks like 14%, but the R45 sweep (KU/NW/RB, every arm
+negative) and the fact that dense Q6_K sits at the same 37–43% both say that gap **is the price of one
+dequantise a row**, not headroom. `Q6_MERGED`'s 11.5% came from removing one instruction, which is the
+only thing that moves this number.
+
+**The two shape-const candidates that motivated this sweep were both already done**: the dense GEMV's
+k loop is `#pragma unroll U` with U a template parameter (`r=2,u=1` is the optimum, which is the
+default), and the MoE's k unroll is `KU`, scanned in R45 where every arm was negative.
 
 ## What was tried and did not work — and the one pattern behind it
 
