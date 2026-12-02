@@ -11,7 +11,7 @@ campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_
 | | delivered configuration | engine default |
 |---|---|---|
 | **decode**, 32K context + 32K output, one stream | **19.70 tok/s** (50.8 ms/token) | 18.81 tok/s |
-| **prefill**, 32K prompt | **811 tok/s** (40.4 s) | 780.6 tok/s |
+| **prefill**, 32K prompt | **954 tok/s** (34.3 s) | 780.6 tok/s |
 | start to `READY` | ~40 s | |
 
 ```bash
@@ -19,12 +19,14 @@ campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_
 --prefill 6144
 MAYA_GLM_SPEC_BOUNDARY_N=8
 MAYA_GLM_HC_SPLIT=1
+MAYA_GLM_DEQ_FAST=1
+MAYA_GLM_PREFILL_BAND_PACK=1
 ```
 
 `tools/run_mayal_final.sh` is the launcher that was measured. Two independent runs of it agree
 to 0.02% on prefill.
 
-## The three changes that paid
+## The five changes that paid
 
 Each is a separate effect; they do not add up into one number.
 
@@ -64,6 +66,110 @@ sequential phases, so this is not a trade — both improve.
 The automatic split is tuned for decode; this one balances the four cards' prefill chains.
 `12,23,34` also sits exactly at the expert-pool ceiling (no card holds more than ~12 MoE layers,
 card 3 holds 11 plus the draft), which turned out to matter for the next section.
+
+### 4. `MAYA_GLM_DEQ_FAST=1`: wider dequantise CTAs for IQ3_S, IQ4_XS and Q5_K (prefill +10.02%)
+
+**Why this one is different from the eight routes below.** The MoE weights are expanded to FP16
+before the cuBLAS GEMM (MMQ itself is slower on MUSA, so FP16 is the right path here — see
+[MMQ_MUSA_FEASIBILITY.md](MMQ_MUSA_FEASIBILITY.md)). That expansion runs once per chunk over every
+expert, and since a chunk of 2048 tokens already routes to all 288 experts, **its cost is per chunk,
+not per token**: 803 ms of the 1490 ms per-chunk fixed cost, 54% of it.
+
+The ggml kernel this replaces is one warp per CTA. On a 56-SM card that caps occupancy at **17%**,
+and it writes **109 GB/s** where the same bytes written 16 at a time reach 680. Four warps per CTA
+plus one 16-byte store per lane gives **222.9 GB/s (2.04× isolated)**; inside the engine the same
+kernel measures 1.81× (batch shape and L2 differ) and `res_deq` falls 839.8 → 589.1 ms per chunk
+with **no other phase moving** (`res_x16` −0.1 ms, every other phase ±0.2). That last point is the
+one to keep: the companion experiment that put the *old* kernel on a second stream moved the same
+32-time into `res_x16` and lost 2.26%. **Speeding the kernel up removes the time; moving it to
+another stream only changes which phase pays it.**
+
+| format | today | widened CTA | isolated | layers | engine `res_deq` |
+|---|---:|---:|---:|---:|---|
+| IQ3_S (gate/up) | 109.4 GB/s | **222.9** | 2.04× | all | 1.81× |
+| IQ4_XS (down) | 95.6 | **326.6** | 3.42× | 34 | 1.72× |
+| Q5_K (down) | 109.5 | 160.5 | 1.47× | 8 | — |
+
+| | |
+|---|---|
+| ABBA, `MAYA_GLM_DEQ_FAST` off → on, no PROF | **810.85 → 892.08 tok/s (+10.02%)** (off 810.77/810.74/811.05, on 892.44/891.60/891.95/892.31) |
+| step by step | baseline 810.76 → IQ3_S 865.10 (+6.72%) → +IQ4_XS 883.69 (+2.15% more) → +Q5_K 892.08 (+0.95% more) |
+| engine `res_deq` per chunk | 839.8 → **493.9 ms (−41.2%)** after the first two formats |
+| other phases | `res_x16` −0.1, every other phase within ±0.6 — **no phase takes the time back** |
+| bit identity | `DEQ_CHECK` 0 bad on all three types; token md5 unchanged on 16K/32K |
+| pre-existing path | `MAYA_GLM_DEQ_FAST` off runs the ggml kernels unchanged |
+
+`--prefill 6144` stays. With the smaller fixed cost the optimum moves left: measured 5120 (885.85)
+against 6144 (883.65) after the first two formats, +0.25% — near the ABBA spread, so the configuration
+is unchanged.
+
+**What is left in α, and why it is not waste.** After the dequantise work, α is about 1090 ms/chunk:
+
+| | ms/chunk | what it is |
+|---|---:|---|
+| `res_deq` | 471 | **writes 152 GB of FP16 weights at 399 GB/s** — read+write mixed peaks near 366/465, so no headroom |
+| `res_gemm_gu + dn` | 637 | **reads the same 152 GB back at 239 GB/s** (isolated same-shape is 292; the 18% gap is batch shape and L2, worth about 120 ms/chunk = +2% end to end) |
+| everything else | ~200 | hc (already split), activations, copyout, kda |
+
+**So the 1022 ms is the entrance fee for using the tensor cores at all, not a panel artefact.** Three
+measurements closed the alternatives:
+
+- **Panels cannot move.** `mublasGemmStridedBatchedEx` charges per `ceil(M/256)` row panel — M=256
+  costs 1.840 ms, M=257 costs 3.535 ms, a doubling — and inside one panel **the row count is free**:
+  isolated M=128 / 227 / 256 measure 14.535 / 14.707 / 14.693 ms, because that band is weight-read
+  bound, not compute bound. Sweeping `MAYA_GLM_PREFILL_TILE` over 128/192/256/384/512 puts 256 at the
+  top (711.7 / 727.5 / 744.1 / 737.6 / 738.6 tok/s).
+- **Reading the quantised weights straight into the GEMM is slower.** Same chunk, layer, routing and
+  activation, `MAYA_GLM_PREFILL_BLAS=0` (MMQ): the MoE block goes 1626 → 2097 ms/chunk and the end to
+  end **873.01 → 782.89 tok/s (−10.3%)**. The 174 GB the dequantise writes and the GEMM reads back is
+  cheaper than making the GEMM read IQ3_S.
+- **The fused tensor-core path is not close.** `MAYA_PF_WMMA` had a real bug (a physical-warp-width
+  assumption, now fixed in the working tree) and then measured **2166 ms per layer against 236 for the
+  FP16 path (9.2× slower)**, 48.6 tok/s end to end: 128 threads over that tile shape need 256
+  accumulators a thread and spill to 1.0 TFLOP/s. 512-thread blocks reach 1.6 TFLOP/s, still an order
+  of magnitude off. `glm_prefill.cu:271` still calls this "round 2's open bug"; that comment is stale.
+
+R30's 256-row panel is still a small win at the delivered chunk (TILE=256 vs TILE=0: 407.2 vs 417.5 ms
+gu, +0.10–0.84% end to end) and **a small loss at 8192 tokens** (825.99 vs 832.55) — the panel saving is
+outweighed by the smaller batches. The delivered 5504-token chunk keeps the default.
+
+### 5. `MAYA_GLM_PREFILL_BAND_PACK=1`: seven panels a call instead of 2.4 (prefill +6.99%)
+
+**One kernel's price is not one panel's price.** Measured over nb 1–32 and M 256–5372, a
+`mublasGemmStridedBatchedEx` call costs about **0.366 × ceil(P/3.5) ms (gate/up) + 0.200 ×
+ceil(P/3.5) ms (down)**, where P is the number of 256-row panels the call carries. **A wave holds
+3.5 panels**; a call that carries 2.4 pays for a wave it does not fill. The per-panel price runs
+0.368 ms at P=1, 0.107 at P=7, 0.104 at P=14, and 0.136 at P=8 — **P=4 and P=8 are cliffs** (one
+wave too many).
+
+Prefill issued 20,636 merged calls for a 32K prompt, **55% of them carrying a single expert**,
+because the R30 tile-band rule flushes whenever the next expert's row count crosses a 256-row
+boundary and the slot order has nothing to do with row counts. The fix is to order the row space
+by band and flush at **14 panels** instead of at a band change:
+
+- the resident-slot loop becomes two passes: claim + record each expert's rows, then assign
+  `h_base`/`h_bounds` in band order (1-panel experts, then 2-panel, then the >512-row experts that
+  run alone, then the empty slots that used to sit between them and flush every time);
+- `run_set_q` takes a `perm` so the weight pointer follows the slot, not the traversal index;
+- the flush test is `panels + p > 14`, **before** the 16-member cap — placing it after means the
+  batched never reaches 14.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **891.47 → 953.80 tok/s (+6.99%)**, spread 0.04% / 0.07% |
+| panels per call | **2.38 → 14** (p=1 band: 14 members; p=2 band: 7 members) |
+| bit identity | OFF and ON both give `448d3cf7` / `297f8d5a` / `00dd6a7b` |
+| what did not change | panels total (Σceil(r/256) = 13,010/chunk), staging memory (bn_alloc × kRowCap), the >512-row path, the dequantise |
+
+**Why the row-space reorder is bit-identical**: `moe_combine_add` reduces a token's experts in
+**route order**, independent of where its rows sit; and the window `W = T × n_exp_used` spans the
+whole row space, so each layer combines once. Neither `contiguous` nor `fits` can fail. A wrong
+`perm` would corrupt the values, not change the last bit — and the md5s say it does not.
+
+**What was measured and rejected on the way**: broadcasting the >512-row experts with
+`strideA=0` (1.00× — the single call at M=nrows already exposes the same panels); packing by
+row-count band *without* reordering (the bands are not contiguous — 55% single-member batches);
+and the 8-panel target (a wave too many, 0.136 against 0.104).
 
 ## What was tried and did not work — and the one pattern behind it
 
