@@ -11,12 +11,12 @@ campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_
 | | delivered configuration | engine default |
 |---|---|---|
 | **decode**, 32K context + 32K output, one stream | **19.70 tok/s** (50.8 ms/token) | 18.81 tok/s |
-| **prefill**, 32K prompt | **954 tok/s** (34.3 s) | 780.6 tok/s |
+| **prefill**, 32K prompt | **960 tok/s** (34.1 s) | 780.6 tok/s |
 | start to `READY` | ~40 s | |
 
 ```bash
 --layer-split 12,23,34
---prefill 6144
+--prefill 5120
 MAYA_GLM_SPEC_BOUNDARY_N=8
 MAYA_GLM_HC_SPLIT=1
 MAYA_GLM_DEQ_FAST=1
@@ -48,18 +48,26 @@ between marks, so hc is 7.3% of the busy time, not the 10.7% a stage-table read 
 The change is bit identical: token md5 unchanged on 8 runs across 16K and 32K inputs, and two
 different binaries (before/after the change) give the same md5 with the flag off.
 
-### 2. `--prefill 6144`: six chunks instead of four (prefill +3.9%)
+### 2. `--prefill 5120`: more chunks, a thinner fill (prefill +4.5%)
 
 Prefill is a flow shop over four cards. With four chunks for four stations the fill and drain
-is **42% of the makespan**; six chunks spread it to **32%**. Fitting `a(T) = α + βT` to the
-measured chunk walls gives α ≈ 1.53 s/card/chunk, β ≈ 0.530 ms/token/card, so the optimum is
-`T* = sqrt(32768·α/(3β)) ≈ 5600` — and the engine actually runs **6 × 5504**. 8192 → 6144 is
-+3.90%; 5120 is +3.25%; 4096 is +1.19%; 16384 is −18.6%; 2048 does not start at all
-(`batch staging failed`, the smaller borrow lets the pool take the VRAM the staging needs).
+is **42% of the makespan**; more chunks spread it out. Fitting `a(T) = α + βT` to the measured
+chunk walls gives α ≈ 1.53 s/card/chunk and β ≈ 0.530 ms/token/card **when this section was
+measured**, so the optimum was `T* ≈ 5600` and 8192 → 6144 was +3.90% (4096 +1.19%, 16384 −18.6%,
+2048 does not start at all — the smaller borrow lets the pool take the VRAM the staging needs).
+
+**That scan was repeated at the end**, after the dequantise and band-packing changes lowered α;
+see the last paragraph of this section — the optimum moved to 5120.
 
 A side effect worth knowing: the smaller chunk borrows 4499 MB instead of 5911 MB, so decode's
 `vram_hit` goes 99.53 → 99.65% and `ram_fetch` 0.29 → 0.16/token. Prefill and decode are
 sequential phases, so this is not a trade — both improve.
+
+**The chunk size was re-scanned after the dequantise and band-packing changes, because both lower
+the per-chunk fixed cost α and the optimum `T* = sqrt(32768·α/(3β))` therefore moves left.** At the
+final configuration: 4096 → 950, 4704 → 960, **5120 → 960 (best)**, 5504 → 954, 6144 → 955,
+7168 → 940, 8192 → 891 tok/s. ABBA over 6144 against 5120: **954.08 → 959.71 (+0.59%)**, spread
+0.06% / 0.09%. The delivered script uses 5120.
 
 ### 3. `--layer-split 12,23,34`: prefill +5.9% over `auto`
 
@@ -99,7 +107,7 @@ another stream only changes which phase pays it.**
 | bit identity | `DEQ_CHECK` 0 bad on all three types; token md5 unchanged on 16K/32K |
 | pre-existing path | `MAYA_GLM_DEQ_FAST` off runs the ggml kernels unchanged |
 
-`--prefill 6144` stays. With the smaller fixed cost the optimum moves left: measured 5120 (885.85)
+`--prefill 5120` stays. With the smaller fixed cost the optimum moves left: measured 5120 (885.85)
 against 6144 (883.65) after the first two formats, +0.25% — near the ABBA spread, so the configuration
 is unchanged.
 
