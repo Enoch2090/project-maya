@@ -1,0 +1,92 @@
+# Working in this repository
+
+This is a llama.cpp fork with `strata`, a second engine (`maya`) that runs GLM-5.3-Flash on MUSA,
+ROCm, Metal and CUDA. Most of this file is about `maya`, because that is where the work is.
+
+Read [`docs/README.md`](docs/README.md) first — it indexes everything. The engine's settings manual
+is [`docs/SETTINGS.md`](docs/SETTINGS.md); the MUSA measurements are in [`docs/musa/`](docs/musa/) and
+the campaign log in [`docs/musa/perf/ROUNDS.md`](docs/musa/perf/ROUNDS.md).
+
+## Building and running
+
+```bash
+ninja -C build-musa -j32 maya          # the MUSA build (~5 min from cold, 1-6 min warm)
+./build-musa/maya --help               # flags; the env vars are all MAYA_* (docs/SETTINGS.md)
+```
+
+`maya.sh` (repository root) sets up and launches; `tools/run_mayal_final.sh` is the measured
+Maya-L delivery configuration and the place to start any reproduction.
+
+**A local build is not a delivery.** Several `MAYA_GLM_*` switches default to off and are only worth
+turning on with measurements behind them; the delivery config is the set that paid.
+
+## Measuring: the rules that were learned the hard way
+
+**A performance claim needs an ABBA, not a run.** Interleave the two arms (A B B A), four pairs,
+eight arms, and report the spread. A single run is a rumour: the 876 tok/s prefill that looked like
++8% was 865.10 under ABBA. This machine's run-to-run spread on prefill is 0.04-0.1%; a claim inside
+that is not a claim.
+
+**Never profile while measuring speed.** `MAYA_GLM_PROF` makes the stream 25% slower and the wall 11%
+slower, and it moves the *wall* far more than the stream — which is how several "we optimised X" rounds
+went sideways. Profile to explain a number you already have, never to produce it.
+
+**The denominator must be the same shape, format and card as the thing you are measuring.** Three
+denominator errors cost whole rounds:
+- "pure read is 340 GB/s" — a flat 1-2 GB read on this card is **745-752 GB/s**; 340 was a 57.7 MB
+  working set.
+- "dsa_attn reaches 2% of F32 peak" — that counted one of its two GEMMs; two-phase it is **43%**.
+- "a 256-row panel at 45% utilisation wastes half the cost" — inside one panel **the row count is
+  free** (M=128 / 227 / 256 measure 14.535 / 14.707 / 14.693 ms).
+- The four-card stage table cannot serve as the chain sum: under profiling it reads 102.41 ms, so
+  `/2 = 51.2` — **larger than the wall it is meant to explain.** Use `MAYA_GLM_SPEC_GAP` instead.
+
+**A default measured on one platform is not a default on another.** `wpb=8` for the dense GEMVs came
+from a Radeon 8065S APU sweep; re-swept on MUSA, 4 is worth +0.22%.
+
+**"This is near its ceiling" needs a number, and it is usually the wrong ceiling.** Ask "what does the
+subsystem cost *per*, and what is that unit priced at" — the campaign's wins all came from changing the
+unit: a wave of 3.5 panels for prefill's merged GEMM, a row for the decode GEMV (19.15 ns a row for
+IQ3_S against 15.38 ns for Q6_K — 1.9x the bytes for 1.25x the cost), a spin barrier for `hc3`, a
+runtime `head_dim` for `kda_prep`.
+
+## Bit identity is the safety net
+
+Every delivered change is bit identical: the token md5 must not move. That is what lets a change be
+judged on speed alone instead of on "did the arithmetic change". The baselines:
+
+| run | md5 |
+|---|---|
+| 16K prompt, 256 out, `MAYA_GLM_LOOP_THINK=0 MAYA_GLM_LOOP_ANSWER=0` | `448d3cf7fcc75d2e95d38e4ef06627b9` |
+| 32K prompt, 256 out, `--eos-ids 99999999` (same loop vars) | `297f8d5ae7f2f6dfe6068f9acaeb4c3c` |
+| 32K prompt, natural stop, `tools/run_mayal_final.sh` | `00dd6a7bb006dc3802980f67169f3c37` (11 tokens) |
+
+**The 32K/256 arm needs `--eos-ids 99999999`**, or it stops at 11 tokens and hands you the delivery arm's
+md5 instead.
+
+`MAYA_GLM_DEQ_CHECK=1` compares the dequantise kernels elementwise; it must report `0 bad`.
+
+## Traps that have already cost time
+
+- **`--prefill 6144` and `--prefill 5120` produce different token streams** (different FP16 tiling, so
+  different rounding, so occasionally a different token at temperature 0). A changed md5 across chunk
+  sizes is expected, not a bug. Compare like with like.
+- **`--layer-split` cannot help decode.** The tail group being heavier does not move the wall, because
+  the round-trip cost h exceeds the imbalance. It is a prefill knob.
+- **PROF's stage ledger is not free, and `MAYA_GLM_R63_STAGE=1` much less so** (28.49 against 24.88 ms
+  for the same configuration). And a MUSA event pair carries about 80 µs; wrapping nine launches in one
+  invents ~11 µs a launch.
+- **`moe_route`'s 0.986 ms is not its kernel** — the routing kernel is 1825 cycles; the interval is
+  fetch, wait and host.
+- **`__match_any_sync` is unusable on MUSA** (355 µs a call). Ballot works.
+- **MUSAs physical warp is 128 threads.** Code written for 32-lane substreams inside a 256-thread block
+  must account for it (this was a real correctness bug in `MAYA_PF_WMMA`).
+
+## Working alongside other agents
+
+The GPU is shared. `GPU_LEASE` in the working directory is a mutex: write your name before taking the
+cards, put it back when done. Run `pgrep -af "maya|probe"` before and after a measurement. If a probe
+crashes, `rm -f core_*.mudmp`. Never `pkill` a process you did not start.
+
+**Do not `git commit` without being asked to**, and never push: work is reviewed locally first.
+`docs/` and `tools/` belong to whoever is documenting; do not reformat them as a side effect.
