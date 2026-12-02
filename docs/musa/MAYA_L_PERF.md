@@ -257,6 +257,38 @@ only thing that moves this number.
 k loop is `#pragma unroll U` with U a template parameter (`r=2,u=1` is the optimum, which is the
 default), and the MoE's k unroll is `KU`, scanned in R45 where every arm was negative.
 
+### The decode wall is `(ΣBUSY + h) / 2`, and h is the price of depth 2
+
+Measured on four lengths (8K, 16K, 32K prompt, and 32K plus 4096 output), the identity
+**`wall = (ΣBUSY + h) / 2`** holds to 0.1 ms, with h = 5.81 / 5.36 / 5.90 / 5.20 — insensitive to
+length, which is the signature of one round trip a token rather than of any one card waiting.
+
+h is two halves. **3.13 ms of it is a draft step's device latency on CUDA3 that sits between the four
+card spans** — neither `MAYA_GLM_PROF` nor `MAYA_GLM_SPEC_GAP` can see it. **2.97 ms is host enqueue
+after the token** (draft 0.23, tail's last segment 1.41, head's next position 1.33). Injected 4 ms of
+host busy-wait at three places to price them: before head's enqueue it costs the wall **1.98 ms
+(0.50×, a clean 2:1 amortisation)**, at the round's start 3.11 ms, and **in the free region before
+waiting for the token, 0.04 ms (0.01×)**. So the host's 2.97 ms is worth **1.49 ms a token (3.0%)**
+and the draft's 3.13 ms **1.56 ms (3.2%)**.
+
+**This is not waste to remove.** Both halves would have to vanish to be collected, and the round trip
+is what depth 2 is. The same h at depth 3 gives `(ΣBUSY + h)/3` = 32.9 ms = **30.4 tok/s (+50%)** —
+that is what h buys, and it needs six cards. Moving host enqueue work into the 43 ms idle region does
+not work either: an arm that moved the tail's next-position enqueue after the head measured **−8.5%**
+(the 1.33 ms shift is amplified 3.4× by the two-deep loop; ΣBUSY unchanged at 92.75, h 5.9 → 15.5).
+
+**One more denominator correction, the most hidden of the day**: the four-card stage table cannot
+serve as ΣBUSY. With profiling on it reads 102.41, so `/2 = 51.2` — **larger than the wall it is
+supposed to explain**. The profiler's overhead lands inside the card spans (ΣBUSY 92.71 → 103.13),
+not in h, and its stage total is off by about 2.4 ms a card; even the 0.5% stream slowdown does not
+correct for it. Clean chain sums only come from `MAYA_GLM_SPEC_GAP`, and never by subtracting a
+profiled wall.
+
+**Also settled**: the tail group is 2.65 ms heavier than the head group but that does not move the
+wall, because h (5.9) exceeds it — so **`--layer-split` cannot help decode**, only prefill. And the
+account reconciles with HC_SPLIT: that round took ΣBUSY down 7.28 and the wall down 3.74 = 7.28/2,
+with h barely moving (6.11 → 5.90) — a pure device-side win, as claimed.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move
