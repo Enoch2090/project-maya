@@ -2807,14 +2807,21 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             ok = cudaHostAlloc((void**) &S->x_h, S->x_h_n * sizeof(float),
                                S->ev_xh != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault) == cudaSuccess;
         }
-        if (ok && S->rows_h_n < (size_t) cpu_nrows) {
+        // One allocation at the largest size this chunk can ever need (T x K routes), never grown again: growing
+        // means free + alloc, and on MUSA the freed pinned addresses are not reused, so a chunk that needs a few
+        // KB more than the last one fails with "out of memory" while the machine has hundreds of GB free.
+        if (ok && S->rows_h_n < (size_t) T * K) {
             if (S->rt_h) cudaFreeHost(S->rt_h);
             if (S->out_h) cudaFreeHost(S->out_h);
-            // (what this layer needs and a quarter more, at most a chunk's routes: T x K rows of n_embd floats
-            // would be 2 GB of pinned memory at 16K tokens)
-            S->rows_h_n = std::min((size_t) T * K, (size_t) cpu_nrows + (size_t) cpu_nrows / 4 + 64);
-            ok = cudaHostAlloc((void**) &S->rt_h, S->rows_h_n * sizeof(int), cudaHostAllocDefault) == cudaSuccess &&
-                 cudaHostAlloc((void**) &S->out_h, S->rows_h_n * E * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+            S->rows_h_n = (size_t) T * K;
+            cudaGetLastError();
+            cudaError_t e_rt = cudaHostAlloc((void**) &S->rt_h, S->rows_h_n * sizeof(int), cudaHostAllocDefault);
+            cudaError_t e_out = cudaSuccess;
+            if (e_rt == cudaSuccess)
+                e_out = cudaHostAlloc((void**) &S->out_h, S->rows_h_n * E * sizeof(float), cudaHostAllocDefault);
+            ok = (e_rt == cudaSuccess && e_out == cudaSuccess);
+            if (!ok) {
+            }
         }
         return ok;
     };
