@@ -10,7 +10,7 @@ campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_
 
 | | delivered configuration | engine default |
 |---|---|---|
-| **decode**, 32K context + 32K output, one stream | **19.70 tok/s** (50.8 ms/token) | 18.81 tok/s |
+| **decode**, 32K context + 32K output, one stream | **20.20 tok/s** (49.5 ms/token) | 18.81 tok/s |
 | **prefill**, 32K prompt | **960 tok/s** (34.1 s) | 780.6 tok/s |
 | start to `READY` | ~40 s | |
 
@@ -21,12 +21,13 @@ MAYA_GLM_SPEC_BOUNDARY_N=8
 MAYA_GLM_HC_SPLIT=1
 MAYA_GLM_DEQ_FAST=1
 MAYA_GLM_PREFILL_BAND_PACK=1
+MAYA_GLM_Q6_MERGED=1
 ```
 
 `tools/run_mayal_final.sh` is the launcher that was measured. Two independent runs of it agree
 to 0.02% on prefill.
 
-## The five changes that paid
+## The six changes that paid
 
 Each is a separate effect; they do not add up into one number.
 
@@ -178,6 +179,29 @@ whole row space, so each layer combines once. Neither `contiguous` nor `fits` ca
 `strideA=0` (1.00× — the single call at M=nrows already exposes the same panels); packing by
 row-count band *without* reordering (the bands are not contiguous — 55% single-member batches);
 and the 8-panel target (a wave too many, 0.136 against 0.104).
+
+### 6. `MAYA_GLM_Q6_MERGED=1`: one 32-bit load instead of two 16-bit halves (decode +2.53%)
+
+The Q6_K decode GEMV read each pair of quantised bytes as two 16-bit loads and combined them. The
+R3 change that gave IQ3_S's `dw<21>` a single 32-bit `__builtin_memcpy` load had never been carried
+over to `q6_wload`. It is the same bytes in the same order on a little-endian machine, so it is bit
+identical; it is also fewer instructions, and the Q6_K GEMV turned out to be instruction-bound
+rather than bandwidth-bound.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **19.7035 → 20.2024 tok/s (+2.53%)**, spread 0.043% / 0.195% |
+| per token | 50.75 → 49.50 ms |
+| stage ledger | kda_proj **208.2 → 227.0 GB/s (+9.0%)**, head **268.6 → 299.5 (+11.5%)**, dense_gu +8.1%, dense_down +6.3%, kda_out +5.3%, dsa_out +6.4%; **the four MoE stages do not move** |
+| registers | 51 → 49 (the merged kernel is instantiated separately, so it keeps its own count) |
+| bit identity | OFF and ON both give `448d3cf7` / `297f8d5a` / `00dd6a7b` |
+
+**What was measured and rejected first**: raising `R` (the rows one warp serves) from 2 — `r2u1` wins
+all eight batch shapes, `r4u1` is 0.67–0.88×, and the end-to-end R=4,U=2 arm is **−7.1%**, because
+registers climb 37/51/75/116 across R=1/2/4/8 and occupancy falls 54% → 17% (the same trap as the
+dsa_attn ILP attempt). The earlier claim that these GEMVs run at 46–61% of the pure-read ceiling was
+also wrong: a flat 1–2 GB read on this card reaches **745–752 GB/s**, not 340 (340 was a 57.7 MB
+working set); against the same-format probes these kernels run at 87–94%, the same place MoE sits.
 
 ## What was tried and did not work — and the one pattern behind it
 

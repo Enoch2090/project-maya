@@ -2428,10 +2428,22 @@ struct Q6X {   // ... and of the q8_1 activation blocks it meets
 // are 6-bit (max 252), so it is used there; u^0x80 reaches 255 (max 1020) and takes the one-dot form instead.
 __device__ __forceinline__ int q6_bsum6(int q) { return (int) (((unsigned) q * 0x01010101u) >> 24); }
 __device__ __forceinline__ int q6_bsum8(int w) { return (int) __dp4a((unsigned) w, 0x01010101u, 0u); }
+// MAYA_GLM_Q6_MERGED: the load form is a template parameter, so each form keeps its own register count (the merged
+// one measured 49 against 51, R_STEP1_REPORT.md 5).  With it, Q6_K reads each field as one 32-bit word through
+// R3's get_int_b2_merged (the helper dw<21> already uses for IQ3_S) instead of get_int_b2's two 16-bit loads.
+// Same bytes and little-endian, so the same integer by construction: x16[2i] | x16[2i+1] << 16 is the 32-bit word
+// at byte 4i, for any i.  This block's 210 B stride only leaves odd rows 2-byte aligned, the same situation R3
+// validated on IQ3_S's 110 B blocks.  Off by default: the get_int_b2 form runs, statement for statement.
+template<bool Q6M = false>
 __device__ __forceinline__ Q6W q6_wload(const block_q6_K* w, int lane) {
     Q6W r;
-    r.vl = get_int_b2(w->ql, lane);
-    r.vh = get_int_b2(w->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
+    if constexpr (Q6M) {
+        r.vl = get_int_b2_merged(w->ql, lane);
+        r.vh = get_int_b2_merged(w->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
+    } else {
+        r.vl = get_int_b2(w->ql, lane);
+        r.vh = get_int_b2(w->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
+    }
     const int8_t* sc = w->scales + 8 * (lane / 16) + (lane % 16) / 4;
     r.sc0 = sc[0];
     r.sc1 = sc[4];
@@ -2479,7 +2491,7 @@ __device__ __forceinline__ float q6_val(const Q6W& w, const Q6X& x) {
     return w.d * sumf;
 }
 // R weight rows (rb bytes apart) x NT activations (xs q8_1 blocks apart), nb super-blocks, U of them per step
-template<int R, int NT, int U>
+template<int R, int NT, int U, bool Q6M = false>
 __device__ __forceinline__ void q6_rows_rdna(const uint8_t* w0, size_t rb, const block_q8_1* x, size_t xs, int nb,
                                              int lane, float (&s)[R][NT]) {
     float acc[R][NT];
@@ -2494,7 +2506,7 @@ __device__ __forceinline__ void q6_rows_rdna(const uint8_t* w0, size_t rb, const
 #pragma unroll
         for (int k = 0; k < U; ++k) {
 #pragma unroll
-            for (int r = 0; r < R; ++r) w[k][r] = q6_wload((const block_q6_K*) (w0 + (size_t) r * rb) + b + k, lane);
+            for (int r = 0; r < R; ++r) w[k][r] = q6_wload<Q6M>((const block_q6_K*) (w0 + (size_t) r * rb) + b + k, lane);
 #pragma unroll
             for (int t = 0; t < NT; ++t) xv[k][t] = q6_xload(x + (size_t) t * xs + (size_t) (b + k) * 8, lane);
         }
@@ -2508,7 +2520,7 @@ __device__ __forceinline__ void q6_rows_rdna(const uint8_t* w0, size_t rb, const
     for (; b < nb; ++b) {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const Q6W w = q6_wload((const block_q6_K*) (w0 + (size_t) r * rb) + b, lane);
+            const Q6W w = q6_wload<Q6M>((const block_q6_K*) (w0 + (size_t) r * rb) + b, lane);
 #pragma unroll
             for (int t = 0; t < NT; ++t) acc[r][t] += q6_val(w, q6_xload(x + (size_t) t * xs + (size_t) b * 8, lane));
         }
@@ -2544,7 +2556,7 @@ __device__ __forceinline__ void bf16_rows_rdna(const uint16_t* row, const float*
 // One launch for a batch's Q6_K AND BF16 jobs (the router, the KDA gates, the indexer projections ride along with the
 // big Q6_K GEMVs instead of a second, 36-block launch behind them).  A Q6_K job's block holds WPB waves of R rows, a
 // BF16 job's WPB waves of one row; the dispatcher puts the BF16 jobs first so their long-K rows start early.
-template<int R, int NT, int U, int WPB, bool XL>
+template<int R, int NT, int U, int WPB, bool XL, bool Q6M = false>
 __global__ void __launch_bounds__(WPB * 32) mv_rdna_kernel(const STRATA_GRID_CONSTANT MvBatch b) {
     const int bid = blockIdx.x;
     int ji = 0;
@@ -2566,15 +2578,15 @@ __global__ void __launch_bounds__(WPB * 32) mv_rdna_kernel(const STRATA_GRID_CON
         const size_t rb = (size_t) (J.n_in / 256) * sizeof(block_q6_K);
         float s[R][NT];
         if (row + R <= J.n_out) {
-            q6_rows_rdna<R, NT, U>((const uint8_t*) J.w + (size_t) row * rb, rb, xq, (size_t) (J.n_in / 32),
-                                   J.n_in / 256, lane, s);
+            q6_rows_rdna<R, NT, U, Q6M>((const uint8_t*) J.w + (size_t) row * rb, rb, xq, (size_t) (J.n_in / 32),
+                                        J.n_in / 256, lane, s);
         } else {   // the job's last rows: one at a time
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 if (row + r >= J.n_out) break;
                 float s1[1][NT];
-                q6_rows_rdna<1, NT, U>((const uint8_t*) J.w + (size_t) (row + r) * rb, rb, xq, (size_t) (J.n_in / 32),
-                                       J.n_in / 256, lane, s1);
+                q6_rows_rdna<1, NT, U, Q6M>((const uint8_t*) J.w + (size_t) (row + r) * rb, rb, xq, (size_t) (J.n_in / 32),
+                                            J.n_in / 256, lane, s1);
 #pragma unroll
                 for (int t = 0; t < NT; ++t) s[r][t] = s1[0][t];
             }
@@ -6539,36 +6551,41 @@ bool mv_rdna_device() {
     }
     return on;
 }
+template<int R, int NT, int U, int WPB, bool XL>
+void mv_rdna_launch_x(const MvBatch& b, int blocks, int lds, bool q6m, cudaStream_t s) {
+    if (q6m) mv_rdna_kernel<R, NT, U, WPB, XL, true><<<blocks, WPB * 32, lds, s>>>(b);
+    else mv_rdna_kernel<R, NT, U, WPB, XL, false><<<blocks, WPB * 32, lds, s>>>(b);
+}
 template<int NT, int R, int U>
-void mv_rdna_launch_w(const MvBatch& b, int blocks, int wpb, int lds, cudaStream_t s) {
+void mv_rdna_launch_w(const MvBatch& b, int blocks, int wpb, int lds, bool q6m, cudaStream_t s) {
     if (lds > 0) {
-        if (wpb == 4) mv_rdna_kernel<R, NT, U, 4, true><<<blocks, 128, lds, s>>>(b);
-        else mv_rdna_kernel<R, NT, U, 8, true><<<blocks, 256, lds, s>>>(b);
+        if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, true>(b, blocks, lds, q6m, s);
+        else mv_rdna_launch_x<R, NT, U, 8, true>(b, blocks, lds, q6m, s);
     } else {
-        if (wpb == 4) mv_rdna_kernel<R, NT, U, 4, false><<<blocks, 128, 0, s>>>(b);
-        else mv_rdna_kernel<R, NT, U, 8, false><<<blocks, 256, 0, s>>>(b);
+        if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, false>(b, blocks, 0, q6m, s);
+        else mv_rdna_launch_x<R, NT, U, 8, false>(b, blocks, 0, q6m, s);
     }
 }
 template<int NT>
-void mv_rdna_launch(const MvBatch& b, int blocks, int r, int u, int wpb, int lds, cudaStream_t s) {
+void mv_rdna_launch(const MvBatch& b, int blocks, int r, int u, int wpb, int lds, bool q6m, cudaStream_t s) {
     if constexpr (NT == 1) {
         switch (r * 10 + u) {
-            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, s); break;
-            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, s); break;
-            case 14: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, s); break;
-            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, s); break;
-            case 22: mv_rdna_launch_w<NT, 2, 2>(b, blocks, wpb, lds, s); break;
-            case 24: mv_rdna_launch_w<NT, 2, 4>(b, blocks, wpb, lds, s); break;
-            case 41: mv_rdna_launch_w<NT, 4, 1>(b, blocks, wpb, lds, s); break;
-            case 42: mv_rdna_launch_w<NT, 4, 2>(b, blocks, wpb, lds, s); break;
-            default: mv_rdna_launch_w<NT, 4, 4>(b, blocks, wpb, lds, s); break;
+            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, q6m, s); break;
+            case 14: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, q6m, s); break;
+            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 22: mv_rdna_launch_w<NT, 2, 2>(b, blocks, wpb, lds, q6m, s); break;
+            case 24: mv_rdna_launch_w<NT, 2, 4>(b, blocks, wpb, lds, q6m, s); break;
+            case 41: mv_rdna_launch_w<NT, 4, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 42: mv_rdna_launch_w<NT, 4, 2>(b, blocks, wpb, lds, q6m, s); break;
+            default: mv_rdna_launch_w<NT, 4, 4>(b, blocks, wpb, lds, q6m, s); break;
         }
     } else {
         switch (r * 10 + u) {
-            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, s); break;
-            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, s); break;
-            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, s); break;
-            default: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, s); break;
+            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, q6m, s); break;
+            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, q6m, s); break;
+            default: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, q6m, s); break;
         }
     }
 }
@@ -6619,15 +6636,30 @@ bool mv_rdna(const MvJob* jobs, int n, int nt, bool* done, cudaStream_t s) {
     const bool use_lds = lds_mode > 0 || (lds_mode < 0 && max_in <= 4096);
     int lds = use_lds ? nt * (max_in / 32) * (int) sizeof(block_q8_1) : 0;
     if (lds > 48 * 1024) lds = 0;
+    // MAYA_GLM_Q6_MERGED=1: q6_wload reads each Q6_K field as one 32-bit word (R3's get_int_b2_merged, the helper
+    // dw<21> already uses for IQ3_S) instead of get_int_b2's two 16-bit loads.  Same integer by construction on a
+    // little-endian machine, so the outputs are bit identical; the isolated Q6_K GEMV read +5 to +9%
+    // (R_STEP1_REPORT.md 5).  Off by default: the get_int_b2 path runs, statement for statement.
+    static const bool q6_merged = [] {
+        const char* v = std::getenv("MAYA_GLM_Q6_MERGED");
+        return v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+    }();
+    if (q6_merged) {
+        static const bool said = [] {
+            std::fprintf(stderr, "glm mv: Q6_K one 32-bit word a field (MAYA_GLM_Q6_MERGED) - said once\n");
+            return true;
+        }();
+        (void) said;
+    }
     switch (nt) {
-        case 1: mv_rdna_launch<1>(b, acc, r, u, wpb, lds, s); break;
-        case 2: mv_rdna_launch<2>(b, acc, r, u, wpb, lds, s); break;
-        case 3: mv_rdna_launch<3>(b, acc, r, u, wpb, lds, s); break;
-        case 4: mv_rdna_launch<4>(b, acc, r, u, wpb, lds, s); break;
-        case 5: mv_rdna_launch<5>(b, acc, r, u, wpb, lds, s); break;
-        case 6: mv_rdna_launch<6>(b, acc, r, u, wpb, lds, s); break;
-        case 7: mv_rdna_launch<7>(b, acc, r, u, wpb, lds, s); break;
-        default: mv_rdna_launch<8>(b, acc, r, u, wpb, lds, s); break;
+        case 1: mv_rdna_launch<1>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 2: mv_rdna_launch<2>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 3: mv_rdna_launch<3>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 4: mv_rdna_launch<4>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 5: mv_rdna_launch<5>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 6: mv_rdna_launch<6>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 7: mv_rdna_launch<7>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        default: mv_rdna_launch<8>(b, acc, r, u, wpb, lds, q6_merged, s); break;
     }
     return true;
 }
