@@ -6,6 +6,9 @@ it limits. This folder holds the measurements and the experiments those two file
 Measured on 4× MTT S4000 48 GB, MUSA 5.2.0 / mcc 5.2.0 (clang 14), model Maya-S-v2-IQ2_XXS (96.5 GB, every
 expert resident in VRAM), 16K context, one request at a time.
 
+Maya-L (147 GB, IQ3_S) does not fit the same way and is a separate campaign with its own
+numbers: see [`MAYA_L_PERF.md`](MAYA_L_PERF.md).
+
 | | |
 |---|---|
 | prefill, 8K prompt | **251 tok/s** (32.6 s), 2K: 132 tok/s |
@@ -17,6 +20,7 @@ expert resident in VRAM), 16K context, one request at a time.
 | file | what it is |
 |---|---|
 | [`PERF_ANALYSIS.md`](PERF_ANALYSIS.md) | the running record: what each fix did to the two numbers, what failed and why, what is left |
+| [`MAYA_L_PERF.md`](MAYA_L_PERF.md) | Maya-L (147 GB, IQ3_S) on the same four cards: the delivered split and chunking, the hc barrier split, and the nine routes that measured zero or negative |
 | [`DEPLOY_REPORT.md`](DEPLOY_REPORT.md) | the deployment as delivered: model layout, pack, the exact commands |
 | [`MUSA_PORT_RESEARCH.md`](MUSA_PORT_RESEARCH.md) | prior art: llama.cpp's own MUSA backend, the macro maps, the S4000's architecture |
 | [`MMQ_MUSA_FEASIBILITY.md`](MMQ_MUSA_FEASIBILITY.md) | whether ggml's MMQ kernels can build and run here (they can), and the CMake needed |
