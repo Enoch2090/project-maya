@@ -364,6 +364,30 @@ count is 130.4 GB a chunk (not 152), giving 223.6 GB/s; the format-matched ceili
 earlier 105% compared a mixed-format workload against a single-format probe, and IQ4_XS is the faster
 format. **`res_deq` is at its ceiling, with no denominator problem.**
 
+### The benchmark prompt flatters this model, and by how much
+
+Every number above was measured on `pfd/in_real32k_256out.txt`, which packs **32768 tokens into only
+88 distinct token ids**. That is not a detail — the routing collapses onto a few experts, and the
+MoE's weight reads hit the cache instead of the memory system. Measured against the same run on a
+prompt with **4337 distinct ids** (`r15/nat32k256.txt`), same configuration, same length:
+
+| prompt | distinct ids | cap 512 | cap 2048 |
+|---|---:|---:|---:|
+| `in_real32k_256out` | **88** | 957.9 | **963.9** |
+| `nat32k256` | **4337** | 880.4 | **885.1** |
+
+**So the delivered 964.7 is the favourable case; natural text reads about 885, 8.2% lower.** The gap
+is not uniform: on the first chunk the two agree to 0.7%, and from chunk 2 on CUDA0 grows 3–4% while
+CUDA1/2/3 (11 layers each) grow **13–14%**. That is what a collapsed routing buys — the hot experts'
+weights stay in L2.
+
+**`ROW_CAP` survives the change of prompt**: +0.62% on the repetitive prompt, +0.54% on the natural
+one. It is a real 0.5–0.6%, not an artefact of the benchmark.
+
+**Read the table at the top of this page accordingly**: those are the numbers at the benchmark, and
+every ABBA in this campaign was run on it, so the comparisons are all like-for-like — but a workload
+with natural text should expect the prefill side to sit near 880–900 rather than 964.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move
