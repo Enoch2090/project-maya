@@ -111,6 +111,14 @@ void stage_ledger_wget(int device,
                                   uint64_t passes, int64_t n_in, int64_t n_out),
                        void* ctx, uint64_t* tokens);
 
+/// The launch-timed type table (R51): cb once a type - its own launches' ms and bytes, plus the bytes it read inside
+/// launches that served another type too.  type -1: those "mixed" launches, their time and bytes as one.
+void stage_ledger_tget(int device,
+                       void (*cb)(void* ctx, int type, double ms, double bytes, double fused, uint64_t launches),
+                       void* ctx);
+/// The type chain starts over (the prompt's launches are not the per-token work the table is about).
+void stage_ledger_treset_all();
+
 /// The device's totals: cb once a (stage, type, columns) triple.
 void stage_ledger_get(int device,
                       void (*cb)(void* ctx, const char* stage, int type, int ncol, uint64_t jobs, double bytes,
@@ -335,12 +343,32 @@ void swiglu_q8(const float* gate, const float* up, float limit, int n, void* hq,
 // kernel applies the host's between-token edits.
 constexpr int kSpares = 3;
 /// The per-device routing state (device memory unless noted).
+struct Q6DenseStats {
+    // requested: calls that offered the entry (env on); taken: calls that entered it.  The rest say why not:
+    // format (not Q6_K), shape, scratch (no independent scratch), plan (none), shared (its parameters are not the
+    // ones the entry computes), shared_type (the shared down is not Q8_0), unsafe (a concurrent position's).
+    uint64_t requested = 0, taken = 0, format = 0, shape = 0, scratch = 0, plan = 0, shared = 0, unsafe = 0,
+             shared_type = 0;
+};
+bool q6_dense_gu_enabled();
+Q6DenseStats q6_dense_stats();
 struct MoeDev {
+    // Optional caller-owned 8*4096 float scratch; distinct for concurrent positions.
+    float* q6_gu = nullptr;
+    bool q6_unsafe = false;
     unsigned long long* tab = nullptr;         // [3 tables, see above]
     const uint8_t* helper_owned = nullptr;      // optional GLM helper ownership, checked before primary admission
     int n_keys = 0;                            // N = n_layers * n_expert
     unsigned long long* scratch = nullptr;     // [8] VRAM slots for fetched experts that could not be promoted
     unsigned long long* plan_ptr = nullptr;    // [8]
+    /// [8] Device array: route writes here the expanded blob of each planned expert that the pool has expanded
+    /// (0 = packed).  The weights then live in the 262-byte IQ3_S layout (d, 256 signed int8, scales), which
+    /// unpacks with one ld32 per four values.  Null array or 0 entries take the packed path unchanged.
+    unsigned long long* exp_ptr = nullptr;
+    /// Device array [n_layers * n_expert]: address of each expanded expert's blob, 0 for the ones still packed.
+    const unsigned long long* exp_table = nullptr;
+    /// [2] device counters: [0] calls that took the expanded path, [1] calls offered to it.
+    unsigned long long* exp_stat = nullptr;
     float* plan_w = nullptr;                   // [8]
     int* plan_id = nullptr;                    // [8]
     unsigned long long* fetch_src = nullptr;   // [8] host-mapped source (0 = nothing to fetch for entry i)
@@ -534,6 +562,9 @@ struct CpuWaitRows {
 void moe_cpu_wait_rows(const CpuWaitRows& w, int n, int n_embd, cudaStream_t s);
 /// The routed gate/up rows of the planned (resident) experts, the clamped swiglu, the q8_1 of h; and (sh_down and
 /// sh_out given) the shared expert's down rows over its h in sh_hq into sh_out, by extra blocks of the same launch.
+/// R75: convert `n_blocks` packed IQ3_S blocks (110 B each) at `src` to the 262-byte expanded form at `dst`.
+/// Lossless: the values are the codebook's with the block's own signs, d and the scales copied unchanged.
+bool iq3_expand(const void* src, void* dst, size_t n_blocks, cudaStream_t s);
 void moe_gate_up(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s);
 /// out[r] = (sum_i w_i * down_i(r) . h_i over the resident experts) [+ cpu_part[r]] + sh_out[r] (when given).

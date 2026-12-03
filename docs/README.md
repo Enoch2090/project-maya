@@ -31,6 +31,8 @@ Every page in this folder, by what you want to do. Back to the [README](../READM
 - [DGX_SPARK_BUILD.md](DGX_SPARK_BUILD.md): what the aarch64 port for the DGX Spark changed and where each part comes from.
 - [IBM_AC922.md](IBM_AC922.md): Maya on the IBM Power System AC922 (POWER9, ppc64le, six V100s).
 - [INTEL_ARC.md](INTEL_ARC.md): a community report of Maya's DeepSeek GGUFs on llama.cpp's SYCL backend; outside Maya's engine.
+- [MUSA_MAYA.md](MUSA_MAYA.md): the MUSA (Moore Threads) build, its limits, and the three port bugs worth remembering.
+- [musa/](musa/README.md): the MUSA measurements behind it, including the Maya-L campaign and its stage-by-stage ledger.
 
 ## Engineering notes
 
@@ -38,6 +40,7 @@ How the engine works and how changes were measured. You do not need these to run
 
 - [GLM5-FLASH.md](GLM5-FLASH.md): the study of what it takes to run GLM-5.3-Flash on the engine, component by component.
 - [QUANT-PLAN.md](QUANT-PLAN.md): the plan for Maya's first GLM-5.3-Flash quants.
+- [experiments/](experiments/README.md): the development probes behind the Maya-L quantisation work (IQ3_S expansion and layout, the expert-cache replays, Q6 on four cards).
 - [GLM_MMQ_CORRECTNESS.md](GLM_MMQ_CORRECTNESS.md): the incoherent GLM prefill replies on Windows with CUDA 13.2.
 - [GLM-KDA-GRAPHS.md](GLM-KDA-GRAPHS.md): `MAYA_GLM_KDA_GRAPH=1`, experimental graph capture of GLM's recurrent layers.
 - [deepseek-prompt-format.md](deepseek-prompt-format.md): DeepSeek-V4.1's prompt encoding and the vendored `serve/ds41_encoding.py`.

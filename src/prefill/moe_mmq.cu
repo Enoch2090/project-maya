@@ -857,9 +857,182 @@ bool to_f16_multi(int t, const void* const* w, uint16_t* dst, int64_t n, int cou
 }
 
 
+// ---- chunk-cost (cc1): IQ3_S's dequantization, ggml's body with a full CTA and a 16-byte store ----
+// ggml's dequantize_block_iq3_s runs ONE 32-thread CTA per 256-element superblock (a lane owns 8 contiguous
+// halves, written as 8 scalar stores).  On MUSA a 32-thread CTA leaves an SM at 32*32 of its 6144 thread slots
+// (17% occupancy), and the measured kernel writes 109 GB/s where the same body with 4 warps a CTA and one
+// 16-byte store a lane writes 223 GB/s (the card's pure-store ceiling is 680; measured on the real layer-3
+// IQ3_S blob, /root/autodl-tmp/cc1/probe_deq.mu).  The arithmetic, the lane->element mapping, the block->superblock
+// mapping and the destination addresses are exactly ggml's; only the store width and the CTA shape change.
+// MAYA_GLM_DEQ_FAST=1 turns it on (default off: the ggml kernel runs, statement for statement).
+bool deq_wide_on() {
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_DEQ_FAST");
+        return v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+    }();
+    return on;
+}
+
+// lane (il = lane/8, ib = lane%8) owns the 8 contiguous halves at 32*ib + 8*il: ggml's y[j] / y[j+4] pairs.
+static __device__ __forceinline__ void deq_iq3s_row(const block_iq3_s& x, half* yy, int lane) {
+    const int il = lane / 8, ib = lane % 8;
+    const uint8_t* qs = x.qs + 8 * ib;
+    const uint8_t* grid1 = (const uint8_t*) (iq3s_grid + (qs[2 * il + 0] | ((x.qh[ib] << (8 - 2 * il)) & 256)));
+    const uint8_t* grid2 = (const uint8_t*) (iq3s_grid + (qs[2 * il + 1] | ((x.qh[ib] << (7 - 2 * il)) & 256)));
+    const float d = (float) x.d * (1 + 2 * ((x.scales[ib / 2] >> 4 * (ib % 2)) & 0xf));
+    const uint8_t signs = x.signs[4 * ib + il];
+    uint4 v;
+    uint16_t* p = (uint16_t*) &v;
+    for (int j = 0; j < 4; ++j) {
+        p[j + 0] = __half_as_ushort(__float2half(d * grid1[j] * (signs & kmask_iq2xs[j + 0] ? -1.f : 1.f)));
+        p[j + 4] = __half_as_ushort(__float2half(d * grid2[j] * (signs & kmask_iq2xs[j + 4] ? -1.f : 1.f)));
+    }
+    *(uint4*) (yy + 32 * ib + 8 * il) = v;
+}
+
+__global__ void deq_iq3s_fast_kernel(const void* vx, half* y, int64_t nb) {
+    const int64_t sb = (int64_t) blockIdx.x * 4 + threadIdx.x / 32;
+    if (sb >= nb) return;
+    deq_iq3s_row(((const block_iq3_s*) vx)[sb], y + sb * QK_K, (int) (threadIdx.x % 32));
+}
+
+// The same recipe for the down matrix's second format (34 of the 42 MoE layers are IQ4_XS): ggml runs
+// dequantize_block_iq4_xs with a 32-thread CTA per superblock (8 elements a lane: y+0..3 and y+16..19, two
+// 8-byte groups).  Measured on real model bytes: 95.6 GB/s written as it is, 326.6 GB/s with 8 superblocks a
+// CTA and the two groups written as 8-byte stores (the pure-store ceiling is 618), /root/autodl-tmp/cc1/probe_deq2.mu.
+static __device__ __forceinline__ void deq_iq4xs_row(const block_iq4_xs& x, half* yy, int lane) {
+    const int il = lane / 8, ib = lane % 8;
+    half* y = yy + 32 * ib + 4 * il;
+    const uint8_t* q4 = x.qs + 16 * ib + 4 * il;
+    const float d =
+        (float) x.d * ((((x.scales_l[ib / 2] >> 4 * (ib % 2)) & 0xf) | (((x.scales_h >> 2 * ib) & 3) << 4)) - 32);
+    uint2 a, b;
+    uint16_t* pa = (uint16_t*) &a;
+    uint16_t* pb = (uint16_t*) &b;
+    for (int j = 0; j < 4; ++j) {
+        pa[j] = __half_as_ushort(__float2half(d * kvalues_iq4nl[q4[j] & 0xf]));
+        pb[j] = __half_as_ushort(__float2half(d * kvalues_iq4nl[q4[j] >> 4]));
+    }
+    *(uint2*) (y + 0) = a;
+    *(uint2*) (y + 16) = b;
+}
+
+__global__ void deq_iq4xs_fast_kernel(const void* vx, half* y, int64_t nb) {
+    const int64_t sb = (int64_t) blockIdx.x * 8 + threadIdx.x / 32;
+    if (sb >= nb) return;
+    deq_iq4xs_row(((const block_iq4_xs*) vx)[sb], y + sb * QK_K, (int) (threadIdx.x % 32));
+}
+
+
+// The third format, Q5_K (8 of the 42 MoE layers' down matrix; the other 34 are IQ4_XS).  ggml runs
+// dequantize_q5_K as ONE 64-thread CTA per superblock, each lane owning four elements (y+0,y+1 and
+// y+32,y+33) written as two 4-byte pairs.  Measured on real model bytes: 109.5 GB/s written as it is,
+// 160.5 GB/s with 4 superblocks a CTA (256 threads) and the pairs written as half2 (8 sb = 512 threads is
+// 161.0, the pure-store ceiling is 618), /root/autodl-tmp/cc1/probe_deq2.mu.  Same arithmetic, same
+// lane->element map, same destination addresses.
+static __device__ __forceinline__ void deq_q5k_scale_min(int j, const uint8_t* q, uint8_t& d, uint8_t& m) {
+    if (j < 4) {
+        d = q[j] & 63;
+        m = q[j + 4] & 63;
+    } else {
+        d = (uint8_t) ((q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4));
+        m = (uint8_t) ((q[j + 4] >> 4) | ((q[j] >> 6) << 4));
+    }
+}
+
+static __device__ __forceinline__ void deq_q5k_row(const block_q5_K& x, half* yy, int t) {
+    const int il = t / 16, ir = t % 16, is = 2 * il;
+    half* y = yy + 64 * il + 2 * ir;
+    const float dall = (float) __low2half(x.dm);
+    const float dmin = (float) __high2half(x.dm);
+    const uint8_t* ql = x.qs + 32 * il + 2 * ir;
+    const uint8_t* qh = x.qh + 2 * ir;
+    uint8_t sc, m;
+    deq_q5k_scale_min(is + 0, x.scales, sc, m);
+    const float d1 = dall * sc, m1 = dmin * m;
+    deq_q5k_scale_min(is + 1, x.scales, sc, m);
+    const float d2 = dall * sc, m2 = dmin * m;
+    uint8_t hm = (uint8_t) (1 << (2 * il));
+    *(half2*) (y + 0) = __floats2half2_rn(d1 * ((ql[0] & 0xF) + (qh[0] & hm ? 16 : 0)) - m1,
+                                          d1 * ((ql[1] & 0xF) + (qh[1] & hm ? 16 : 0)) - m1);
+    hm <<= 1;
+    *(half2*) (y + 32) = __floats2half2_rn(d2 * ((ql[0] >> 4) + (qh[0] & hm ? 16 : 0)) - m2,
+                                           d2 * ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2);
+}
+
+__global__ void deq_q5k_fast_kernel(const void* vx, half* y, int64_t nb) {
+    const int64_t sb = (int64_t) blockIdx.x * 4 + threadIdx.x / 64;
+    if (sb >= nb) return;
+    deq_q5k_row(((const block_q5_K*) vx)[sb], y + sb * QK_K, (int) (threadIdx.x % 64));
+}
+
+// MAYA_GLM_DEQ_CHECK=1 covers the fast IQ2 bodies only; this is the same licence for every format the wide-CTA
+// bodies take (IQ3_S, IQ4_XS): run ggml's kernel over the same blob into a scratch, compare element for element,
+// print once per type.  (One-shot per type per process.)
+void deq_check_wide(int t, const void* w, const uint16_t* got, int64_t n, cudaStream_t s) {
+    static const bool on = getenv("MAYA_GLM_DEQ_CHECK") != nullptr;
+    static bool licensed[32] = {};
+    if (!on || t < 0 || t >= 32 || licensed[t]) return;
+    licensed[t] = true;
+    const to_fp16_cuda_t f = ggml_get_to_fp16_cuda((ggml_type) t);
+    if (f == nullptr) return;
+    half* ref = nullptr;
+    if (cudaMalloc((void**) &ref, (size_t) n * 2) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    f(w, ref, n, s);
+    if (cudaStreamSynchronize(s) != cudaSuccess) {   // (the caller's stream is not the default one)
+        cudaGetLastError();
+        cudaFree(ref);
+        return;
+    }
+    std::vector<uint16_t> a((size_t) n), b((size_t) n);
+    cudaError_t e1 = cudaMemcpy(a.data(), ref, (size_t) n * 2, cudaMemcpyDeviceToHost);
+    cudaError_t e2 = cudaMemcpy(b.data(), got, (size_t) n * 2, cudaMemcpyDeviceToHost);
+    cudaFree(ref);
+    if (e1 != cudaSuccess || e2 != cudaSuccess) {
+        cudaGetLastError();
+        std::fprintf(stderr, "prefill mmq DEQ_CHECK_IQ3S: the copy back failed\n");
+        return;
+    }
+    int64_t bad = 0;
+    for (int64_t i = 0; i < n; ++i) bad += (a[(size_t) i] != b[(size_t) i]);
+    std::fprintf(stderr, "prefill mmq DEQ_CHECK type %d n %lld: %lld bad of %lld\n", t, (long long) n,
+                 (long long) bad, (long long) n);
+}
+
 bool to_f16(int t, const void* w, uint16_t* dst, int64_t n, void* stream) {
     if (to_f16_fast(t, w, dst, n, (cudaStream_t) stream)) {
         deq_check(t, w, n, (cudaStream_t) stream);
+        return true;
+    }
+    // chunk-cost: IQ3_S through the wide-CTA body (MAYA_GLM_DEQ_FAST, default off).  The 16-byte store needs
+    // dst 16-byte aligned and whole superblocks; anything else falls through to ggml's kernel unchanged.
+    if (t == GGML_TYPE_IQ3_S && deq_wide_on() && n > 0 && n % QK_K == 0 &&
+        ((uintptr_t) dst & 15u) == 0) {
+        const int64_t nb = n / QK_K;
+        deq_iq3s_fast_kernel<<<(unsigned) ((nb + 3) / 4), 128, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                           (half*) dst, nb);
+        ck(cudaGetLastError(), "to_f16 iq3s fast");
+        deq_check_wide(t, w, dst, n, (cudaStream_t) stream);
+        return true;
+    }
+    if (t == GGML_TYPE_IQ4_XS && deq_wide_on() && n > 0 && n % QK_K == 0 && ((uintptr_t) dst & 7u) == 0) {
+        const int64_t nb = n / QK_K;
+        deq_iq4xs_fast_kernel<<<(unsigned) ((nb + 7) / 8), 256, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                            (half*) dst, nb);
+        ck(cudaGetLastError(), "to_f16 iq4xs fast");
+        deq_check_wide(t, w, dst, n, (cudaStream_t) stream);
+        return true;
+    }
+    // Q5_K through the same wide-CTA body; the half2 stores need dst 4-byte aligned, whole superblocks otherwise.
+    if (t == GGML_TYPE_Q5_K && deq_wide_on() && n > 0 && n % QK_K == 0 && ((uintptr_t) dst & 3u) == 0) {
+        const int64_t nb = n / QK_K;
+        deq_q5k_fast_kernel<<<(unsigned) ((nb + 4 - 1) / 4), 256, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                                 (half*) dst, nb);
+        ck(cudaGetLastError(), "to_f16 q5k fast");
+        deq_check_wide(t, w, dst, n, (cudaStream_t) stream);
         return true;
     }
     const to_fp16_cuda_t f = ggml_get_to_fp16_cuda((ggml_type) t);

@@ -1,0 +1,500 @@
+# Maya-L on MUSA: the decode and prefill campaign (2026-12-02)
+
+Maya-L (147 GB, IQ3_S experts, 321B MoE) on **4× MTT S4000 48 GB**, MUSA 5.2.0. This is a
+different model and a different question from [`../MUSA_MAYA.md`](../MUSA_MAYA.md), which covers
+Maya-S-v2-IQ2_XXS (96.5 GB, every expert resident): Maya-L's expert bytes do not fit, so this
+campaign is about the pipeline over them, not about the kernels alone.
+
+**The engine default** is `--layer-split auto`; the delivered configuration below is what the
+campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_PROF`.
+
+**The decode number depends on what the draft is allowed to see, and the headline one is not the
+delivery's.** Three measurements on the same 32K prompt and the same 256 output tokens:
+
+| how | draft acceptance | decode |
+|---|---:|---:|
+| free generation | 93.7% | **19.35 tok/s** |
+| `MAYA_GLM_SPEC_FOLLOW=r10/follow256.txt` (the draft is forced down the same continuation) | 98.8% | **20.23 tok/s** |
+| free generation, natural text (`nat32k256`) | 91.7% | **18.96 tok/s** |
+
+**20.27 is the `SPEC_FOLLOW` figure** — the campaign's ABBA arms all used it so that the two arms draft
+identically (its md5 `c7c863e7` matches the ABBA runs). It is an internally consistent comparison
+harness, **not what a delivery sees**: free generation on the same prompt is 19.35, and natural text is
+18.96.
+
+**So the decode gain should be read against the same harness it was measured in.** The starting point
+(18.81) and every arm in between were free-generation or `SPEC_FOLLOW` depending on the round, so the
++7.8% figure is a campaign-internal comparison; a real workload should expect about **19.0–19.4 tok/s
+free generation** on this prompt and **18.96** on natural text. **The prefill numbers are unaffected** —
+prefill does not involve the draft.
+
+**Two measurement lengths, and they agree.** Most of the ABBA work ran on a 32K prompt with 256
+output tokens, because a full 32K output takes half an hour and eight ABBA arms would take four. The
+final configuration was then run at 32K in and **32K out** to check that the short length had not
+flattered it: **prefill 959.0 against 958.8, decode 20.27 against 20.31** — a 0.02% and 0.2%
+difference, smaller than the smallest change in this campaign (+0.22%). The short length is a fair
+stand-in for the delivered one here; it would not be if VRAM were tight, which is why the long run
+also reports `vram hit 99.86%` and `ram fetches 0.00/tok`.
+
+| | delivered configuration | engine default |
+|---|---|---|
+| **decode**, 32K context + 32K output, one stream | **20.27 tok/s** (49.3 ms/token) | 18.81 tok/s |
+| **prefill**, 32K prompt | **964.7 tok/s** (33.96 s) | 780.6 tok/s |
+| start to `READY` | ~40 s | |
+
+```bash
+--layer-split 12,23,34
+--prefill 5120
+MAYA_GLM_SPEC_BOUNDARY_N=8
+MAYA_GLM_HC_SPLIT=1
+MAYA_GLM_DEQ_FAST=1
+MAYA_GLM_PREFILL_BAND_PACK=1
+MAYA_GLM_Q6_MERGED=1
+MAYA_GLM_KDA_PREP_FAST=1
+MAYA_GLM_MV_SHAPE=2,1,4,-1
+MAYA_GLM_PREFILL_ROW_CAP=2048
+```
+
+`tools/run_mayal_final.sh` is the launcher that was measured. Two independent runs of it agree
+to 0.02% on prefill.
+
+## The nine changes that paid
+
+Each is a separate effect; they do not add up into one number.
+
+### 1. `MAYA_GLM_HC_SPLIT=1`: split hc3's grid barrier into two kernels (decode +3.88%)
+
+`hc3_kernel` runs 32 blocks each 256 threads and has one `grid_barrier` (a spin on a counter in
+device memory) between its phase 1 (the residual mix, the 24 mix dot products, the Gram terms)
+and its tail (the Sinkhorn, the gates, the output). Splitting the two halves into two kernels
+and letting the kernel boundary do the synchronisation is **1.637× on the kernel itself**
+(81.44 → 49.76 µs/call, measured by rebuilding the probe against the new library) and
+**+3.88% end to end** (18.81 → 19.54 tok/s alone, 18.81 → 19.69 with the boundary flag).
+
+**Why a 7.3%-of-stream stage bought 3.9%:** the spin barrier occupies the SM and warp slots
+while it waits, so it blocks other kernels on the same card. Isolated single-stream measurement
+cannot see that, which is why the isolated 1.637× only predicts −2.6% and the engine gave
+−3.9%. The stage table's own share for hc is also overstated: it counts the stream's idle gaps
+between marks, so hc is 7.3% of the busy time, not the 10.7% a stage-table read gives.
+
+The change is bit identical: token md5 unchanged on 8 runs across 16K and 32K inputs, and two
+different binaries (before/after the change) give the same md5 with the flag off.
+
+### 2. `--prefill 5120`: more chunks, a thinner fill (prefill +4.5%)
+
+Prefill is a flow shop over four cards. With four chunks for four stations the fill and drain
+is **42% of the makespan**; more chunks spread it out. Fitting `a(T) = α + βT` to the measured
+chunk walls gives α ≈ 1.53 s/card/chunk and β ≈ 0.530 ms/token/card **when this section was
+measured**, so the optimum was `T* ≈ 5600` and 8192 → 6144 was +3.90% (4096 +1.19%, 16384 −18.6%,
+2048 does not start at all — the smaller borrow lets the pool take the VRAM the staging needs).
+
+**That scan was repeated at the end**, after the dequantise and band-packing changes lowered α;
+see the last paragraph of this section — the optimum moved to 5120.
+
+A side effect worth knowing: the smaller chunk borrows 4499 MB instead of 5911 MB, so decode's
+`vram_hit` goes 99.53 → 99.65% and `ram_fetch` 0.29 → 0.16/token. Prefill and decode are
+sequential phases, so this is not a trade — both improve.
+
+**The chunk size was re-scanned after the dequantise and band-packing changes, because both lower
+the per-chunk fixed cost α and the optimum `T* = sqrt(32768·α/(3β))` therefore moves left.** At the
+final configuration: 4096 → 950, 4704 → 960, **5120 → 960 (best)**, 5504 → 954, 6144 → 955,
+7168 → 940, 8192 → 891 tok/s. ABBA over 6144 against 5120: **954.08 → 959.71 (+0.59%)**, spread
+0.06% / 0.09%. The delivered script uses 5120.
+
+### 3. `--layer-split 12,23,34`: prefill +5.9% over `auto`
+
+The automatic split is tuned for decode; this one balances the four cards' prefill chains.
+`12,23,34` also sits exactly at the expert-pool ceiling (no card holds more than ~12 MoE layers,
+card 3 holds 11 plus the draft), which turned out to matter for the next section.
+
+### 4. `MAYA_GLM_DEQ_FAST=1`: wider dequantise CTAs for IQ3_S, IQ4_XS and Q5_K (prefill +10.02%)
+
+**Why this one is different from the eight routes below.** The MoE weights are expanded to FP16
+before the cuBLAS GEMM (MMQ itself is slower on MUSA, so FP16 is the right path here — see
+[MMQ_MUSA_FEASIBILITY.md](MMQ_MUSA_FEASIBILITY.md)). That expansion runs once per chunk over every
+expert, and since a chunk of 2048 tokens already routes to all 288 experts, **its cost is per chunk,
+not per token**: 803 ms of the 1490 ms per-chunk fixed cost, 54% of it.
+
+The ggml kernel this replaces is one warp per CTA. On a 56-SM card that caps occupancy at **17%**,
+and it writes **109 GB/s** where the same bytes written 16 at a time reach 680. Four warps per CTA
+plus one 16-byte store per lane gives **222.9 GB/s (2.04× isolated)**; inside the engine the same
+kernel measures 1.81× (batch shape and L2 differ) and `res_deq` falls 839.8 → 589.1 ms per chunk
+with **no other phase moving** (`res_x16` −0.1 ms, every other phase ±0.2). That last point is the
+one to keep: the companion experiment that put the *old* kernel on a second stream moved the same
+32-time into `res_x16` and lost 2.26%. **Speeding the kernel up removes the time; moving it to
+another stream only changes which phase pays it.**
+
+| format | today | widened CTA | isolated | layers | engine `res_deq` |
+|---|---:|---:|---:|---:|---|
+| IQ3_S (gate/up) | 109.4 GB/s | **222.9** | 2.04× | all | 1.81× |
+| IQ4_XS (down) | 95.6 | **326.6** | 3.42× | 34 | 1.72× |
+| Q5_K (down) | 109.5 | 160.5 | 1.47× | 8 | — |
+
+| | |
+|---|---|
+| ABBA, `MAYA_GLM_DEQ_FAST` off → on, no PROF | **810.85 → 892.08 tok/s (+10.02%)** (off 810.77/810.74/811.05, on 892.44/891.60/891.95/892.31) |
+| step by step | baseline 810.76 → IQ3_S 865.10 (+6.72%) → +IQ4_XS 883.69 (+2.15% more) → +Q5_K 892.08 (+0.95% more) |
+| engine `res_deq` per chunk | 839.8 → **493.9 ms (−41.2%)** after the first two formats |
+| other phases | `res_x16` −0.1, every other phase within ±0.6 — **no phase takes the time back** |
+| bit identity | `DEQ_CHECK` 0 bad on all three types; token md5 unchanged on 16K/32K |
+| pre-existing path | `MAYA_GLM_DEQ_FAST` off runs the ggml kernels unchanged |
+
+`--prefill 5120` stays. With the smaller fixed cost the optimum moves left: measured 5120 (885.85)
+against 6144 (883.65) after the first two formats, +0.25% — near the ABBA spread, so the configuration
+is unchanged.
+
+**What is left in α, and why it is not waste.** After the dequantise work, α is about 1090 ms/chunk:
+
+| | ms/chunk | what it is |
+|---|---:|---|
+| `res_deq` | 471 | **writes 152 GB of FP16 weights at 399 GB/s** — read+write mixed peaks near 366/465, so no headroom |
+| `res_gemm_gu + dn` | 637 | **reads the same 152 GB back at 239 GB/s** (isolated same-shape is 292; the 18% gap is batch shape and L2, worth about 120 ms/chunk = +2% end to end) |
+| everything else | ~200 | hc (already split), activations, copyout, kda |
+
+**So the 1022 ms is the entrance fee for using the tensor cores at all, not a panel artefact.** Three
+measurements closed the alternatives:
+
+- **Panels cannot move.** `mublasGemmStridedBatchedEx` charges per `ceil(M/256)` row panel — M=256
+  costs 1.840 ms, M=257 costs 3.535 ms, a doubling — and inside one panel **the row count is free**:
+  isolated M=128 / 227 / 256 measure 14.535 / 14.707 / 14.693 ms, because that band is weight-read
+  bound, not compute bound. Sweeping `MAYA_GLM_PREFILL_TILE` over 128/192/256/384/512 puts 256 at the
+  top (711.7 / 727.5 / 744.1 / 737.6 / 738.6 tok/s).
+- **Reading the quantised weights straight into the GEMM is slower.** Same chunk, layer, routing and
+  activation, `MAYA_GLM_PREFILL_BLAS=0` (MMQ): the MoE block goes 1626 → 2097 ms/chunk and the end to
+  end **873.01 → 782.89 tok/s (−10.3%)**. The 174 GB the dequantise writes and the GEMM reads back is
+  cheaper than making the GEMM read IQ3_S.
+- **The fused tensor-core path is not close.** `MAYA_PF_WMMA` had a real bug (a physical-warp-width
+  assumption, now fixed in the working tree) and then measured **2166 ms per layer against 236 for the
+  FP16 path (9.2× slower)**, 48.6 tok/s end to end: 128 threads over that tile shape need 256
+  accumulators a thread and spill to 1.0 TFLOP/s. 512-thread blocks reach 1.6 TFLOP/s, still an order
+  of magnitude off. `glm_prefill.cu:271` still calls this "round 2's open bug"; that comment is stale.
+
+R30's 256-row panel is still a small win at the delivered chunk (TILE=256 vs TILE=0: 407.2 vs 417.5 ms
+gu, +0.10–0.84% end to end) and **a small loss at 8192 tokens** (825.99 vs 832.55) — the panel saving is
+outweighed by the smaller batches. The delivered 5504-token chunk keeps the default.
+
+### 5. `MAYA_GLM_PREFILL_BAND_PACK=1`: seven panels a call instead of 2.4 (prefill +6.99%)
+
+**One kernel's price is not one panel's price.** Measured over nb 1–32 and M 256–5372, a
+`mublasGemmStridedBatchedEx` call costs about **0.366 × ceil(P/3.5) ms (gate/up) + 0.200 ×
+ceil(P/3.5) ms (down)**, where P is the number of 256-row panels the call carries. **A wave holds
+3.5 panels**; a call that carries 2.4 pays for a wave it does not fill. The per-panel price runs
+0.368 ms at P=1, 0.107 at P=7, 0.104 at P=14, and 0.136 at P=8 — **P=4 and P=8 are cliffs** (one
+wave too many).
+
+Prefill issued 20,636 merged calls for a 32K prompt, **55% of them carrying a single expert**,
+because the R30 tile-band rule flushes whenever the next expert's row count crosses a 256-row
+boundary and the slot order has nothing to do with row counts. The fix is to order the row space
+by band and flush at **14 panels** instead of at a band change:
+
+- the resident-slot loop becomes two passes: claim + record each expert's rows, then assign
+  `h_base`/`h_bounds` in band order (1-panel experts, then 2-panel, then the >512-row experts that
+  run alone, then the empty slots that used to sit between them and flush every time);
+- `run_set_q` takes a `perm` so the weight pointer follows the slot, not the traversal index;
+- the flush test is `panels + p > 14`, **before** the 16-member cap — placing it after means the
+  batched never reaches 14.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **891.47 → 953.80 tok/s (+6.99%)**, spread 0.04% / 0.07% |
+| panels per call | **2.38 → 14** (p=1 band: 14 members; p=2 band: 7 members) |
+| bit identity | OFF and ON both give `448d3cf7` / `297f8d5a` / `00dd6a7b` |
+| what did not change | panels total (Σceil(r/256) = 13,010/chunk), staging memory (bn_alloc × kRowCap), the >512-row path, the dequantise |
+
+**Why the row-space reorder is bit-identical**: `moe_combine_add` reduces a token's experts in
+**route order**, independent of where its rows sit; and the window `W = T × n_exp_used` spans the
+whole row space, so each layer combines once. Neither `contiguous` nor `fits` can fail. A wrong
+`perm` would corrupt the values, not change the last bit — and the md5s say it does not.
+
+**What was measured and rejected on the way**: broadcasting the >512-row experts with
+`strideA=0` (1.00× — the single call at M=nrows already exposes the same panels); packing by
+row-count band *without* reordering (the bands are not contiguous — 55% single-member batches);
+and the 8-panel target (a wave too many, 0.136 against 0.104).
+
+### 6. `MAYA_GLM_Q6_MERGED=1`: one 32-bit load instead of two 16-bit halves (decode +2.53%)
+
+The Q6_K decode GEMV read each pair of quantised bytes as two 16-bit loads and combined them. The
+R3 change that gave IQ3_S's `dw<21>` a single 32-bit `__builtin_memcpy` load had never been carried
+over to `q6_wload`. It is the same bytes in the same order on a little-endian machine, so it is bit
+identical; it is also fewer instructions, and the Q6_K GEMV turned out to be instruction-bound
+rather than bandwidth-bound.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **19.7035 → 20.2024 tok/s (+2.53%)**, spread 0.043% / 0.195% |
+| per token | 50.75 → 49.50 ms |
+| stage ledger | kda_proj **208.2 → 227.0 GB/s (+9.0%)**, head **268.6 → 299.5 (+11.5%)**, dense_gu +8.1%, dense_down +6.3%, kda_out +5.3%, dsa_out +6.4%; **the four MoE stages do not move** |
+| registers | 51 → 49 (the merged kernel is instantiated separately, so it keeps its own count) |
+| bit identity | OFF and ON both give `448d3cf7` / `297f8d5a` / `00dd6a7b` |
+
+**What was measured and rejected first**: raising `R` (the rows one warp serves) from 2 — `r2u1` wins
+all eight batch shapes, `r4u1` is 0.67–0.88×, and the end-to-end R=4,U=2 arm is **−7.1%**, because
+registers climb 37/51/75/116 across R=1/2/4/8 and occupancy falls 54% → 17% (the same trap as the
+dsa_attn ILP attempt). The earlier claim that these GEMVs run at 46–61% of the pure-read ceiling was
+also wrong: a flat 1–2 GB read on this card reaches **745–752 GB/s**, not 340 (340 was a 57.7 MB
+working set); against the same-format probes these kernels run at 87–94%, the same place MoE sits.
+
+### 7. `MAYA_GLM_KDA_PREP_FAST=1`: head_dim as a compile-time 128 (decode +0.235%)
+
+`kda_prep` ran its two loops over `hd` as a runtime parameter, so neither could unroll and the four
+loads a row became a serial dependency chain. Making `head_dim == 128` a compile-time constant and
+unrolling both loops — same per-lane j sequence, same FMA order, hence bit identical — took it from
+33.75 to **25.24 µs a call (1.34×)**, 124.3 → 166.2 GB/s, 0.304 → 0.227 ms/token.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **20.200 → 20.2475 tok/s (+0.235%)**, the two arms fully separated |
+| bit identity | OFF and ON both give `448d3cf7` / `297f8d5a` / `00dd6a7b` |
+
+**What did not work here on the way**: widening the 2-byte loads through shared memory, which is the
+trick that gave Q6_MERGED its 2.53% — it made this one **35.3 against 33.8 µs**, because 32 lanes
+each reading 2 B already is one 64 B coalesced access with no redundant instruction. The trick was
+specific to "two 16-bit loads assembling one word", not to "loads are narrow".
+
+**Two sibling kernels were measured and rejected** (bit-exact implementations, both slower): `dsa_select`
+with a 4-pass stable LSD radix (129.9 → 143.9 µs) and `kda_rec` with the state staged in shared memory
+(52.7 → 78.3–98.3 µs). Both taught a hard number: a `__syncthreads()` in a 1024-thread block costs
+**31 ns** here, so barriers are not the problem; `uint16` shared traffic is expensive (the same radix
+with `uint32` histograms ran 201.7 → 143.8 µs); and `__match_any_sync` is unusable on MUSA
+(**355 µs a call** — only ballot works). With 72 bit-identical test cases the radix was correct, just
+slower: the sort's serial segments sit on one CTA and the bitonic reaches ~64.8 µs against ~78.7.
+
+### 8. `MAYA_GLM_MV_SHAPE=2,1,4,-1`: four waves a block, not eight (decode +0.22%)
+
+`wpb` (waves a block) takes 4 or 8 and the engine used 8. **That default came from a Radeon 8065S
+APU sweep and had never been re-run on MUSA.** Re-sweeping the same knob on this card, with everything
+else at the delivered settings, puts 4 ahead on five of six shapes (head +4.3%, dense_down +2.5%,
+kda_out +2.3%, kda_proj +1.6%, dining_gu +1.5%, and `shexp_gu` −2.5%): PROF 28.57 → 28.33 ms/token.
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **20.265 → 20.310 tok/s (+0.22%)**, the two arms fully separated (B's lowest 20.29 > A's highest 20.27) |
+| per token | 49.3475 → 49.245 ms |
+| bit identity | token md5 unchanged on all three baselines |
+
+**No code changed** — `MAYA_GLM_MV_SHAPE` already existed. The lesson is the same one this campaign kept
+running into: a number measured on one platform is not a default on another.
+
+**The decode GEMV is priced by the row, not by the byte.** IQ3_S costs **19.15 ns a row** (1760 B) and
+dense Q6_K **15.38 ns a row** (3360 B): the bytes differ 1.91×, the cost only 1.245×. Against this
+card's flat read (747–751 GB/s) MoE's 105 GB/s looks like 14%, but the R45 sweep (KU/NW/RB, every arm
+negative) and the fact that dense Q6_K sits at the same 37–43% both say that gap **is the price of one
+dequantise a row**, not headroom. `Q6_MERGED`'s 11.5% came from removing one instruction, which is the
+only thing that moves this number.
+
+**The two shape-const candidates that motivated this sweep were both already done**: the dense GEMV's
+k loop is `#pragma unroll U` with U a template parameter (`r=2,u=1` is the optimum, which is the
+default), and the MoE's k unroll is `KU`, scanned in R45 where every arm was negative.
+
+### The decode wall is `(ΣBUSY + h) / 2`, and h is the price of depth 2
+
+Measured on four lengths (8K, 16K, 32K prompt, and 32K plus 4096 output), the identity
+**`wall = (ΣBUSY + h) / 2`** holds to 0.1 ms, with h = 5.81 / 5.36 / 5.90 / 5.20 — insensitive to
+length, which is the signature of one round trip a token rather than of any one card waiting.
+
+h is two halves. **3.13 ms of it is a draft step's device latency on CUDA3 that sits between the four
+card spans** — neither `MAYA_GLM_PROF` nor `MAYA_GLM_SPEC_GAP` can see it. **2.97 ms is host enqueue
+after the token** (draft 0.23, tail's last segment 1.41, head's next position 1.33). Injected 4 ms of
+host busy-wait at three places to price them: before head's enqueue it costs the wall **1.98 ms
+(0.50×, a clean 2:1 amortisation)**, at the round's start 3.11 ms, and **in the free region before
+waiting for the token, 0.04 ms (0.01×)**. So the host's 2.97 ms is worth **1.49 ms a token (3.0%)**
+and the draft's 3.13 ms **1.56 ms (3.2%)**.
+
+**This is not waste to remove.** Both halves would have to vanish to be collected, and the round trip
+is what depth 2 is. The same h at depth 3 gives `(ΣBUSY + h)/3` = 32.9 ms = **30.4 tok/s (+50%)** —
+that is what h buys, and it needs six cards. Moving host enqueue work into the 43 ms idle region does
+not work either: an arm that moved the tail's next-position enqueue after the head measured **−8.5%**
+(the 1.33 ms shift is amplified 3.4× by the two-deep loop; ΣBUSY unchanged at 92.75, h 5.9 → 15.5).
+
+**One more denominator correction, the most hidden of the day**: the four-card stage table cannot
+serve as ΣBUSY. With profiling on it reads 102.41, so `/2 = 51.2` — **larger than the wall it is
+supposed to explain**. The profiler's overhead lands inside the card spans (ΣBUSY 92.71 → 103.13),
+not in h, and its stage total is off by about 2.4 ms a card; even the 0.5% stream slowdown does not
+correct for it. Clean chain sums only come from `MAYA_GLM_SPEC_GAP`, and never by subtracting a
+profiled wall.
+
+**Also settled**: the tail group is 2.65 ms heavier than the head group but that does not move the
+wall, because h (5.9) exceeds it — so **`--layer-split` cannot help decode**, only prefill. And the
+account reconciles with HC_SPLIT: that round took ΣBUSY down 7.28 and the wall down 3.74 = 7.28/2,
+with h barely moving (6.11 → 5.90) — a pure device-side win, as claimed.
+
+### 9. `MAYA_GLM_PREFILL_ROW_CAP=2048`: the big experts join the merged path (prefill +0.63%)
+
+The merged expert GEMM takes experts of 1 to 512 rows; anything over 512 fell out of the batch and ran
+the single-expert product instead. With the Maya-L routing's heavy tail that is not rare: a 32K prompt
+sends **491 / 591 / 1048** experts past 512 rows at 4096 / 4736 / 8192 tokens a chunk (61 / 84 / 262 a
+chunk), and each costs a constant 1.45–1.53 ms. This was the unexplained tail in `moe_resident` — once
+a mark was put on it the residual fell from 88–398 ms to 0.1 ms a chunk and the account closed exactly.
+
+The cap was a compile-time 512; it is now `MAYA_GLM_PREFILL_ROW_CAP`. The sweep has a peak, not a
+monotone curve:
+
+| cap | staging | prefill | against 512 |
+|---:|---:|---:|---:|
+| 512 (default) | 1.15 GB | 958.4 tok/s | — |
+| 1024 | 1.51 GB | −0.38% | |
+| **2048** | **2.23 GB** | **964.6** | **+0.63%** |
+| 4096 | 3.67 GB | **+39.8%** | |
+
+At 4096 the 2049–4096 row band admits only 1–3 experts a call, so each call pays full padding, and
+3.67 GB presses on the prefill borrow. **2048 is the peak.**
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **958.4 → 964.6 tok/s (+0.63% prefill)**, arms fully separated (A's fastest 34179.9 ms > B's slowest 33979.9) |
+| what did not move | decode 51.74 → 51.66 ms/token; `vram hit` unchanged at 99.69–99.77% |
+| bit identity | all eight arms give `297f8d5a` |
+
+**Two limits on this number, and they matter.** First, it is a **prefill** result: as a fraction of a
+full 32K-in / 32K-out run (about 1650 s) 215 ms is **+0.013%**, so it must not be quoted as an end-to-end
+gain. Second, the benchmark prompt is highly repetitive — 32768 tokens with only **88 distinct token
+ids** — which is what collapses the routing and creates the heavy tail. Every number in this campaign
+was measured on that prompt, so the tail and this win are real *for that benchmark*; a prompt with
+natural text would have a smaller tail and a smaller gain.
+
+### The last gap in α was a denominator mistake twice over
+
+`res_gemm_gu+dn` looked like it ran at **43 TFLOP/s against a probe's 66** — 140 ms a chunk, 4% of the
+chunk wall, the last thing left in α. It is neither a gap nor 140 ms.
+
+**The two shapes differ, and the denominator is a useful-FLOP rate.** The probe's 66.3 TFLOP/s is
+288 experts at **227 rows** — 89% of a 256-row panel. The delivered chunk has 131.6 rows an expert,
+**49% of a panel**. Rebuilt the same `mublasGemmStridedBatchedEx` call (the R29 source no longer exists,
+only its numbers in `RALPH_STATE.md`): **a panel costs 115.24 µs at M=131 and 117.00 µs at M=227** — 1.5%
+apart. **Rows inside a panel are free.** The engine pays **108.5–117.0 µs a panel**, the probe
+115.2–117.0: **93–100%, the engine is the cheaper one.** Nothing is slow; each panel just holds 124.5
+useful rows instead of 227. `66.3 × 124.5/227 = 36.4`, measured **36.0** — 99%.
+
+**And the 43 was itself 28% too high**: its 17.15 TFLOP counted 37,888 rows while the interval it was
+divided by (`res_gemm_gu+dn`, 397.6 ms) covers only 29,497 — the 8,391 rows of >512-row experts are in
+`res_bigexp`. Corrected: **33.6** at cap 512, **36.0** at the delivered cap 2048.
+
+The same correction kills a cross-check that had pointed the other way: "T=8192 reaches 71.3 TFLOP/s,
+above the probe" counted every row into an interval covering part of them, and at T=8192 the useful
+rows a panel holds are 159, not 227.
+
+**So α has no 140 ms left.** α ≈ 1.00 s/card/chunk is the floor of a 256-row-panel design: 288 experts,
+one panel each, 131 useful rows inside it. Filling it needs a bigger chunk (T=8192 reaches 227 rows but
+the panels climb to 387 and the run is 888.9 against 964.6 tok/s) or packing other experts' rows into
+the same panel (the MMQ fusion measured −10.3%).
+
+**`res_deq`'s "105%" was the milder version of the same mistake** and is also resolved: the real byte
+count is 130.4 GB a chunk (not 152), giving 223.6 GB/s; the format-matched ceiling — two thirds IQ3_S at
+222.9, the rest IQ4_XS at 326.6 and Q5_K at 160.5, weighted by byte — is 223.2. **100.2%.** The
+earlier 105% compared a mixed-format workload against a single-format probe, and IQ4_XS is the faster
+format. **`res_deq` is at its ceiling, with no denominator problem.**
+
+### The benchmark prompt flatters this model, and by how much
+
+Every number above was measured on `pfd/in_real32k_256out.txt`, which packs **32768 tokens into only
+88 distinct token ids**. That is not a detail — the routing collapses onto a few experts, and the
+MoE's weight reads hit the cache instead of the memory system. Measured against the same run on a
+prompt with **4337 distinct ids** (`r15/nat32k256.txt`), same configuration, same length:
+
+| prompt | distinct ids | cap 512 | cap 2048 |
+|---|---:|---:|---:|
+| `in_real32k_256out` | **88** | 957.9 | **963.9** |
+| `nat32k256` | **4337** | 880.4 | **885.1** |
+
+**So the delivered 964.7 is the favourable case; natural text reads about 885, 8.2% lower.** The gap
+is not uniform: on the first chunk the two agree to 0.7%, and from chunk 2 on CUDA0 grows 3–4% while
+CUDA1/2/3 (11 layers each) grow **13–14%**. That is what a collapsed routing buys — the hot experts'
+weights stay in L2.
+
+**`ROW_CAP` survives the change of prompt**: +0.62% on the repetitive prompt, +0.54% on the natural
+one. It is a real 0.5–0.6%, not an artefact of the benchmark.
+
+**Decode is affected the same way.** Same configuration, 32K prompt, 256 out:
+
+| prompt | distinct ids | prefill | decode |
+|---|---:|---:|---:|
+| `in_real32k_256out` | 88 | 964.2 | **20.41** |
+| `nat32k256` | 4337 | 887.0 | **18.96** |
+
+7.1% lower, the same cause — the collapsed routing keeps the hot experts' weights in L2 and the
+natural prompt does not. **So the two headline numbers are the favourable-case pair.** A workload of
+natural text should expect roughly **887 tok/s prefill and 19.0 tok/s decode** on these four cards,
+and the campaign's gains are measured against the same benchmark throughout, so the *ratios* are
+unaffected — only the absolute level is.
+
+**Read the table at the top of this page accordingly**: those are the numbers at the benchmark, and
+every ABBA in this campaign was run on it, so the comparisons are all like-for-like — but a workload
+with natural text should expect the prefill side to sit near 880–900 rather than 964.
+
+### Two settings that look like knobs and are not
+
+**`--prefill N` does not run chunks of N.** The engine aligns the chunk to
+`ceil(n / ceil(n/N))` and rounds up to 64, so for a 32768-token prompt only four distinct chunk sizes
+exist: 4096 (8 chunks), **4736** (7), **5504** (6), 8192 (4). Asking for 5120 gives 4736; asking for
+6144 gives 5504. So there are four chunk sizes to choose between, not five — and the delivered 5120 is
+the 4736 arm.
+
+**`--max-context` cannot be lowered for a speed win.** 131072 → 65536 → 40960 leaves prefill and decode
+inside 0.1% while `expert_slots` *falls* (13492 → 13421 → 13381), and CUDA3's chunk walls stay
+3384–3388 ms. The reason is what `--expert-cache auto` means: it sizes the pool to **fit every expert
+plus a small lendable tail**, not to fill the card. At 131072 each card still had about 9 GB unused. The
+0.29–0.39 GB of KV that a smaller context frees becomes no slots at all. 32768 does not fit a 32K prompt
+plus 256 out (the base prompt emits one token, the natural one errors), so 40960 is the floor and it buys
+nothing. **The delivered 131072 stays.**
+
+**`--expert-cache`'s explicit values are all smaller than auto.** Its `N` counts experts per *card*, not
+per layer: `350` shrank CUDA0's pool from 33.68 GB / 328 slots to **4.21 GB / 41 slots**, the engine cut
+the chunk from 5120 to 2560 (13 chunks), and the watchdog stopped the run at the 55th token. There is no
+value above auto to try.
+
+## What was tried and did not work — and the one pattern behind it
+
+Nine routes were measured to zero or negative. They share a property: **each one tries to move
+waiting somewhere else rather than remove it.** The pipeline has no idle slot to move it into,
+so the wait reappears in the next phase, sometimes larger.
+
+| route | result |
+|---|---|
+| 262B expert expansion | format side 2.69×, engine 0: the 262B load pattern itself was wrong (engine path 20.3 GB/s, hand-written 114.3, pure read 340) |
+| intra-layer parallelism | cross-card sync 70–100 µs × 42–84 per token, slower than the current 2-group relay |
+| moving the draft block | −0.15%: the 316 MB already sits inside the hop window |
+| 3-stage pipeline | hit 46.65 ms against a 33 ms target: a single-card stage cannot hold 15 layers (the pool caps it at ~12) |
+| one round, two tokens (D2) | −6% |
+| per-stage GEMV shape | GPU −1.5% (814 µs), engine −0.23% (120 µs): 15% realisation |
+| MoE tuned kernels (gate_up / down) | both already at 96–98% of their isolated ceiling |
+| dsa_attn manual ILP | 2/4/8-way give −43.5% / −48.9% / −69.2%; the kernel is delay-bound at 17% occupancy and any unrolling pushes live state into local memory |
+| dequantising ahead of the GEMM (double buffer, second stream) | −2.26% ABBA: `res_deq` drops 2451 ms but the very next phase in the same stream (`res_x16`) rises 3111 ms |
+
+**The last row is the clearest statement of the pattern.** A ggml convert kernel for one batch
+of four experts is a ~16,000-block grid; on MUSA such a kernel does not run concurrently with
+the small compute-stream kernels, it blocks them until it finishes. So the dequant moved from
+one mark to the next, was never hidden, and cost 680 ms/card extra.
+
+**Corollary for ranking work:** a stage's share of the stage table is not a measure of what it
+costs. `hc` is 7.3% of the stream and the only stage that uses a spin barrier; it was the only
+one worth changing. The question to ask is *does this block something else*, not *how big is it*.
+
+## Where the rest of the time is (prefill, 42 s → 40.4 s)
+
+| segment | share of a card's stream |
+|---|---|
+| pipeline fill and drain | 41% (32% at six chunks) |
+| MoE: dequant 18%, cuBLAS GEMM 13%, activations 3%, host gaps 5–13% | 39% |
+| dsa_attn (F32 `mla_attn`, 2% of F32 peak, 66 GB/s) | 28–29% |
+| KDA | 14% |
+| hc, dense, shared expert, route, plan | 6% |
+
+`dsa_attn` is the largest unsaturated kernel left and the reason it is unsaturated is understood:
+four blocks per CU (17% occupancy), a five-shuffle reduction chain over 16 cells, neither
+compute (20% peak) nor bandwidth (7%) the limit. **The FP16 and WMMA attention kernels are
+`__trap()` in this build** (`STRATA_ROCWMMA` and the gfx11/12 branches do not exist on MUSA), so
+`MAYA_GLM_PREFILL_ATTN=f16q/wmma2/f32` all run the same F32 kernel — that is why three arms
+measured identical. R22 already showed raising occupancy by shrinking shared memory is a loss
+(1.35× slower). Changing it needs a new kernel that solves the reduction and the occupancy
+together; it was not attempted.
+
+## Reproduction and artefacts
+
+The working log with every measurement stays on the machine that ran it
+(`/root/autodl-tmp/RALPH_PERF_STATE.md`, `/root/autodl-tmp/FINAL-REPORT-R1R3.md`), and the
+per-campaign directories are `/root/autodl-tmp/{tri,dd1,dn1,pfd,deq1,hc1,hc2}/`, with
+`deq1/RESULT-DEQ-OVERLAP.md` and `hc2/HC_SPLIT_REPORT.md` the two fullest ones.
+
+The binary that measured these numbers is the delivery build of commit `817706b`; the two
+environment flags above are off by default, so a build without the launcher runs the old path
+byte for byte.

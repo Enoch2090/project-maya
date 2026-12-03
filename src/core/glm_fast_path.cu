@@ -58,6 +58,9 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#if !defined(_WIN32)
+#include <time.h>   // R19-QUEUE-DIG: clock_gettime(CLOCK_THREAD_CPUTIME_ID)
+#endif
 #include <filesystem>
 #include <cstring>
 #include <fstream>
@@ -1158,6 +1161,11 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->sh_u = fa_take(at, FF);
     F->sh_hq = fa_take_b(at, (size_t) FF / 32 * q8);
     F->hq = fa_take_b(at, (size_t) 8 * g.n_ff_exp / 32 * q8);
+    if (gf::q6_dense_gu_enabled() && g.n_embd==4096 && g.n_ff_exp==2048) {
+        if (cudaMalloc((void**)&F->q6_gu_baseline,131072)!=cudaSuccess) {
+            err="glm fast: Q6 dense scratch allocation";return false;
+        }
+    }
     F->dg = fa_take(at, g.n_ff_dense);
     F->du = fa_take(at, g.n_ff_dense);
     F->dhq = fa_take_b(at, (size_t) g.n_ff_dense / 32 * q8);
@@ -1400,8 +1408,12 @@ bool Glm5Model::fast_setup(std::string& err) {
         return v != nullptr && std::atoi(v) != 0;
     }();
     const int spec_h_parts = spec_head_parts(n_parts_, g_.arch == GlmArch::GlmDsa);
+    // Every part reserves its recurrent-state backup HERE, before the pool is sized - not just the head group.
+    // A tail part that takes it on first use takes it once the pool holds all but the 700 MB reserve, and that
+    // reserve is not all allocatable: the driver's own cost for a pool this size comes out of it, so a 39 MB
+    // malloc fails there (measured on the Q6 pack, part 2 of 4).  It is 39 MB a part; the pool gives up far less.
+    (void) spec_h_parts;
     if (!dflash_on_ && g_.nextn > 0 && n_parts_ > 1 &&
-        (part_ < spec_h_parts || (tail_pipe_rsv && part_ == spec_h_parts)) &&
         !strata::platform::env_switch("MAYA_GLM_NO_MTP") && !strata::platform::env_switch("MAYA_GLM_NO_SPEC") &&
         !spec_kda_reserve(err))
         return false;
@@ -4617,6 +4629,57 @@ bool Glm5Model::fast_warm(std::string& err) {
         }
         next[(size_t) il] = nv;
     }
+        // ---- R75: expand the hottest IQ3_S experts into the 262-byte layout.  MAYA_GLM_IQ3_EXPAND=<MB per device>
+        // sizes the pool from the VRAM left over; MAYA_GLM_IQ3_EXPAND_LIST=<file> is the "(device layer expert)"
+        // list the trace's ranking produced, hottest first.  Skipped unless both are set, so nothing changes by
+        // default; an expert left packed keeps the packed path.
+        if (const char* exv = getenv("MAYA_GLM_IQ3_EXPAND"); exv != nullptr && std::atoll(exv) > 0) {
+            const size_t cap = (size_t) std::atoll(exv) << 20;
+            const char* lp = getenv("MAYA_GLM_IQ3_EXPAND_LIST");
+            if (cudaMalloc(&F->exp_pool, cap) != cudaSuccess) {
+                cudaGetLastError();
+                F->exp_pool = nullptr;
+                std::fprintf(stderr, "glm fast: CUDA%d IQ3_S expand pool (%zu MB) did not allocate\n", dev_, cap >> 20);
+            } else {
+                F->exp_tab_host.assign((size_t) lt_ * (size_t) g.n_expert, 0ull);
+                std::ifstream lf(lp != nullptr ? lp : "");
+                int xd = 0, xl = 0, xe = 0;
+                unsigned long long n_exp = 0, seen = 0, sk_dev = 0, sk_moe = 0, sk_slot = 0, sk_cap = 0;
+                while (lf >> xd >> xl >> xe) {
+                    ++seen;
+                    if (xd != dev_ || xl < l0_ || xl >= lt_) { ++sk_dev; continue; }
+                    const auto& Lx = F->L[(size_t) xl];
+                    if (!Lx.moe || Lx.gu_type != 21) { ++sk_moe; continue; }
+                    const size_t need = (size_t) (Lx.blob / 110) * 262;
+                    if (F->exp_next + need > cap) { ++sk_cap; break; }
+                    const int sl = F->slot_of[(size_t) xl * (size_t) g.n_expert + (size_t) xe];
+                    if (sl < 0) { ++sk_slot; continue; }
+                    uint8_t* dst = (uint8_t*) F->exp_pool + F->exp_next;
+                    if (!gf::iq3_expand(F->lp[(size_t) xl].slot_ptr(sl), dst, Lx.blob / 110, F->cs)) break;
+                    F->exp_tab_host[(size_t) xl * (size_t) g.n_expert + (size_t) xe] = (unsigned long long) dst;
+                    F->exp_next += need;
+                    ++n_exp;
+                }
+                std::fprintf(stderr, "glm fast: CUDA%d expand scan: seen=%llu dev=%llu moe=%llu slot=%llu cap=%llu taken=%llu\n",
+                             dev_, seen, sk_dev, sk_moe, sk_slot, sk_cap, n_exp);
+                if (n_exp > 0 &&
+                    cudaMalloc((void**) &F->exp_tab_dev, F->exp_tab_host.size() * sizeof(unsigned long long)) ==
+                        cudaSuccess &&
+                    cudaMalloc((void**) &F->exp_ptr_dev, 8 * sizeof(unsigned long long)) == cudaSuccess) {
+                    cudaMemcpyAsync(F->exp_tab_dev, F->exp_tab_host.data(),
+                                    F->exp_tab_host.size() * sizeof(unsigned long long), cudaMemcpyHostToDevice, F->cs);
+                    cudaMemsetAsync(F->exp_ptr_dev, 0, 8 * sizeof(unsigned long long), F->cs);
+                    cudaMalloc((void**) &F->exp_stat_dev, 2 * sizeof(unsigned long long));
+                    cudaMemsetAsync(F->exp_stat_dev, 0, 2 * sizeof(unsigned long long), F->cs);
+                    cudaStreamSynchronize(F->cs);
+                    std::fprintf(stderr,
+                                 "glm fast: CUDA%d IQ3_S expanded %llu experts, %.2f of %.2f GB (262 B a block)\n",
+                                 dev_, n_exp, (double) F->exp_next / 1073741824.0, (double) cap / 1073741824.0);
+                } else {
+                    cudaGetLastError();
+                }
+            }
+        }
     // the RAM tier, round-robin over the layers so every layer gets its share of a class that cannot hold all
     std::vector<int> rfree(F->rc.size(), 0), rcur(F->rc.size(), 0);
     for (size_t c = 0; c < F->rc.size(); ++c) rfree[c] = F->rc[c].n;
@@ -4914,6 +4977,71 @@ void Glm5Model::fast_destroy() {
             }
         }
     }
+    // R51: the same formats, each timed by its OWN launches (a device event right after each launch), so the GB/s
+    // is that format's.  A stage's ms is one interval over every type it read and cannot be divided by bytes; this
+    // table is the one that can.
+    if (gf::stage_ledger_on()) {
+        struct TRow {
+            int type = 0;
+            double ms = 0, bytes = 0, fused = 0;
+            uint64_t launches = 0;
+        };
+        std::vector<TRow> trows;
+        gf::stage_ledger_tget(
+            dev_,
+            [](void* c, int type, double ms, double bytes, double fused, uint64_t l) {
+                TRow r;
+                r.type = type;
+                r.ms = ms;
+                r.bytes = bytes;
+                r.fused = fused;
+                r.launches = l;
+                static_cast<std::vector<TRow>*>(c)->push_back(r);
+            },
+            &trows);
+        const auto tname = [](int t) -> const char* {
+            switch (t) {
+                case 21: return "IQ3_S";
+                case 23: return "IQ4_XS";
+                case 13: return "Q5_K";
+                case 14: return "Q6_K";
+                case 12: return "Q4_K";
+                case 8: return "Q8_0";
+                case 30: return "BF16";
+                case 16: return "IQ2_XXS";
+                case 18: return "IQ3_XXS";
+                case 22: return "IQ2_S";
+                case 1: return "F16";
+                case -1: return "mixed";
+                default: return "?";
+            }
+        };
+        // (only the part that runs the decode loop carries the count; the others print totals)
+        const double npos = (double) std::max<uint64_t>(1, spec_steps_);
+        const bool known = spec_steps_ > 0;
+        std::sort(trows.begin(), trows.end(), [](const TRow& a, const TRow& b) { return a.bytes > b.bytes; });
+        double tby = 0.0, tbm = 0.0;
+        for (const auto& r : trows) {
+            tby += r.bytes;
+            tbm += r.ms;
+        }
+        std::fprintf(stderr,
+                     "glm fast gemv type ledger CUDA%d (%llu positions%s, %.1f MB of weight rows, %.1f ms, %.1f "
+                     "GB/s): each type by its own launches' device events\n",
+                     dev_, (unsigned long long) spec_steps_, known ? "" : " not known on this part", tby / 1e6, tbm,
+                     tbm > 0.0 ? tby / tbm / 1e6 : 0.0);
+        for (const auto& r : trows) {
+            std::string extra;
+            if (r.type == -1) extra = "  (one launch, two formats: not divided)";
+            else if (r.fused > 1.0)
+                extra = "  (+" + std::to_string((long long) (r.fused / 1e6)) +
+                        " MB read inside a launch that served another type too)";
+            std::fprintf(stderr,
+                         "  type %-3d (%-7s) %8.3f ms/token %8.1f MB/token  %6.1f GB/s  launches=%-7.2f%s\n", r.type,
+                         tname(r.type), r.ms / npos, r.bytes / npos / 1e6, r.ms > 0.0 ? r.bytes / r.ms / 1e6 : 0.0,
+                         (double) r.launches / npos, extra.c_str());
+        }
+    }
     for (auto e : F->pev) cudaEventDestroy(e);
     if (snap_pool_) {
         cudaFree(snap_pool_);
@@ -4973,6 +5101,14 @@ void Glm5Model::fast_destroy() {
     if (F->scratch) cudaFree(F->scratch);
     if (F->rows_scratch) cudaFree(F->rows_scratch);
     if (F->rows_scr) cudaFree(F->rows_scr);
+    if (F->q6_gu_baseline) cudaFree(F->q6_gu_baseline);
+    if (gf::q6_dense_gu_enabled()) {
+        const auto q=gf::q6_dense_stats();
+        std::fprintf(stderr,"q6 dense process totals: requested=%llu taken=%llu format=%llu shape=%llu scratch=%llu plan=%llu shared=%llu shared_type=%llu unsafe=%llu\n",
+         (unsigned long long)q.requested,(unsigned long long)q.taken,(unsigned long long)q.format,(unsigned long long)q.shape,
+         (unsigned long long)q.scratch,(unsigned long long)q.plan,(unsigned long long)q.shared,
+         (unsigned long long)q.shared_type,(unsigned long long)q.unsafe);
+    }
     if (F->mtp_h) cudaFree(F->mtp_h);
     if (F->mtp_catq) cudaFree(F->mtp_catq);
     if (F->mtp_logits) cudaFree(F->mtp_logits);
@@ -5180,6 +5316,15 @@ void Glm5Model::set_read_chunks(int n) {
 }
 
 Glm5Model::FastStats Glm5Model::fast_stats() const {
+    {
+        const auto* F = fast_;
+        if (F != nullptr && F->exp_stat_dev != nullptr) {
+            unsigned long long v[2] = {0, 0};
+            if (cudaMemcpy(v, F->exp_stat_dev, sizeof v, cudaMemcpyDeviceToHost) == cudaSuccess)
+                std::fprintf(stderr, "R75STAT expanded_taken=%llu offered=%llu\n", v[0], v[1]);
+            cudaGetLastError();
+        }
+    }
     FastStats s;
     for (const Glm5Model* m = this; m != nullptr; m = m->split_next_.get()) {
         const FastState* F = m->fast_;
@@ -6046,6 +6191,61 @@ void Glm5Model::fast_ahead_reader() {
 // In between nothing migrates (the pool holds 99.5% of the routes, `ram fetches 0.00/token`), so the arithmetic does
 // not change; what changes is that the host may enqueue the next position while this one is still running, which is
 // what lets a group's two cards each run a position of their own instead of alternating.
+namespace {
+// R19-QUEUE-DIG (MAYA_GLM_QDIG=1, debug only): host wall and thread-CPU clocks at the wait points of the two-position
+// round.  With the variable unset no clock is read and the code path is the one before it.  wall - cpu of a phase is
+// host time it spent not running (a wait); cpu is time it spent running (assembly, launches, spins).  A row's wall is
+// the time from the previous mark, so the round rows nest: take wait sits inside wait tail.
+struct QDig {
+    enum {
+        kWaitTail = 0, kDraft, kRedo, kEnqTail, kEnqHead, kEmit,     // the round's laps (one a round)
+        kHeadSync = 8, kHeadBnd, kHeadEmb, kHeadLayers,              // a spec_head call: its own part
+        kPartSync, kPartBnd, kPartLayers, kPartHop,                  // a spec_head call: each later head part
+        kTailSync, kTailBnd, kTailLayers,                            // a spec_tail call
+        kTakeWait,                                                   // take(): the wait for the token event
+        kBndSpin,                                                    // fast_boundary: processed < expected
+        kLayerAttn, kLayerMoe,                                       // fast_layers: a layer's attention / FFN side
+        kN
+    };
+    bool on = false;
+    double wall[kN] = {}, cpu[kN] = {};
+    unsigned long long calls[kN] = {};
+    static double now() {
+        timespec t;
+        clock_gettime(CLOCK_MONOTONIC, &t);
+        return (double) t.tv_sec * 1e3 + (double) t.tv_nsec * 1e-6;
+    }
+    static double cnow() {
+#if defined(_WIN32)
+        return now();
+#else
+        timespec t;
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return (double) t.tv_sec * 1e3 + (double) t.tv_nsec * 1e-6;
+#endif
+    }
+    void add(int i, double& w0, double& c0) {   // closes phase i, starts the next one
+        if (!on) return;
+        const double w = now(), c = cnow();
+        wall[i] += w - w0;
+        cpu[i] += c - c0;
+        ++calls[i];
+        w0 = w;
+        c0 = c;
+    }
+    void reset() { for (int i = 0; i < kN; ++i) wall[i] = cpu[i] = 0.0, calls[i] = 0; }
+};
+QDig& qdig() {
+    static thread_local QDig q = [] { QDig r; r.on = getenv("MAYA_GLM_QDIG") != nullptr; return r; }();
+    return q;
+}
+static const char* const kQDigName[QDig::kN] = {
+    "wait tail", "draft", "redo", "enq tail", "enq head", "emit", "", "",
+    "head sync", "head bnd", "head emb", "head layers",
+    "part sync", "part bnd", "part layers", "part hop",
+    "tail sync", "tail bnd", "tail layers", "take wait", "bnd spin", "layer attn", "layer moe"};
+}  // namespace
+
 bool Glm5Model::spec_bnd_due() {
     static const int every = [] {
         const char* v = getenv("MAYA_GLM_SPEC_BOUNDARY_N");
@@ -6062,7 +6262,13 @@ bool Glm5Model::fast_boundary(std::string& err) {
     if (!glmfast::cuda_ok(cudaStreamSynchronize(F->cs), "glm boundary compute", err) || !F->route_ok(err))
         return false;
     const Glm5Geometry& g = g_;
-    while (F->processed.load(std::memory_order_acquire) < F->expected) cpu_relax();
+    {
+        const bool qd = qdig().on;   // R19-QUEUE-DIG: the wait for the service thread to answer every route
+        double qw = 0, qc = 0;
+        if (qd) { qw = QDig::now(); qc = QDig::cnow(); }
+        while (F->processed.load(std::memory_order_acquire) < F->expected) cpu_relax();
+        if (qd) qdig().add(QDig::kBndSpin, qw, qc);
+    }
     std::lock_guard<std::mutex> lk(F->mu);
     int nu = 0;
     bool ok = true;
@@ -6761,6 +6967,24 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
     return ok;
 }
 
+namespace {
+struct ExpertTraceWriter {
+    std::mutex mutex;
+    std::FILE* file = nullptr;
+    uint64_t next = 0;
+    bool failed = false;
+    ExpertTraceWriter() {
+        const char* path = std::getenv("MAYA_GLM_EXPERT_TRACE");
+        if (path && *path && std::string(path) != "0") {
+            file = std::fopen(path, "wx");
+            if (!file) std::fprintf(stderr, "expert trace: cannot exclusively create %s; disabled\n", path);
+        }
+    }
+    ~ExpertTraceWriter() { if (file) std::fclose(file); }
+};
+ExpertTraceWriter& expert_trace_writer() { static ExpertTraceWriter writer; return writer; }
+}  // namespace
+
 void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, void* sh_hq, bool pred, int n_ah,
                                const float* const* ah_bias, bool lane, int win, int win_n, int win_rows) {
     FastState* F = fast_;
@@ -6783,6 +7007,12 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
     const int pf_rank = glmknob::get(glmknob::PrefetchRank, pf_rank_start);
     const int max_pf = pred ? glmknob::get(glmknob::PrefetchN, F->max_pf) : 0;
     static const int near_n = getenv("MAYA_GLM_ROUTE_LOG") != nullptr ? 16 : 0;   // the route log's near misses
+    // When enabled, this lock covers the actual route submission, not just file formatting.
+    // It defines a total submission sequence across devices; it does not claim a global GPU execution order.
+    auto& trace = expert_trace_writer();
+    std::unique_lock<std::mutex> trace_lock(trace.mutex, std::defer_lock);
+    uint64_t trace_seq = 0;
+    if (trace.file) { trace_lock.lock(); trace_seq = trace.next++; }
     gf::moe_route(io.rlog, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale, g.norm_w != 0, il, io.x,
                   g.n_embd, md, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, F->cs,
                   pred ? F->plog : nullptr, pred ? F->L[(size_t) il + 1].router_bias : nullptr,
@@ -6795,6 +7025,40 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
                       return il >= from ? w : 0.0f;
                   }(), win_rows, il != mtp_il_,
                   g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa B5.1
+    if (trace.file && !trace.failed) {
+        int ids[8] = {}; float weights[8] = {};
+        const int k = (int) g.n_exp_used;
+        cudaError_t result = cudaSuccess;
+        if (k < 1 || k > 8 || !md.plan_id || !md.plan_w) trace.failed = true;
+        else {
+            result = cudaMemcpyAsync(ids, md.plan_id, k * sizeof(int), cudaMemcpyDeviceToHost, F->cs);
+            if (result == cudaSuccess)
+                result = cudaMemcpyAsync(weights, md.plan_w, k * sizeof(float), cudaMemcpyDeviceToHost, F->cs);
+            if (result == cudaSuccess) result = cudaStreamSynchronize(F->cs);
+            if (result != cudaSuccess) trace.failed = true;
+        }
+        if (trace.failed) {
+            std::fprintf(stderr, "expert trace: readback failed; subsequent records disabled\n");
+        } else {
+            std::fprintf(trace.file,
+                "{\"version\":1,\"seq\":%llu,\"order\":\"route_submission\","
+                "\"request\":null,\"token\":%lld,\"phase\":\"%s\","
+                "\"device\":%d,\"layer\":%d,\"topk\":%d,\"experts\":[",
+                (unsigned long long) trace_seq, (long long) F->expert_trace_position,
+                F->expert_trace_phase, dev_, il, k);
+            for (int i = 0; i < k; ++i) std::fprintf(trace.file, "%s%d", i ? "," : "", ids[i]);
+            std::fprintf(trace.file, "],\"weights\":[");
+            for (int i = 0; i < k; ++i) {
+                if (std::isfinite(weights[i])) std::fprintf(trace.file, "%s%.9g", i ? "," : "", weights[i]);
+                else std::fprintf(trace.file, "%snull", i ? "," : "");
+            }
+            std::fprintf(trace.file, "],\"context_complete\":false,\"window\":%d,\"window_rows\":%d}\n", win, win_rows);
+            if (std::fflush(trace.file) != 0 || std::ferror(trace.file)) {
+                trace.failed = true;
+                std::fprintf(stderr, "expert trace: write failed; subsequent records disabled\n");
+            }
+        }
+    }
 }
 
 bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, const float* const* ah_bias,
@@ -6807,6 +7071,14 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     // the prefetch list of THIS route lives in the buffer of this layer's parity (the side stream may still
     // read the previous layer's list while this route writes)
     gf::MoeDev md = F->md;
+    // Only the serial baseline uses this independent buffer. Draft/prefill helpers do not receive it.
+    const char* q6mtps=std::getenv("MAYA_GLM_MTP_STREAM");
+    md.q6_unsafe = dflash_on_ || d2_rounds() || spec_pipe() || F->scr_depth!=1 ||
+                   (q6mtps && std::atoi(q6mtps)!=0);
+    md.q6_gu = md.q6_unsafe ? nullptr : F->q6_gu_baseline;
+    md.exp_ptr = F->exp_ptr_dev;
+    md.exp_table = F->exp_tab_dev;
+    md.exp_stat = F->exp_stat_dev;
     md.pf_src = F->pf_buf[il & 1];
     md.pf_dst = F->pf_buf[il & 1] + 8;
     md.pf_n = F->pf_n_buf[il & 1];
@@ -6893,7 +7165,8 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
         return false;
     }
     gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, g.n_ff_exp, g.swiglu_exp, io.xq, F->hq,
-                    sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs, F->sh_out, s);
+                    sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs,
+                    (!sh_apart && Ly.sh_down.q) ? F->sh_out : nullptr, s);
     if (F->prof_on) F->mark("moe_gate_up");
     gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, g.n_ff_exp, Ly.down_off, F->hq,
                  Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
@@ -6913,6 +7186,8 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
 }
 
 bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
+    const FastState::ExpertTraceContext expert_trace_context(
+        fast_, p, spec_plain_live_ ? "decode" : "unknown");
     if (!g_.mhc()) return fast_layers_plain(p, hop_in, err);   // glm-dsa B2.3: plain residual (glm_residual.cu)
     (void) hop_in;
     FastState* F = fast_;
@@ -6952,6 +7227,9 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
     if (F->prof_on) F->mark("start");
     for (int il = l0_; il < l1_; ++il) {
         const auto& Ly = F->L[(size_t) il];
+        const bool qd = qdig().on;   // R19-QUEUE-DIG: this layer's attention side / FFN side
+        double qw = 0, qc = 0;
+        if (qd) { qw = QDig::now(); qc = QDig::cnow(); }
         // a pipelined window's token: is it past a wrong draft by now (its heavy kernels then do nothing).  The
         // window's first token never is (the first wrong draft is token 1 or later): its first layer here clears the
         // flag a cancelled token may have left, and its other layers go without the gate (a host-memory read each)
@@ -7067,6 +7345,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 fast_dump(s, "mixer-" + Ls, F->mixer, g.n_embd);
             }
 
+            if (qd) qdig().add(QDig::kLayerAttn, qw, qc);
             if (!Ly.moe) {
                 gf::MvJob j[2];
                 j[0] = {Ly.ffn_gate.q, F->xq, F->x, F->dg, nullptr, 1.0f, Ly.ffn_gate.type, g.n_embd, g.n_ff_dense};
@@ -7114,6 +7393,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         } else if (!body()) {
             return false;
         }
+        if (qd) qdig().add(QDig::kLayerMoe, qw, qc);
         // Windows HIP: the queued layers go to the GPU now - the first at once (it waited for the boundary), then every
         // few (glmfast::submit_queued; never inside a capture: enqueue ended it)
         if (const int fe = glmfast::submit_every(); fe > 0 && (il - l0_) % fe == 0) glmfast::submit_queued(s);
@@ -7279,6 +7559,7 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
     // R49: the draft block writes x / xq / mixer / ffn / rlog / sh_* / hq exactly as a position's body does, so it
     // takes the slot after the position slots (scr_depth): a position enqueued behind it can never share one, even when
     // the draft has a stream of its own (MAYA_GLM_MTP_STREAM=1).
+    const FastState::ExpertTraceContext expert_trace_context(F, p, "draft");
     const FastState::ScrBind scr_bind(F, F->scr_depth);
     const auto& Ly = F->L[(size_t) il];
     const int E = g.n_embd;
@@ -7852,6 +8133,12 @@ bool Glm5Model::spec_kda_reserve(std::string& err) {
     const size_t bytes = spec_kda_bytes();
     if (bytes == 0 || kda_bak_ != nullptr) return true;
     cudaSetDevice(dev_);
+    {
+        size_t fr = 0, tt = 0;
+        cudaMemGetInfo(&fr, &tt);
+        std::fprintf(stderr, "Q6DBG spec_kda_reserve dev=%d bytes=%.0fMB free=%.0fMB\n",
+                     (int) dev_, (double) bytes / 1048576.0, (double) fr / 1048576.0);
+    }
     if (cudaMalloc(&kda_bak_, bytes) != cudaSuccess) {
         cudaGetLastError();
         kda_bak_ = nullptr;
@@ -7862,7 +8149,10 @@ bool Glm5Model::spec_kda_reserve(std::string& err) {
     // group - the one before its first head position and the one before its second.  The second is reserved here,
     // before the pool, for the same reason the first one is (a malloc of this size may not succeed once the pool was
     // sized).  The tail group's parts take theirs on first use, as MAYA_GLM_SPEC_TAIL_PIPE's single slot does.
-    if (kda_bak2_ == nullptr && d2_rounds()) {
+    // slot 1 is taken on the plain two-position round too (kda_all(false, 1) after the head's first position), not
+    // only under MAYA_GLM_SPEC_D2: reserving it here rather than on first use is what keeps that malloc from
+    // landing after the pool has taken the VRAM.
+    if (kda_bak2_ == nullptr) {
         if (cudaMalloc(&kda_bak2_, bytes) != cudaSuccess) {
             cudaGetLastError();
             kda_bak2_ = nullptr;
@@ -7904,6 +8194,9 @@ bool Glm5Model::spec_kda_copy(bool restore, int slot) {
 
 // the head half's layers for (p, token); the residual rows go to hop slot p & 1 (spec_ev_hop_ marks them)
 bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
+    // R51: the type ledger counts from the first decode position (the prompt's launches are not its subject)
+    static std::atomic<bool> led_started{false};
+    if (gf::stage_ledger_on() && !led_started.exchange(true)) gf::stage_ledger_treset_all();
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
     cudaSetDevice(dev_);
@@ -7915,6 +8208,9 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
         spec_t_[i] += std::chrono::duration<double, std::milli>(t - t0).count();
         t0 = t;
     };
+    const bool qd = qdig().on;   // R19-QUEUE-DIG
+    double qw = 0, qc = 0;
+    if (qd) { qw = QDig::now(); qc = QDig::cnow(); }
     Glm5Model* hl = spec_head_last();
     // sync the FIRST head part (this) and enqueue its layers BEFORE waiting for the later head parts (hl): on a wrong
     // draft, CUDA0 finishes the redo q+2 ~8 ms before CUDA1 finishes q+2, so CUDA0 can start q+3 immediately in
@@ -7937,6 +8233,7 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
                      : !F->route_ok(err)) {
         return false;
     }
+    if (qd) qdig().add(QDig::kHeadSync, qw, qc);
     spec_span_take();    // R20: the span and idle of two positions ago (no wait: this stream is idle now)
     spec_span_start();   // ... and this position begins
     // MAYA_GLM_SPEC_CANCEL: a speculative pass (decode_spec says so) reads the live word before every layer; it is
@@ -7969,6 +8266,7 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
     }
     if (F->prof_on) F->collect();
     if (bnd_run && !fast_boundary(err)) return false;
+    if (qd) qdig().add(QDig::kHeadBnd, qw, qc);
     lap(1);
     // R49: position p's own pinned staging row - with the entry sync gone, p+1 staging into the same row could happen
     // while p's copy out of it was still queued
@@ -7979,6 +8277,7 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
     if (const float* img = image_row(p)) std::memcpy(emb_stage, img, (size_t) g.n_embd * sizeof(float));   // an image
     cudaMemcpyAsync(F->emb, emb_stage, (size_t) g.n_embd * sizeof(float), cudaMemcpyHostToDevice, F->cs);
     glmres::res_embed(g, F->emb, state_, F->cs);   // glm-dsa B2.3
+    if (qd) qdig().add(QDig::kHeadEmb, qw, qc);
     lap(2);
     if (cancellable) {
         F->spec_gate = true;            // a skip_gate before each layer ...
@@ -7990,6 +8289,7 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
         gf::set_skip(nullptr);
     }
     if (!layers_ok) return false;
+    if (qd) qdig().add(QDig::kHeadLayers, qw, qc);
     const size_t hop = (size_t) g.hc * g.n_embd * sizeof(float);
     const int hopd = spec_hop_depth();
     const int hsl = (int) (spec_n_ % hopd);
@@ -8019,17 +8319,21 @@ bool Glm5Model::spec_head(int64_t p, int32_t token, std::string& err) {
                        !Fm->route_ok(err)) {
                 return false;
             }
+            if (qd) qdig().add(QDig::kPartSync, qw, qc);
             m->spec_span_take();
             if (Fm->prof_on) Fm->collect();
             if (run_bnd && !m->fast_boundary(err)) return false;
+            if (qd) qdig().add(QDig::kPartBnd, qw, qc);
             m->pos_ = p + 1;
             cudaStreamWaitEvent(Fm->cs, prev->spec_ev_hop_[hsl], 0);
             m->spec_span_start();   // after the wait: the wait for the predecessor is idle, not work
             cudaMemcpyAsync(m->state_, prev->spec_hop_h_[hsl], hop, cudaMemcpyHostToDevice, Fm->cs);
             if (!m->fast_layers(p, true, err)) return false;
+            if (qd) qdig().add(QDig::kPartLayers, qw, qc);
             const int out_sl = (m == hl) ? sl : hsl;
             cudaMemcpyAsync(m->spec_hop_h_[out_sl], m->state_, hop, cudaMemcpyDeviceToHost, Fm->cs);
             cudaEventRecord(m->spec_ev_hop_[out_sl], Fm->cs);
+            if (qd) qdig().add(QDig::kPartHop, qw, qc);
             m->spec_span_end();
         }
     } else {
@@ -8128,12 +8432,17 @@ bool Glm5Model::spec_tail(Glm5Model* head, int64_t p, std::string& err) {
         spec_t_[i] += std::chrono::duration<double, std::milli>(t - t0).count();
         t0 = t;
     };
+    const bool qd = qdig().on;   // R19-QUEUE-DIG
+    double qw = 0, qc = 0;
+    if (qd) { qw = QDig::now(); qc = QDig::cnow(); }
     const bool bnd_f = spec_bnd_due();   // R41: every n positions only
     if (bnd_f && !glmfast::cuda_ok(cudaStreamSynchronize(F->cs), "glm spec tail sync", err)) return false;
+    if (qd) qdig().add(QDig::kTailSync, qw, qc);
     spec_span_take();
     lap(0);
     if (F->prof_on) F->collect();
     if (bnd_f && !fast_boundary(err)) return false;
+    if (qd) qdig().add(QDig::kTailBnd, qw, qc);
     lap(1);
     ++spec_n_;
     pos_ = p + 1;
@@ -8157,6 +8466,7 @@ bool Glm5Model::spec_tail(Glm5Model* head, int64_t p, std::string& err) {
     if (sprof) cudaEventRecord(spec_ev_[0], F->cs);
     cudaMemcpyAsync(state_, head->spec_hop_h_[sl], hop, cudaMemcpyHostToDevice, F->cs);
     if (!fast_layers(p, true, err)) return false;
+    if (qd) qdig().add(QDig::kTailLayers, qw, qc);
     // (a two-GPU split picks with the argmax here and samples on the host after it, as up to v1.1.51 - decode_spec, #860)
     const bool pick_here = n_parts_ != 2;
     // R39: takes the position's ring slot (logits / picked id / pinned word / event); slot 0 = the plain buffers.
@@ -8602,7 +8912,12 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
     const auto take = [&](int& y, int64_t pp) -> bool {
         if ((sp.greedy || (have_draft && !v51)) && sp.penalty_last_n <= 0) {
             cudaSetDevice(TL->dev_);
-            if (!glmfast::wait_event(TL->fast_->ev_done_at(pp), "glm spec token", err)) return false;
+            const bool qdt = qdig().on;   // R19-QUEUE-DIG: the wait for the tail's token event
+            double qtw = 0, qtc = 0;
+            if (qdt) { qtw = QDig::now(); qtc = QDig::cnow(); }
+            const bool tok_ok = glmfast::wait_event(TL->fast_->ev_done_at(pp), "glm spec token", err);
+            if (qdt) qdig().add(QDig::kTakeWait, qtw, qtc);
+            if (!tok_ok) return false;
             y = TL->fast_->tok_h_at(pp)[0];
         } else {
             // the prompt's first token (before spec_tail ran) or a request with repetition penalties
@@ -8704,6 +9019,11 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
         int64_t made[kSlots] = {};         // the round that filled the slot (-1: empty)
         int32_t prev[kSlots] = {};         // its token, the fallback draft_id keeps
         long long hit[4] = {}, reach[4] = {};
+        int* h3 = nullptr;                 // R3 probe: pinned, one int per slot: that round's THIRD draft
+        int64_t made3[kSlots] = {};        // R3 probe: the round that filled h3 (-1: empty)
+        cudaEvent_t ev3[kSlots] = {};
+        long long hit3[4] = {}, reach3[4] = {};
+        bool c3_on = true;                 // R3 probe: the third chained step ran/allocated
         int said = 0;                      // the by-eye samples printed (6 at most)
     } c2;
     bool c2_on = false;
@@ -8712,13 +9032,21 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
         bool fine = cudaHostAlloc((void**) &c2.h, sizeof(int) * Chain2::kSlots, cudaHostAllocDefault) == cudaSuccess;
         for (int i = 0; fine && i < Chain2::kSlots; ++i)
             fine = cudaEventCreateWithFlags(&c2.ev[i], cudaEventDisableTiming) == cudaSuccess;
-        for (int i = 0; i < Chain2::kSlots; ++i) c2.made[i] = -1;
+        for (int i = 0; fine && i < Chain2::kSlots; ++i)
+            fine = cudaEventCreateWithFlags(&c2.ev3[i], cudaEventDisableTiming) == cudaSuccess;
+        if (fine)
+            fine = cudaHostAlloc((void**) &c2.h3, sizeof(int) * Chain2::kSlots, cudaHostAllocDefault) == cudaSuccess;
+        for (int i = 0; i < Chain2::kSlots; ++i) { c2.made[i] = -1; c2.made3[i] = -1; }
         if (!fine) {
             cudaGetLastError();
-            for (int i = 0; i < Chain2::kSlots; ++i)
+            for (int i = 0; i < Chain2::kSlots; ++i) {
                 if (c2.ev[i] != nullptr) cudaEventDestroy(c2.ev[i]);
+                if (c2.ev3[i] != nullptr) cudaEventDestroy(c2.ev3[i]);
+            }
             if (c2.h != nullptr) cudaFreeHost(c2.h);
+            if (c2.h3 != nullptr) cudaFreeHost(c2.h3);
             c2.h = nullptr;
+            c2.h3 = nullptr;
             std::fprintf(stderr, "glm spec: the chain-2 probe did not allocate - off\n");
         } else {
             c2_on = true;
@@ -8760,9 +9088,13 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
                                      "position it is still reading\n");
         }
     }
+    const bool qd = qdig().on;   // R19-QUEUE-DIG
+    double qw = 0, qc = 0;
+    if (qd) { qw = QDig::now(); qc = QDig::cnow(); }
     auto tnow = std::chrono::steady_clock::now();
     static const char* const lap_names[6] = {"wait tail", "draft", "redo", "enqueue tail", "enqueue head", "emit"};
     const auto lapn = [&](int i, int next) {   // next: the phase that follows (its NVTX range)
+        if (qd) qdig().add(QDig::kWaitTail + i, qw, qc);   // R19-QUEUE-DIG: the lap that ends here
         if (!sprof) return;
         const auto t = std::chrono::steady_clock::now();
         tp[i] += std::chrono::duration<double, std::milli>(t - tnow).count();
@@ -8775,6 +9107,17 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
 #endif
     };
     const auto lap = [&](int i) { lapn(i, (i + 1) % 6); };
+    // R1: the host's enqueue time split per call (SPEC_PROF only; host chrono, nothing on the device).
+    // tp2[0] draft enqueue | tp2[1] tail-back enqueue | tp2[2] draft wait + state backup | tp2[3] head enqueue
+    // tp2[4] tail front enqueue | tp2[5] take() wait (the tail's token)
+    double tp2[6] = {0, 0, 0, 0, 0, 0};
+    auto tnow2 = std::chrono::steady_clock::now();
+    const auto lap2 = [&](int i) {
+        if (!sprof) return;
+        const auto t = std::chrono::steady_clock::now();
+        tp2[i] += std::chrono::duration<double, std::milli>(t - tnow2).count();
+        tnow2 = t;
+    };
     // MAYA_GLM_NSYS=<from>,<to>: a profiler capture window over those steps (nsys --capture-range=cudaProfilerApi)
     int64_t nsys_from = -1, nsys_to = -1;
     if (const char* ns = getenv("MAYA_GLM_NSYS")) std::sscanf(ns, "%lld,%lld", (long long*) &nsys_from, (long long*) &nsys_to);
@@ -8787,6 +9130,7 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
         // (1) the tail's token for position q+1 -> y (the truth for position q+2)
         int y2 = -1;
         lap(5);
+        tnow2 = std::chrono::steady_clock::now();   // R1
         // R30: CUDA2 takes q+2 now, off the head's speculative hop for q+2, while CUDA3 is still finishing q+1
         // (take() below waits for exactly that).  Its recurrent states are saved first so a wrong draft can be
         // rolled back and the position run again with the corrected hop.
@@ -8796,8 +9140,10 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
             stall.phase("the tail's front");
             if (!B->spec_tail_front(hl, q + 2, err)) { ok = false; break; }
         }
+        lap2(4);   // R1: the tail's front enqueue (spec_tail_front), host side
         stall.step("the tail's token");
         if (!take(y2, q + 1)) { ok = false; break; }
+        lap2(5);   // R1: take's wait - the tail's token itself
         if (c2_on) {
             // the second draft of k rounds ago against this round's token: 2 is the offset the chain aims at (the token
             // after the one the first draft guesses); 1 and 3 come along as the alignment's own check.  An entry lives
@@ -8820,10 +9166,33 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
                                  got, y2);
                 }
             }
+            if (c2_on && c2.c3_on) {   // R3 probe: the third draft of 3 rounds ago against this round's token
+                const int k = 3;
+                const int slot = (int) ((np - k) & (Chain2::kSlots - 1));
+                if (np - k >= 0 && c2.made3[slot] == np - k) {
+                    if (cudaEventSynchronize(c2.ev3[slot]) != cudaSuccess) {
+                        cudaGetLastError();
+                        c2.c3_on = false;
+                        std::fprintf(stderr, "glm spec: the chain-3 probe lost its event - off\n");
+                    } else {
+                        const int32_t got3 = glmfast::draft_id(c2.h3[slot], c2.prev[slot], (int) g_.n_vocab,
+                                                               "glm mtp chain3");
+                        ++c2.reach3[3];
+                        if (got3 == y2) ++c2.hit3[3];
+                        if (c2.said < 9) {
+                            ++c2.said;
+                            std::fprintf(stderr,
+                                         "glm mtp chain3 sample (k=%d): the third draft %d, the round's token %d\n", k,
+                                         got3, y2);
+                        }
+                    }
+                }
+            }
             const int old3 = (int) ((np - 3) & (Chain2::kSlots - 1));
             if (np - 3 >= 0 && c2.made[old3] == np - 3) c2.made[old3] = -1;
         }
         lapn(0, early ? 2 : 1);
+        tnow2 = std::chrono::steady_clock::now();   // R1: the enqueue phases start here
         ++produced;
         ng.push(y2);   // glm-dsa B14.13
         vocab_note(y2);
@@ -9019,18 +9388,21 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
                 if (!okd) { ok = false; break; }
             } else if (!TL->fast_mtp(dp, y2, err)) { ok = false; break; }
             TL->fast_->mtp_head_merge_arm = false;
+            lap2(0);   // R1: the draft's enqueue (fast_mtp), host side
             // (4) the tail's next position goes in first: it waits for the head's hop on the device and starts its
             //     layers while the host waits for the draft (and the head group's next enqueue).
             //     R30: with the front already standing (CUDA2 at q+2), only the last part is left - spec_tail_back.
             stall.phase("the tail's next position");
             if (fronted ? !B->spec_tail_back(hl, q + 2, err) : !B->spec_tail(hl, q + 2, err)) { ok = false; break; }
             lap(3);
+            lap2(1);   // R1: spec_tail_back's enqueue (fast_layers on the last tail part)
             kda_all(false, 1);   // the state before the head's q+3: the next round restores it if its draft was wrong
             if (cancel) fast_->spec_cancellable = true;   // q+3 with the new draft: speculative
             cudaSetDevice(TL->dev_);
             if (!glmfast::wait_event(TL->fast_->ev_mtp, "glm spec draft", err)) { ok = false; break; }
             d2 = draft_ok(ng.pick(draft_ok(TL->fast_->mtp_tok_h[0], y2)), y2);   // glm-dsa B14.13 (as above)
             if (!TL->fast_->route_ok(err)) { ok = false; break; }
+            lap2(2);   // R1: kda backup + the draft's wait (ev_mtp) + the n-gram pick
             if (c2_on) {
                 // R42: the chain's second step, on the draft's stream where it has one: token = the draft just made (the
                 // host has it), carrier = the block's own hidden state of that step (this step's own read of it is
@@ -9045,6 +9417,32 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
                     ok2 = cudaMemcpyAsync(c2.h + slot, TL->fast_->mtp_tok + 1, sizeof(int), cudaMemcpyDeviceToHost,
                                           TL->fast_->cs) == cudaSuccess &&
                           cudaEventRecord(c2.ev[slot], TL->fast_->cs) == cudaSuccess;
+                // R3 probe: the chain's THIRD step - the guess for the token three positions on.  Its token input is the
+                // second step's own argmax, embedded on the device (next_tok = -1 reads mtp_tok[step-1]); its carrier is
+                // the hidden state the second step wrote.  Probe only: nothing of it feeds the token stream.
+                if (ok2 && c2.c3_on) {
+                    // R3 probe: the chain's THIRD step.  The device-side embed path (next_tok = -1) needs token_embd on
+                    // the device, which this split does not keep, so wait for the second step's own argmax on the host
+                    // and hand it in.  Probe only: the wait costs ~0.2 ms a round.
+                    std::string e3p;
+                    bool ok3p = cudaEventSynchronize(c2.ev[slot]) == cudaSuccess;
+                    if (!ok3p) cudaGetLastError();
+                    const int32_t d3p =
+                        ok3p ? glmfast::draft_id(c2.h[slot], c2.prev[slot], (int) g_.n_vocab, "glm mtp chain3 in")
+                             : -1;
+                    ok3p = ok3p && d3p >= 0 &&
+                           TL->fast_mtp(dp + 2, d3p, e3p, 2, false, true, nullptr, true, TL->fast_->head_x);
+                    if (ok3p)
+                        ok3p = cudaMemcpyAsync(c2.h3 + slot, TL->fast_->mtp_tok + 2, sizeof(int),
+                                               cudaMemcpyDeviceToHost, TL->fast_->cs) == cudaSuccess &&
+                               cudaEventRecord(c2.ev3[slot], TL->fast_->cs) == cudaSuccess;
+                    c2.made3[slot] = ok3p ? np : -1;
+                    if (!ok3p) {
+                        cudaGetLastError();
+                        c2.c3_on = false;
+                        std::fprintf(stderr, "glm spec: the chain-3 probe failed - off (%s)\n", e3p.c_str());
+                    }
+                }
                 TL->fast_->cs = sv2;
                 c2.made[slot] = ok2 ? np : -1;
                 c2.prev[slot] = d2;
@@ -9065,6 +9463,7 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
         stall.phase("the head's next position");
         if (!spec_head(q + 3, d2, err)) { ok = false; break; }
         lap(4);
+        lap2(3);   // R1: spec_head's enqueue (both head parts)
         ++np;
         if (!check()) { ok = false; break; }
         ++q;
@@ -9094,6 +9493,9 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
                              "enqueue tail %.2f | enqueue head %.2f | emit %.2f\n", (long long) np,
                      early ? ", draft early" : "", tp[0] / np, tp[1] / np, tp[2] / np, tp[3] / np, tp[4] / np,
                      tp[5] / np);
+        std::fprintf(stderr, "glm spec prof2 (%lld steps, ms/step): front enq %.2f | take wait %.2f || draft enq "
+                             "%.2f | tailback enq %.2f | draft wait %.2f | head enq %.2f\n", (long long) np,
+                     tp2[4] / np, tp2[5] / np, tp2[0] / np, tp2[1] / np, tp2[2] / np, tp2[3] / np);
         for (Glm5Model* m = this; m != nullptr; m = m->split_next_.get())
             if (m->spec_n_ > 0)
                 std::fprintf(stderr, "glm spec prof CUDA%d (%lld calls, ms/call): sync %.3f | boundary %.3f | embed %.3f | "
@@ -9107,17 +9509,47 @@ bool Glm5Model::decode_spec(strata::kernels::SamplerParams& sp, int64_t max_new,
                              (long long) m->spec_dev_n_, m->spec_dev_ms_ / (double) m->spec_dev_n_);
 
     }
+    if (qdig().on && np > 0) {   // R19-QUEUE-DIG: the round's wait points, wall | thread-cpu, ms a round
+        const QDig& q = qdig();
+        const double r = (double) np;
+        std::fprintf(stderr, "glm qdig (%lld rounds; wall | thread-cpu, ms a round; calls a round):\n",
+                     (long long) np);
+        for (int i = 0; i < QDig::kN; ++i) {
+            if (q.calls[i] == 0) continue;
+            const double w = q.wall[i] / r, c = q.cpu[i] / r;
+            std::fprintf(stderr, "  %-13s %8.2f | %8.2f  not-running %7.2f  calls %5.2f\n", kQDigName[i], w, c,
+                         w > c ? w - c : 0.0, (double) q.calls[i] / r);
+        }
+        for (Glm5Model* mm = this; mm != nullptr; mm = mm->split_next_.get())   // R19-QUEUE-DIG: the ring's health
+        {
+            const FastState* Fm = mm->fast_;
+            if (Fm == nullptr) continue;
+            std::fprintf(stderr, "  CUDA%d ring %u entries, laps %llu, expected %llu, processed %llu\n", mm->dev_,
+                         Fm->md.ring_n, (unsigned long long) Fm->ring_laps.load(std::memory_order_relaxed),
+                         (unsigned long long) Fm->expected,
+                         (unsigned long long) Fm->processed.load(std::memory_order_relaxed));
+        }
+        qdig().reset();
+    }
     if (c2.h != nullptr) {   // R42 probe: the second chained draft's acceptance, counted in rounds
         if (c2.reach[1] + c2.reach[2] + c2.reach[3] > 0)
             std::fprintf(stderr,
                          "glm mtp chain2 (%lld rounds): the second draft matched the token 1/2/3 rounds later on "
                          "%lld/%lld, %lld/%lld, %lld/%lld\n",
                          (long long) np, c2.hit[1], c2.reach[1], c2.hit[2], c2.reach[2], c2.hit[3], c2.reach[3]);
+        if (c2.reach3[3] > 0)
+            std::fprintf(stderr,
+                         "glm mtp chain3 (%lld rounds): the third draft matched the token 3 rounds later on %lld/%lld\n",
+                         (long long) np, c2.hit3[3], c2.reach3[3]);
         cudaSetDevice(TL->dev_);
-        for (int i = 0; i < Chain2::kSlots; ++i)
+        for (int i = 0; i < Chain2::kSlots; ++i) {
             if (c2.ev[i] != nullptr) cudaEventDestroy(c2.ev[i]);
+            if (c2.ev3[i] != nullptr) cudaEventDestroy(c2.ev3[i]);
+        }
         cudaFreeHost(c2.h);
+        if (c2.h3 != nullptr) cudaFreeHost(c2.h3);
         c2.h = nullptr;
+        c2.h3 = nullptr;
         cudaSetDevice(dev_);
     }
     if (getenv("MAYA_GLM_SPEC_GAP") != nullptr)   // R20: the per-card span and idle, no synchronise in the instrument

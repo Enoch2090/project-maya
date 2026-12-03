@@ -1180,6 +1180,64 @@ template<> __device__ __forceinline__ float dw_tab<21>(const uint8_t* row, int k
     sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
     return __half2float(bq3->d) * x.d * sumi;
 }
+// R75: one IQ3_S block (110 B) to its 262-byte expanded form - d, 256 signed int8, scales.  Lossless: the bytes
+// written are the codebook's values with the block's own sign bits applied, and d / the scales are copied as they
+// are.  One thread per block: a 9.5 MB expert is 4096 blocks, so an expert takes a few launches' worth of threads.
+__global__ void iq3_expand_kernel(const uint8_t* __restrict__ src, uint8_t* __restrict__ dst, int nb) {
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= nb) return;
+    const uint8_t* p = src + (size_t) b * 110;
+    uint8_t* q = dst + (size_t) b * 262;
+    q[0] = p[0];
+    q[1] = p[1];
+    for (int i = 0; i < 4; ++i) q[258 + i] = p[106 + i];
+    for (int k = 0; k < 64; ++k) {
+        const int idx = (int) p[2 + k] | (((p[66 + k / 8] >> (k % 8)) & 1) << 8);
+        const uint32_t g = iq3s_grid[idx];
+        for (int j = 0; j < 4; ++j) {
+            const int pos = 4 * k + j;
+            const int val = (int) ((g >> (8 * j)) & 0xffu);
+            q[2 + pos] = (p[74 + pos / 8] & (1 << (pos % 8))) ? (uint8_t) (-val) : (uint8_t) val;
+        }
+    }
+}
+
+// R75: the 262-byte expanded IQ3_S layout - d(2) + 256 signed int8 + scales(4) per 256 values.  The unpacking is
+// one ld32 per four values: no codebook lookup, no sign expansion.  Lossless: d and the scales are the original
+// bytes, so a row's integer sum and its float value are the packed path's bit for bit (tools/experiments/
+// iq3_lossless checked 4194304 groups and 32768 floats).
+template<int NR>
+__device__ __forceinline__ void rows_dot_exp21(const uint8_t* const* rows, const block_q8_1* x, int n_in, int lane,
+                                               float* s) {
+    float acc[NR] = {};
+    const int ng = n_in / 32;
+    for (int k = lane; k < ng; k += 32) {
+        const XV xv = load_xv<false>(x + k);
+        const int ib = k % 8;                       // the 32-value group inside its 256-value block
+        #pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const uint8_t* p = rows[r] + (size_t) (k / 8) * 262;
+            int sumi = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                const uint32_t q = *(const uint32_t*) (p + 2 + ib * 32 + j * 4);
+                sumi = __dp4a((int) q, xv.u[j], sumi);
+            }
+            sumi *= 1 + 2 * ((p[258 + ib / 2] >> (4 * (ib & 1))) & 0x0F);
+            unsigned short bits = (unsigned short) (p[0] | (p[1] << 8));
+            half d;
+            memcpy(&d, &bits, 2);
+            acc[r] += __half2float(d) * xv.d * sumi;
+        }
+    }
+    #pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        float a = acc[r];
+        for (int off = 16; off; off /= 2) a += __shfl_down_sync(0xffffffffu, a, off);
+        s[r] = a;
+    }
+}
+
 // the same rows loop, but each row's dot through the sign table
 // R45: KU is how many 32-value groups one lane keeps in flight (the k loop unrolled KU ways).  A row's adds still
 // come in the same order - lane, lane+32, lane+64, ... - because the stride is 32*KU and the KU groups of one step are
@@ -2370,10 +2428,22 @@ struct Q6X {   // ... and of the q8_1 activation blocks it meets
 // are 6-bit (max 252), so it is used there; u^0x80 reaches 255 (max 1020) and takes the one-dot form instead.
 __device__ __forceinline__ int q6_bsum6(int q) { return (int) (((unsigned) q * 0x01010101u) >> 24); }
 __device__ __forceinline__ int q6_bsum8(int w) { return (int) __dp4a((unsigned) w, 0x01010101u, 0u); }
+// MAYA_GLM_Q6_MERGED: the load form is a template parameter, so each form keeps its own register count (the merged
+// one measured 49 against 51, R_STEP1_REPORT.md 5).  With it, Q6_K reads each field as one 32-bit word through
+// R3's get_int_b2_merged (the helper dw<21> already uses for IQ3_S) instead of get_int_b2's two 16-bit loads.
+// Same bytes and little-endian, so the same integer by construction: x16[2i] | x16[2i+1] << 16 is the 32-bit word
+// at byte 4i, for any i.  This block's 210 B stride only leaves odd rows 2-byte aligned, the same situation R3
+// validated on IQ3_S's 110 B blocks.  Off by default: the get_int_b2 form runs, statement for statement.
+template<bool Q6M = false>
 __device__ __forceinline__ Q6W q6_wload(const block_q6_K* w, int lane) {
     Q6W r;
-    r.vl = get_int_b2(w->ql, lane);
-    r.vh = get_int_b2(w->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
+    if constexpr (Q6M) {
+        r.vl = get_int_b2_merged(w->ql, lane);
+        r.vh = get_int_b2_merged(w->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
+    } else {
+        r.vl = get_int_b2(w->ql, lane);
+        r.vh = get_int_b2(w->qh, 8 * (lane / 16) + lane % 8) >> (2 * ((lane % 16) / 8));
+    }
     const int8_t* sc = w->scales + 8 * (lane / 16) + (lane % 16) / 4;
     r.sc0 = sc[0];
     r.sc1 = sc[4];
@@ -2421,7 +2491,7 @@ __device__ __forceinline__ float q6_val(const Q6W& w, const Q6X& x) {
     return w.d * sumf;
 }
 // R weight rows (rb bytes apart) x NT activations (xs q8_1 blocks apart), nb super-blocks, U of them per step
-template<int R, int NT, int U>
+template<int R, int NT, int U, bool Q6M = false>
 __device__ __forceinline__ void q6_rows_rdna(const uint8_t* w0, size_t rb, const block_q8_1* x, size_t xs, int nb,
                                              int lane, float (&s)[R][NT]) {
     float acc[R][NT];
@@ -2436,7 +2506,7 @@ __device__ __forceinline__ void q6_rows_rdna(const uint8_t* w0, size_t rb, const
 #pragma unroll
         for (int k = 0; k < U; ++k) {
 #pragma unroll
-            for (int r = 0; r < R; ++r) w[k][r] = q6_wload((const block_q6_K*) (w0 + (size_t) r * rb) + b + k, lane);
+            for (int r = 0; r < R; ++r) w[k][r] = q6_wload<Q6M>((const block_q6_K*) (w0 + (size_t) r * rb) + b + k, lane);
 #pragma unroll
             for (int t = 0; t < NT; ++t) xv[k][t] = q6_xload(x + (size_t) t * xs + (size_t) (b + k) * 8, lane);
         }
@@ -2450,7 +2520,7 @@ __device__ __forceinline__ void q6_rows_rdna(const uint8_t* w0, size_t rb, const
     for (; b < nb; ++b) {
 #pragma unroll
         for (int r = 0; r < R; ++r) {
-            const Q6W w = q6_wload((const block_q6_K*) (w0 + (size_t) r * rb) + b, lane);
+            const Q6W w = q6_wload<Q6M>((const block_q6_K*) (w0 + (size_t) r * rb) + b, lane);
 #pragma unroll
             for (int t = 0; t < NT; ++t) acc[r][t] += q6_val(w, q6_xload(x + (size_t) t * xs + (size_t) b * 8, lane));
         }
@@ -2486,7 +2556,7 @@ __device__ __forceinline__ void bf16_rows_rdna(const uint16_t* row, const float*
 // One launch for a batch's Q6_K AND BF16 jobs (the router, the KDA gates, the indexer projections ride along with the
 // big Q6_K GEMVs instead of a second, 36-block launch behind them).  A Q6_K job's block holds WPB waves of R rows, a
 // BF16 job's WPB waves of one row; the dispatcher puts the BF16 jobs first so their long-K rows start early.
-template<int R, int NT, int U, int WPB, bool XL>
+template<int R, int NT, int U, int WPB, bool XL, bool Q6M = false>
 __global__ void __launch_bounds__(WPB * 32) mv_rdna_kernel(const STRATA_GRID_CONSTANT MvBatch b) {
     const int bid = blockIdx.x;
     int ji = 0;
@@ -2508,15 +2578,15 @@ __global__ void __launch_bounds__(WPB * 32) mv_rdna_kernel(const STRATA_GRID_CON
         const size_t rb = (size_t) (J.n_in / 256) * sizeof(block_q6_K);
         float s[R][NT];
         if (row + R <= J.n_out) {
-            q6_rows_rdna<R, NT, U>((const uint8_t*) J.w + (size_t) row * rb, rb, xq, (size_t) (J.n_in / 32),
-                                   J.n_in / 256, lane, s);
+            q6_rows_rdna<R, NT, U, Q6M>((const uint8_t*) J.w + (size_t) row * rb, rb, xq, (size_t) (J.n_in / 32),
+                                        J.n_in / 256, lane, s);
         } else {   // the job's last rows: one at a time
 #pragma unroll
             for (int r = 0; r < R; ++r) {
                 if (row + r >= J.n_out) break;
                 float s1[1][NT];
-                q6_rows_rdna<1, NT, U>((const uint8_t*) J.w + (size_t) (row + r) * rb, rb, xq, (size_t) (J.n_in / 32),
-                                       J.n_in / 256, lane, s1);
+                q6_rows_rdna<1, NT, U, Q6M>((const uint8_t*) J.w + (size_t) (row + r) * rb, rb, xq, (size_t) (J.n_in / 32),
+                                            J.n_in / 256, lane, s1);
 #pragma unroll
                 for (int t = 0; t < NT; ++t) s[r][t] = s1[0][t];
             }
@@ -2541,6 +2611,26 @@ __global__ void __launch_bounds__(WPB * 32) mv_rdna_kernel(const STRATA_GRID_CON
             for (int t = 0; t < NT; ++t) J.y[(size_t) t * J.n_out + row] = mv_out(J.alpha, s[t], bias);
         }
     }
+}
+#endif
+
+#if defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA)
+__global__ void q6_plan_dense_kernel(MoeDev d, const block_q8_1* xq) {
+    if (d.skip && *d.skip) return;
+    const int e = blockIdx.y, lane = threadIdx.x & 31, wave = threadIdx.x >> 5;
+    const int row = (blockIdx.x * 8 + wave) * 2;
+    const auto base = (const uint8_t*) d.plan_ptr[e];
+    float sums[2][1] = {};
+    if (base) q6_rows_rdna<2, 1, 2>(base + (size_t)row * 3360, 3360, xq, 128, 16, lane, sums);
+    if (lane == 0) for(int j=0;j<2;j++) d.q6_gu[e*4096+row+j] = sums[j][0];
+}
+__global__ void q6_plan_post_kernel(MoeDev d, float limit, block_q8_1* hq) {
+    if (d.skip && *d.skip) return;
+    if (!d.plan_ptr[blockIdx.y]) return;
+    const int e=blockIdx.y, i=blockIdx.x*256+threadIdx.x;
+    const float g=fminf(d.q6_gu[e*4096+i],limit);
+    const float u=fminf(fmaxf(d.q6_gu[e*4096+2048+i],-limit),limit);
+    q8_1_store_warp((g/(1.f+expf(-g)))*u,hq+e*64+i/32,threadIdx.x&31);
 }
 #endif
 
@@ -2944,6 +3034,158 @@ __device__ __forceinline__ void hc3_block(const HcArgs& a, const unsigned int nb
         q8_1_store_warp(xv, (block_q8_1*) a.xq + e / 32, lane);
     }
 }
+// ---- hc3, split in two (MAYA_GLM_HC_SPLIT): hc3_block's two halves as their own kernels, the kernel boundary in
+// place of the grid barrier (32 blocks either way).  phase 1 publishes `part` (24 mix rows, the sum of squares and
+// the 10 Gram rows) and writes R_new; the tail reduces those rows, runs the gates and the Sinkhorn, and finishes
+// mixed/x/q8_1 from R_new (or R_old when there is no block_out).  Same arithmetic, same association, same warp
+// layout - the isolated probe measured 1.63x with x/comb/pre/post/Rnew/xq bit-identical, and the engine's ABBA
+// token md5 pins it.  hc3_block itself is untouched, so MAYA_GLM_HC_SPLIT unset is hc3_kernel statement for statement.
+__device__ __forceinline__ void hc3_phase1_body(const HcArgs& a, const unsigned int nb, const int b) {
+    const int hc = 4;
+    const int n_embd = a.n_embd;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int e0 = b * HC2_EB;
+    __shared__ float sR[4][HC2_EB];
+    __shared__ float sred[32];
+    // the weights first: warp w owns mix rows w, w + 8, w + 16; per row and stream segment d a lane loads the 4 bf16
+    // values j = 4 * lane .. 4 * lane + 3 of [e0, e0 + 128)
+    uint2 wv[3][4];
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const int m = warp + 8 * r;
+        const uint16_t* wr = a.w_fn + (size_t) m * (hc * n_embd) + e0 + 4 * lane;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) wv[r][d] = *(const uint2*) (wr + (size_t) d * n_embd);
+    }
+    // R_new for this block's 4 x 128 values (thread t: stream t / 64... two values per thread)
+    float ss = 0.0f;
+    for (int i = tid; i < 4 * HC2_EB; i += HC_THREADS) {
+        const int d = i / HC2_EB, j = i - d * HC2_EB, e = e0 + j;
+        float r;
+        if (a.block_out != nullptr) {
+            r = a.block_out[e] * a.post_in[d];
+#pragma unroll
+            for (int s = 0; s < hc; ++s) r += a.comb_in[d * hc + s] * a.R_old[s * n_embd + e];
+            a.R_new[d * n_embd + e] = r;
+        } else {
+            r = a.R_old[d * n_embd + e];
+        }
+        sR[d][j] = r;
+        ss += r * r;
+    }
+    __syncthreads();
+    float* part = a.part;   // [m][block]: 25 rows of nb partials (the 25th: the sum of squares)
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const int m = warp + 8 * r;
+        float acc = 0.0f;
+#pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const uint2 w = wv[r][d];
+            const float* x = &sR[d][4 * lane];
+            acc += __uint_as_float(w.x << 16) * x[0] + __uint_as_float(w.x & 0xffff0000u) * x[1] +
+                   __uint_as_float(w.y << 16) * x[2] + __uint_as_float(w.y & 0xffff0000u) * x[3];
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) part[(size_t) m * nb + b] = acc;
+    }
+    ss = block_sum(ss, sred);
+    if (tid == 0) part[(size_t) HC_MIX * nb + b] = ss;
+    // this block's Gram contribution: one warp per entry (8 warps cover 10 in two passes), over the
+    // segment already in sR - no extra __syncthreads, no extra pass over memory
+    for (int k = warp; k < HC_G; k += 8) {
+        int ga = 0, gb = 0;
+        hc_gtri(k, ga, gb);
+        float gt = 0.0f;
+        for (int i = lane; i < HC2_EB; i += 32) gt += sR[ga][i] * sR[gb][i];
+        gt = warp_sum(gt);
+        if (lane == 0) part[(size_t) (HC_MIX + 1 + k) * nb + b] = gt;
+    }
+}
+
+__device__ __forceinline__ void hc3_tail_body(const HcArgs& a, const unsigned int nb, const int b) {
+    const int hc = 4;
+    const int n_embd = a.n_embd;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int e0 = b * HC2_EB;
+    // the tail's R: phase 1's R_new when block_out asked for it, R_old otherwise (hc3_block had them in sR)
+    const float* Rn = a.block_out != nullptr ? a.R_new : a.R_old;
+    float* part = a.part;   // [m][block]: 25 rows of nb partials (the 25th: the sum of squares)
+    __shared__ float smix[HC_MIX + 1 + HC_G];
+    __shared__ float s_pre[4];
+    __shared__ float s_mixed[HC2_EB];
+    // the 25 totals: warp w reduces rows w, w + 8, w + 16 (and warp 0 row 24), one partial per lane
+    for (int m = warp; m < HC_MIX + 1 + HC_G; m += 8) {
+        const float v = lane < (int) nb ? __ldcg(&part[(size_t) m * nb + lane]) : 0.0f;
+        const float t = warp_sum(v);
+        if (lane == 0) smix[m] = t;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(smix[24] / (float) (hc * n_embd) + a.norm_eps);
+    if (warp == 0) {
+        if (lane < hc) {
+            const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
+            s_pre[lane] = pre_v;
+            if (b == 0) {
+                a.pre[lane] = pre_v;
+                a.post[lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
+            }
+        }
+        const int l = lane & 15, d = l >> 2, s = l & 3;
+        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
+        float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+        const float ex = __expf(c - mx);
+        float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
+        den += __shfl_xor_sync(0xffffffffu, den, 8);
+        c = ex / den + a.hc_eps;
+        {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c / (a.hc_eps + sm);
+        }
+        for (int it = 1; it < a.iters; ++it) {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 8);
+            c = c / (a.hc_eps + sm);
+            sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c / (a.hc_eps + sm);
+        }
+        if (b == 0 && lane < 16) a.comb[d * hc + s] = c;
+    }
+    __syncthreads();
+    if (tid < HC2_EB) {
+        float acc = 0.0f;
+#pragma unroll
+        for (int s = 0; s < hc; ++s) acc += s_pre[s] * Rn[s * n_embd + e0 + tid];
+        s_mixed[tid] = acc;
+    }
+    // ---- phase 3's total, without the second grid barrier: mixed^2 summed over the grid is
+    // sum_{s,s'} pre[s] pre[s'] G[s][s'], and every G[s][s'] was published before the first barrier.
+    float tot = 0.0f;
+#pragma unroll
+    for (int k = 0; k < HC_G; ++k) {
+        int ga = 0, gb = 0;
+        hc_gtri(k, ga, gb);
+        const float wgt = ga == gb ? 1.0f : 2.0f;   // the off-diagonal entries appear twice
+        tot += wgt * s_pre[ga] * s_pre[gb] * smix[HC_MIX + 1 + k];
+    }
+    const float inv2 = rsqrtf(tot / (float) n_embd + a.norm_eps);
+    if (tid < HC2_EB) {
+        const int e = e0 + tid;
+        const float xv = s_mixed[tid] * inv2 * a.norm_w[e];
+        a.x[e] = xv;
+        q8_1_store_warp(xv, (block_q8_1*) a.xq + e / 32, lane);
+    }
+}
+
+__global__ void __launch_bounds__(HC_THREADS) hc3_phase1_kernel(const STRATA_GRID_CONSTANT HcArgs a) {
+    hc3_phase1_body(a, gridDim.x, blockIdx.x);   // 32 blocks, hc3_block's phase 1 (no barrier)
+}
+__global__ void __launch_bounds__(HC_THREADS) hc3_tail_kernel(const STRATA_GRID_CONSTANT HcArgs a) {
+    hc3_tail_body(a, gridDim.x, blockIdx.x);     // the same 32 blocks' tails, after the kernel boundary
+}
 __global__ void __launch_bounds__(HC_THREADS) hc3_kernel(const STRATA_GRID_CONSTANT HcArgs a) {
     hc3_block(a, gridDim.x, blockIdx.x);   // 32 blocks
 }
@@ -2998,7 +3240,40 @@ __global__ void embed_streams_kernel(const float* __restrict__ emb, float* __res
 }
 
 // ---------------------------------------------------------------- KDA
+// roles 3..10 with head_dim 128: the same per-lane j sequence (lane, lane+32, lane+64, lane+96) and the same FMAs as
+// the scalar loop below, but with the quarter's row count and the inner 4-step loop as compile-time bounds so both
+// unroll.  The runtime-bound loop is what makes this stage latency-bound: isolated 27.1 -> 19.2 us/call (1.41x).
+// Bit identical by construction - only the instructions the compiler is allowed to schedule change.
+__device__ __forceinline__ void kda_gate_rows_hd128(const KdaPrepArgs& a, int h, int role, int quarter,
+                                                    const uint16_t* __restrict__ W, const float* __restrict__ sv) {
+    constexpr int HD = 128;
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const bool is_g1 = role < 7;
+    const int rbase = quarter * (HD / 4) + warp * (HD / 16);
+#pragma unroll
+    for (int r = rbase; r < rbase + HD / 16; ++r) {
+        const int c = h * HD + r;
+        const uint16_t* wr = W + (size_t) c * HD;
+        float acc = 0.0f;
+#pragma unroll
+        for (int jj = 0; jj < HD / 32; ++jj) {
+            const int j = lane + 32 * jj;
+            acc += bf(wr[j]) * sv[j];
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) {
+            if (is_g1) {
+                const float v = acc + a.dt_bias[c];
+                a.g1[c] = a.lower_bound * dsigmoid(-v * a.ssm_a[h]);
+            } else {
+                a.g2[c] = acc;
+            }
+        }
+    }
+}
+
 // one block of kda_prep (head h, role) - the one-layer kernel's and the layers' (kda_layers) alike
+template <bool WIDE>
 __device__ __forceinline__ void kda_prep_block(const KdaPrepArgs& a, int h, int role) {
     const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hd = a.head_dim;
@@ -3032,6 +3307,12 @@ __device__ __forceinline__ void kda_prep_block(const KdaPrepArgs& a, int h, int 
     const uint16_t* W = is_g1 ? a.f_b : a.g_b;
     sv[tid] = in[tid];
     __syncthreads();
+    if constexpr (WIDE) {
+        if (hd == 128) {
+            kda_gate_rows_hd128(a, h, role, quarter, W, sv);
+            return;
+        }
+    }
     const int rbase = quarter * (hd / 4) + warp * (hd / 16);
     for (int r = rbase; r < rbase + hd / 16; ++r) {
         const int c = h * hd + r;
@@ -3050,14 +3331,16 @@ __device__ __forceinline__ void kda_prep_block(const KdaPrepArgs& a, int h, int 
     }
 }
 
+template <bool WIDE>
 __global__ void __launch_bounds__(128) kda_prep_kernel(const STRATA_GRID_CONSTANT KdaPrepArgs a) {
-    kda_prep_block(a, blockIdx.x, blockIdx.y);
+    kda_prep_block<WIDE>(a, blockIdx.x, blockIdx.y);
 }
 struct KdaPrepBatch {
     KdaPrepArgs a[kKdaLayers];
 };
+template <bool WIDE>
 __global__ void __launch_bounds__(128) kda_prep_layers_kernel(const STRATA_GRID_CONSTANT KdaPrepBatch b) {
-    kda_prep_block(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
+    kda_prep_block<WIDE>(b.a[blockIdx.z], blockIdx.x, blockIdx.y);
 }
 
 // one block (head h) of kda_rec; out == nullptr: the state only (a commit's replay)
@@ -4724,6 +5007,11 @@ __global__ void __launch_bounds__(ROUTE_THREADS) moe_route_kernel(const STRATA_G
             a.d.plan_ptr[tid] = s_plan[tid];
             a.d.plan_w[tid] = s_w[tid];
             a.d.plan_id[tid] = s_ids[tid];
+            // R75: a hot expert the pool expanded reads its weights from the 262-byte blob instead
+            if (a.d.exp_ptr != nullptr)
+                a.d.exp_ptr[tid] = a.d.exp_table != nullptr
+                                       ? a.d.exp_table[(size_t) a.layer * (size_t) a.n_expert + (size_t) s_ids[tid]]
+                                       : 0ull;
         }
         a.d.fetch_src[tid] = on ? s_fsrc[tid] : 0ull;
     }
@@ -5093,7 +5381,7 @@ constexpr int R6_GX_WORDS = (4096 / 32) * (int) (sizeof(block_q8_1) / 4);
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
 template<int TG, int NW = GU_WARPS, bool LUT = false, bool GLOBAL = false, bool SPLIT = false,
          bool DIRECT = false, bool WIDE = false, int MINWAVES = 0, bool MULTI = false, bool STG = false,
-         int KU = 1>
+         int KU = 1, bool EXP = false>
 __attribute__((amdgpu_waves_per_eu(MINWAVES > 0 ? MINWAVES : 1)))
 __global__ void __launch_bounds__(NW * 32)
 #else
@@ -5141,6 +5429,18 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     }
     const unsigned long long ptr = d.plan_ptr[ei];
     if (ptr == 0ull) return;
+    // R75: this expert's weights may be in the 262-byte expanded layout (a hot expert the pool expanded).
+    // EXP is compile-time: with it off the pointer, the branch and rows_dot_exp21 all vanish, so a model with
+    // nothing expanded compiles and runs exactly as it did before this change.
+    const uint8_t* exp_blob = nullptr;
+    if constexpr (EXP) {
+        if (TG == 21 && d.exp_ptr != nullptr) {
+            if (threadIdx.x == 0 && d.exp_stat != nullptr) atomicAdd((unsigned long long*) &d.exp_stat[1], 1ull);
+            exp_blob = (const uint8_t*) d.exp_ptr[ei];
+            if (exp_blob != nullptr && threadIdx.x == 0 && d.exp_stat != nullptr)
+                atomicAdd((unsigned long long*) &d.exp_stat[0], 1ull);
+        }
+    }
     __shared__ float sg[GU_ROWS], su[GU_ROWS];
     __shared__ uint32_t s_tab[TabWords<TG>::n > 0 ? TabWords<TG>::n : 1];
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
@@ -5185,8 +5485,9 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     }
 #endif
     __syncthreads();
-    const size_t rb = rbytes<TG>(n_embd);
-    const uint8_t* blob = (const uint8_t*) ptr;
+    const bool expanded = exp_blob != nullptr;
+    const size_t rb = expanded ? (size_t) (n_embd / 256) * 262 : rbytes<TG>(n_embd);
+    const uint8_t* blob = expanded ? exp_blob : (const uint8_t*) ptr;
     // each warp: 2 gate + 2 up rows in ONE pass (one activation load per call for all four)
     constexpr int RPW = GU_ROWS / NW;
     const uint8_t* rows[2 * RPW];
@@ -5204,7 +5505,14 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     if constexpr (LUT) {
         // R3: the sign table when the launch asked for it (sign_tab_on<TG> only admits IQ3_S)
         if constexpr (sign_tab_on<TG>) {
-            if (sign_tab) rows_dot_tab<TG, 2 * RPW, KU>(rows, xg, n_embd, lane, tab, s_stab, s);
+            if (expanded) {
+                // R75b: one row a warp, like the probe that measured 1.77x (rows_dot_tab's 2 rows a warp share the
+                // activation load but put two dp4a chains in one warp - measured 3.4x *slower* than packed, so the
+                // shape matters more than the saved loads).
+                rows_dot_exp21<RPW>(rows, xg, n_embd, lane, s);
+                rows_dot_exp21<RPW>(rows + RPW, xg, n_embd, lane, s + RPW);
+            }
+            else if (sign_tab) rows_dot_tab<TG, 2 * RPW, KU>(rows, xg, n_embd, lane, tab, s_stab, s);
             else rows_dot_rdna<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s_sign, s, DIRECT, WIDE);
         } else {
             rows_dot_rdna<TG, 2 * RPW>(rows, xg, n_embd, lane, tab, s_sign, s, DIRECT, WIDE);
@@ -5893,11 +6201,162 @@ struct WindowLedger {
     uint64_t tokens = 0;                      // window tokens this device enqueued
 };
 std::map<int, WindowLedger> g_wled;           // device -> totals (guarded by g_led_mu)
+// MAYA_GLM_R63_STAGE, the type side (R51): a stage's ms is ONE interval covering every type it read, so the stage
+// table says how many bytes of a format went by but not how fast that format is.  This ledger times each GEMV
+// LAUNCH instead: a device event right after the launch on the caller's stream, and one with no type at the start of
+// every mv()/moe call, so the interval ending at an event is that one launch's own time and its bytes are the same
+// launch's rows.  A launch that serves two types at once (the MoE gate/up's fused shared-expert down on the dispatch
+// that fuses it, a dense batch of BF16 beside Q6_K) is one time for two formats: counted as "mixed", never divided.
+// The ring, not a per-token sum: decode's current enqueue path never reaches the profiler's collect(), so nothing is
+// committed per token - the oldest event's interval is read when its slot comes round again (a few tokens later, by
+// which time the stream has certainly passed it) and the rest at the report.
+constexpr size_t kTypeRing = 4096;
+struct LedgerLaunch {
+    int type = 0;      // 0: a start marker (the interval ending here is no launch's); else a type (mixed: the 1st)
+    int mixed = 0;     // 1: two types at once (type/bytes and type2/bytes2); 2: several, bytes only
+    int type2 = 0;
+    double bytes = 0, bytes2 = 0;
+};
+struct TypeTotal {
+    double ms = 0, bytes = 0;   // this type's own launches
+    double fused = 0;           // its bytes inside a launch that also served another type (no time of their own)
+    uint64_t launches = 0;
+};
+struct TypeRing {
+    cudaEvent_t ev[kTypeRing] = {};
+    LedgerLaunch what[kTypeRing];
+    size_t head = 0;                       // events recorded since the decode started
+    std::map<int, TypeTotal> ty;
+    TypeTotal mix;
+};
+std::mutex g_tr_mu;
+std::map<int, TypeRing> g_tr;              // device -> its ring and totals (guarded by g_tr_mu)
 }  // namespace
 
 bool stage_ledger_on() {
     static const bool on = getenv("MAYA_GLM_R63_STAGE") != nullptr;
     return on;
+}
+
+namespace {
+// credit the interval [ev[a], ev[b]] to the launch recorded at b
+void ledger_read(TypeRing& R, size_t a, size_t b) {
+    const LedgerLaunch& w = R.what[b];
+    if (w.type == 0 && w.mixed == 0) return;   // a start marker: what ran before it is no launch's
+    float ms = 0.0f;
+    if (cudaEventElapsedTime(&ms, R.ev[a], R.ev[b]) != cudaSuccess) {
+        cudaGetLastError();   // (the event is not complete yet: one interval lost, not the run)
+        return;
+    }
+    if (w.mixed != 0) {
+        R.mix.ms += (double) ms;
+        R.mix.bytes += w.bytes + w.bytes2;
+        ++R.mix.launches;
+        if (w.type > 0) R.ty[w.type].fused += w.bytes;
+        if (w.type2 > 0) R.ty[w.type2].fused += w.bytes2;
+    } else {
+        TypeTotal& v = R.ty[w.type];
+        v.ms += (double) ms;
+        v.bytes += w.bytes;
+        ++v.launches;
+    }
+}
+
+void ledger_ev(int dev, cudaStream_t s, const LedgerLaunch& w) {
+    std::lock_guard<std::mutex> lk(g_tr_mu);
+    TypeRing& R = g_tr[dev];
+    const size_t i = R.head % kTypeRing;
+    // this slot is about to be overwritten: the interval that started in it ended at the next slot's event (kTypeRing
+    // events back, tens of milliseconds of stream work - it has long completed)
+    if (R.head >= kTypeRing) ledger_read(R, i, (i + 1) % kTypeRing);
+    if (R.ev[i] == nullptr) cudaEventCreate(&R.ev[i]);
+    cudaEventRecord(R.ev[i], s);
+    R.what[i] = w;
+    ++R.head;
+}
+}  // namespace
+
+void stage_ledger_tbegin(cudaStream_t s) {
+    if (!stage_ledger_on()) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    ledger_ev(dev, s, LedgerLaunch{});
+}
+
+void stage_ledger_tev(cudaStream_t s, int type, double bytes) {
+    if (!stage_ledger_on() || type == 0) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    LedgerLaunch w;
+    w.type = type;
+    w.bytes = bytes;
+    ledger_ev(dev, s, w);
+}
+
+// one launch, two types (t2 > 0: both named and counted; t2 == 0: several types, bytes only)
+void stage_ledger_tevm(cudaStream_t s, int t1, double b1, int t2, double b2) {
+    if (!stage_ledger_on()) return;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) return;
+    LedgerLaunch w;
+    w.type = t1 > 0 ? t1 : 0;
+    w.mixed = t2 > 0 ? 1 : 2;
+    w.type2 = t2;
+    w.bytes = b1;
+    w.bytes2 = b2;
+    ledger_ev(dev, s, w);
+}
+
+// a set of MvJob's launched in one go (skip: the ones already counted): one type -> its own time, more -> mixed
+void stage_ledger_tjobs(cudaStream_t s, const MvJob* jobs, int n, const bool* skip) {
+    if (!stage_ledger_on()) return;
+    int t1 = 0, t2 = 0, nth = 0;
+    double b1 = 0.0, b2 = 0.0, all = 0.0;
+    for (int i = 0; i < n; ++i) {
+        if (skip != nullptr && skip[i]) continue;
+        const double by = (double) row_bytes(jobs[i].type, jobs[i].n_in) * (double) jobs[i].n_out;
+        if (by == 0.0) continue;
+        all += by;
+        if (t1 == 0) {
+            t1 = jobs[i].type;
+            b1 = by;
+        } else if (jobs[i].type == t1) {
+            b1 += by;
+        } else {
+            t2 = jobs[i].type;
+            b2 += by;
+            ++nth;
+        }
+    }
+    if (all == 0.0) return;
+    if (t2 != 0 && nth == 1) stage_ledger_tevm(s, t1, b1, t2, b2);
+    else if (t2 != 0) stage_ledger_tevm(s, 0, all, 0, 0.0);
+    else stage_ledger_tev(s, t1, all);
+}
+
+void stage_ledger_treset_all() {
+    if (!stage_ledger_on()) return;
+    std::lock_guard<std::mutex> lk(g_tr_mu);
+    for (auto& kv : g_tr) {
+        kv.second.head = 0;
+        kv.second.ty.clear();
+        kv.second.mix = TypeTotal{};
+    }
+}
+
+void stage_ledger_tget(int device,
+                       void (*cb)(void* ctx, int type, double ms, double bytes, double fused, uint64_t launches),
+                       void* ctx) {
+    if (!stage_ledger_on()) return;
+    std::lock_guard<std::mutex> lk(g_tr_mu);
+    auto it = g_tr.find(device);
+    if (it == g_tr.end()) return;
+    TypeRing& R = it->second;
+    // the intervals the ring has not come round to yet: read now, after the run's last stream sync
+    const size_t first = R.head >= kTypeRing ? R.head - kTypeRing : 0;
+    for (size_t k = first; k + 1 < R.head; ++k) ledger_read(R, k % kTypeRing, (k + 1) % kTypeRing);
+    for (const auto& kv : R.ty) cb(ctx, kv.first, kv.second.ms, kv.second.bytes, kv.second.fused, kv.second.launches);
+    if (R.mix.launches > 0) cb(ctx, -1, R.mix.ms, R.mix.bytes, 0.0, R.mix.launches);
 }
 
 void stage_ledger_note(int type, int ncol, int64_t n_in, int64_t n_out, uint64_t jobs) {
@@ -6133,36 +6592,41 @@ bool mv_rdna_device() {
     }
     return on;
 }
+template<int R, int NT, int U, int WPB, bool XL>
+void mv_rdna_launch_x(const MvBatch& b, int blocks, int lds, bool q6m, cudaStream_t s) {
+    if (q6m) mv_rdna_kernel<R, NT, U, WPB, XL, true><<<blocks, WPB * 32, lds, s>>>(b);
+    else mv_rdna_kernel<R, NT, U, WPB, XL, false><<<blocks, WPB * 32, lds, s>>>(b);
+}
 template<int NT, int R, int U>
-void mv_rdna_launch_w(const MvBatch& b, int blocks, int wpb, int lds, cudaStream_t s) {
+void mv_rdna_launch_w(const MvBatch& b, int blocks, int wpb, int lds, bool q6m, cudaStream_t s) {
     if (lds > 0) {
-        if (wpb == 4) mv_rdna_kernel<R, NT, U, 4, true><<<blocks, 128, lds, s>>>(b);
-        else mv_rdna_kernel<R, NT, U, 8, true><<<blocks, 256, lds, s>>>(b);
+        if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, true>(b, blocks, lds, q6m, s);
+        else mv_rdna_launch_x<R, NT, U, 8, true>(b, blocks, lds, q6m, s);
     } else {
-        if (wpb == 4) mv_rdna_kernel<R, NT, U, 4, false><<<blocks, 128, 0, s>>>(b);
-        else mv_rdna_kernel<R, NT, U, 8, false><<<blocks, 256, 0, s>>>(b);
+        if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, false>(b, blocks, 0, q6m, s);
+        else mv_rdna_launch_x<R, NT, U, 8, false>(b, blocks, 0, q6m, s);
     }
 }
 template<int NT>
-void mv_rdna_launch(const MvBatch& b, int blocks, int r, int u, int wpb, int lds, cudaStream_t s) {
+void mv_rdna_launch(const MvBatch& b, int blocks, int r, int u, int wpb, int lds, bool q6m, cudaStream_t s) {
     if constexpr (NT == 1) {
         switch (r * 10 + u) {
-            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, s); break;
-            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, s); break;
-            case 14: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, s); break;
-            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, s); break;
-            case 22: mv_rdna_launch_w<NT, 2, 2>(b, blocks, wpb, lds, s); break;
-            case 24: mv_rdna_launch_w<NT, 2, 4>(b, blocks, wpb, lds, s); break;
-            case 41: mv_rdna_launch_w<NT, 4, 1>(b, blocks, wpb, lds, s); break;
-            case 42: mv_rdna_launch_w<NT, 4, 2>(b, blocks, wpb, lds, s); break;
-            default: mv_rdna_launch_w<NT, 4, 4>(b, blocks, wpb, lds, s); break;
+            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, q6m, s); break;
+            case 14: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, q6m, s); break;
+            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 22: mv_rdna_launch_w<NT, 2, 2>(b, blocks, wpb, lds, q6m, s); break;
+            case 24: mv_rdna_launch_w<NT, 2, 4>(b, blocks, wpb, lds, q6m, s); break;
+            case 41: mv_rdna_launch_w<NT, 4, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 42: mv_rdna_launch_w<NT, 4, 2>(b, blocks, wpb, lds, q6m, s); break;
+            default: mv_rdna_launch_w<NT, 4, 4>(b, blocks, wpb, lds, q6m, s); break;
         }
     } else {
         switch (r * 10 + u) {
-            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, s); break;
-            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, s); break;
-            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, s); break;
-            default: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, s); break;
+            case 11: mv_rdna_launch_w<NT, 1, 1>(b, blocks, wpb, lds, q6m, s); break;
+            case 12: mv_rdna_launch_w<NT, 1, 2>(b, blocks, wpb, lds, q6m, s); break;
+            case 21: mv_rdna_launch_w<NT, 2, 1>(b, blocks, wpb, lds, q6m, s); break;
+            default: mv_rdna_launch_w<NT, 1, 4>(b, blocks, wpb, lds, q6m, s); break;
         }
     }
 }
@@ -6213,15 +6677,30 @@ bool mv_rdna(const MvJob* jobs, int n, int nt, bool* done, cudaStream_t s) {
     const bool use_lds = lds_mode > 0 || (lds_mode < 0 && max_in <= 4096);
     int lds = use_lds ? nt * (max_in / 32) * (int) sizeof(block_q8_1) : 0;
     if (lds > 48 * 1024) lds = 0;
+    // MAYA_GLM_Q6_MERGED=1: q6_wload reads each Q6_K field as one 32-bit word (R3's get_int_b2_merged, the helper
+    // dw<21> already uses for IQ3_S) instead of get_int_b2's two 16-bit loads.  Same integer by construction on a
+    // little-endian machine, so the outputs are bit identical; the isolated Q6_K GEMV read +5 to +9%
+    // (R_STEP1_REPORT.md 5).  Off by default: the get_int_b2 path runs, statement for statement.
+    static const bool q6_merged = [] {
+        const char* v = std::getenv("MAYA_GLM_Q6_MERGED");
+        return v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+    }();
+    if (q6_merged) {
+        static const bool said = [] {
+            std::fprintf(stderr, "glm mv: Q6_K one 32-bit word a field (MAYA_GLM_Q6_MERGED) - said once\n");
+            return true;
+        }();
+        (void) said;
+    }
     switch (nt) {
-        case 1: mv_rdna_launch<1>(b, acc, r, u, wpb, lds, s); break;
-        case 2: mv_rdna_launch<2>(b, acc, r, u, wpb, lds, s); break;
-        case 3: mv_rdna_launch<3>(b, acc, r, u, wpb, lds, s); break;
-        case 4: mv_rdna_launch<4>(b, acc, r, u, wpb, lds, s); break;
-        case 5: mv_rdna_launch<5>(b, acc, r, u, wpb, lds, s); break;
-        case 6: mv_rdna_launch<6>(b, acc, r, u, wpb, lds, s); break;
-        case 7: mv_rdna_launch<7>(b, acc, r, u, wpb, lds, s); break;
-        default: mv_rdna_launch<8>(b, acc, r, u, wpb, lds, s); break;
+        case 1: mv_rdna_launch<1>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 2: mv_rdna_launch<2>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 3: mv_rdna_launch<3>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 4: mv_rdna_launch<4>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 5: mv_rdna_launch<5>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 6: mv_rdna_launch<6>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        case 7: mv_rdna_launch<7>(b, acc, r, u, wpb, lds, q6_merged, s); break;
+        default: mv_rdna_launch<8>(b, acc, r, u, wpb, lds, q6_merged, s); break;
     }
     return true;
 }
@@ -6290,6 +6769,7 @@ static bool mv_inputs_ok(const MvJob* jobs, int n, const char* who) {
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     if (n <= 0 || n > kMaxMvJobs) return false;
     note_jobs(jobs, n);
+    stage_ledger_tbegin(s);
     for (int i = 0; i < n; ++i)
         if (jobs[i].ncol < 1 || jobs[i].ncol > kMaxMvCols) {
             std::fprintf(stderr, "glm_fast mv: %d columns (1..%d)\n", jobs[i].ncol, kMaxMvCols);
@@ -6307,6 +6787,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     static const bool typed = getenv("MAYA_GLM_MV_GENERIC") == nullptr;
     constexpr int kTyped[] = {14, 8, 12, 13};
     bool done[kMaxMvJobs] = {};
+    bool led_done[kMaxMvJobs] = {};   // R51: the jobs a launch event already covers
     ext_mv(jobs, n, done, s);   // glm-dsa B10.6/B10.7: the jobs glmd_mv_ext.cuh serves
     // EXL3 weights (w: an exl3::Mat): their own kernels, F32 input when the job has it, else the q8_1 - a job of
     // several columns (a verify window's tokens) as one EXL3 job a column
@@ -6314,7 +6795,10 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     {
         bool all = true;
         for (int i = 0; i < n; ++i) all = all && done[i];
-        if (all) return true;
+        if (all) {
+            stage_ledger_tjobs(s, jobs, n, nullptr);   // (the ext's own launches: one event over them)
+            return true;
+        }
     }
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
     // (one-column batches only: a verify window's several-column jobs go to the tiled kernels below)
@@ -6322,6 +6806,19 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
     for (int i = 0; i < n; ++i) one_col = one_col && jobs[i].ncol == 1;
     if (typed && one_col) {
         mv_rdna(jobs, n, 1, done, s);
+        {   // R51: mv_rdna's own launch - BF16 and Q6_K go out in it together
+            MvBatch lb{};
+            int lm = 0;
+            for (int i = 0; i < n; ++i)
+                if (done[i] && !led_done[i] && (jobs[i].type == kTypeBF16 || jobs[i].type == 14)) {
+                    lb.j[lm++] = jobs[i];
+                    led_done[i] = true;
+                }
+            if (lm > 0) {
+                lb.n = lm;
+                stage_ledger_tjobs(s, lb.j, lb.n, nullptr);
+            }
+        }
     } else if (typed && mv_rdna_device()) {
         // a verify window's several-column jobs whose columns sit one after another (mv_nt's layout): the RDNA3 kernel
         // takes them as NT activations, each column bit for bit its one-column result - the token path's on the APUs
@@ -6485,6 +6982,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                     acc += (jobs[i].n_out + per - 1) / per;
                     b.blk_end[m++] = acc;
                     done[i] = true;
+                    led_done[i] = true;   // R51: this launch, this type
                 }
             if (m == 0) continue;
             b.n = m;
@@ -6501,6 +6999,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
                 case 12: mv_kernel_t<12><<<acc, 256, 0, s>>>(b); break;
                 case 13: mv_kernel_t<13><<<acc, 256, 0, s>>>(b); break;
             }
+            stage_ledger_tjobs(s, b.j, b.n, nullptr);   // R51: this launch's own interval
         }
     }
     MvBatch b{};
@@ -6516,6 +7015,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         b.n = m;
         mv_kernel<<<acc, 256, 0, s>>>(b);
     }
+    stage_ledger_tjobs(s, jobs, n, led_done);   // whatever those launches did not carry
     launch_check("mv");
     return true;
 }
@@ -6574,6 +7074,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
     static const bool typed = getenv("MAYA_GLM_MV_GENERIC") == nullptr;
     bool done[kMaxMvJobs] = {};
     if (!exl3_jobs(jobs, n, nt, done, s)) return false;   // (EXL3: one EXL3 job an activation)
+    stage_ledger_tbegin(s);
     if (nt > 8) {
         // more activations than the kernels take (a verify window's rows, MAYA_GLM_MULTI_MTP): the rest in groups of
         // 8 - each activation's output is mv()'s for it alone either way (the EXL3 jobs above took all nt at once)
@@ -6614,6 +7115,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
                 default: mv_nt_launch<8>(part, n, typed, pd, s); break;
             }
         }
+        stage_ledger_tjobs(s, jobs, n, nullptr);
         launch_check("mv_nt");
         return true;
     }
@@ -6629,6 +7131,7 @@ bool mv_nt(const MvJob* jobs, int n, int nt, cudaStream_t s) {
         case 7: mv_nt_launch<7>(jobs, n, typed, done, s); break;
         default: mv_nt_launch<8>(jobs, n, typed, done, s); break;
     }
+    stage_ledger_tjobs(s, jobs, n, nullptr);
     launch_check("mv_nt");
     return true;
 }
@@ -6644,6 +7147,19 @@ void quantize_q8_1(const float* x, void* xq, int n, cudaStream_t s) {
 // parameter block, so its registers can differ), since hc_rows' rows must all be resident for their grid barriers;
 // kept per device (a split's GPUs can differ)
 constexpr int kHcDevs = 64;
+// MAYA_GLM_HC_SPLIT=1: hc3 as two kernels, the kernel boundary in place of the grid barrier (see hc3_phase1_kernel).
+// Off by default: the default path is hc3_kernel, statement for statement.
+static bool hc_split() {
+    static const bool on = getenv("MAYA_GLM_HC_SPLIT") != nullptr;
+    if (!on) return false;
+    static const bool said = [] {
+        std::fprintf(stderr, "glm hc: phase 1 and the tail as two kernels (MAYA_GLM_HC_SPLIT) - said once\n");
+        return true;
+    }();
+    (void) said;
+    return true;
+}
+
 static int hc_mode(const HcArgs& a, int* cap_rows = nullptr) {
     static int mode = -1;
     static std::atomic<int> caps[kHcDevs];   // per device: its cap + 1 (0: not asked yet)
@@ -6697,6 +7213,12 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
 void hc(const HcArgs& a, cudaStream_t s) {
     const int mode = hc_mode(a);
     if (mode == 3) {
+        if (hc_split()) {   // MAYA_GLM_HC_SPLIT: phase 1 and the tail as two kernels, the boundary for the barrier
+            hc3_phase1_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
+            hc3_tail_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
+            launch_check("hc3_split");
+            return;
+        }
         hc3_kernel<<<a.n_embd / HC2_EB, HC_THREADS, 0, s>>>(a);
         launch_check("hc3");
         return;
@@ -6746,9 +7268,28 @@ static int r67_dead() {
     return v;
 }
 
+// MAYA_GLM_KDA_PREP_FAST=1: the gate quarters' BF16 rows are fetched 16 bytes at a time into shared memory instead
+// of two bytes at a time from global.  Only the fetch changes (same per-lane j sequence, same FMAs), so the output is
+// bit identical; off by default, where the scalar loop runs statement for statement.
+static bool kda_prep_wide_on() {
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_GLM_KDA_PREP_FAST");
+        return v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+    }();
+    if (on) {
+        static const bool said = [] {
+            std::fprintf(stderr, "glm fast: kda_prep gate rows by 16-byte loads (MAYA_GLM_KDA_PREP_FAST) - said once\n");
+            return true;
+        }();
+        (void) said;
+    }
+    return on;
+}
+
 void kda_prep(const KdaPrepArgs& a, cudaStream_t s) {
     if (r67_dead() & 1) { launch_check("kda_prep"); return; }
-    kda_prep_kernel<<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
+    if (kda_prep_wide_on()) kda_prep_kernel<true><<<dim3(a.n_head, 11), 128, 0, s>>>(a);
+    else kda_prep_kernel<false><<<dim3(a.n_head, 11), 128, 0, s>>>(a);   // 3 conv roles + 2 x 4 gate quarters
     launch_check("kda_prep");
 }
 
@@ -6780,7 +7321,8 @@ void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps
         rb.a[i] = rec[i];
     }
     rb.eps = eps;
-    kda_prep_layers_kernel<<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+    if (kda_prep_wide_on()) kda_prep_layers_kernel<true><<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
+    else kda_prep_layers_kernel<false><<<dim3(prep[0].n_head, 11, n), 128, 0, s>>>(pb);
     kda_rec_layers_kernel<<<dim3(prep[0].n_head, n), 256, 0, s>>>(rb);
     launch_check("kda_layers");
 }
@@ -7705,22 +8247,47 @@ void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit,
     const int stab = (T == 21 && (NW == 32 || gu_r45_stab16())) ? (int) gu_sign_tab() : 0;
     const bool stg = (T == 21 && NW == 32) && musa_gu_stage();
     if constexpr (T == 21 && NW == 32) {
-        if (stg)
-            moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, true, KU><<<grid, NW * 32, 0, s>>>(
-                d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
-                (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
-        else
-            moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, false, KU><<<grid, NW * 32, 0, s>>>(
-                d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
-                (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
+        const bool use_exp = d.exp_ptr != nullptr;
+        if (stg) {
+            if (use_exp)
+                moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, true, KU, true><<<grid, NW * 32, 0, s>>>(
+                    d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
+                    (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
+            else
+                moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, true, KU, false><<<grid, NW * 32, 0, s>>>(
+                    d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
+                    (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
+        } else {
+            if (use_exp)
+                moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, false, KU, true><<<grid, NW * 32, 0, s>>>(
+                    d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
+                    (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
+            else
+                moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, false, KU, false><<<grid, NW * 32, 0, s>>>(
+                    d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
+                    (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
+        }
     } else {
         moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, false, KU><<<grid, NW * 32, 0, s>>>(
             d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
             (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
     }
+    {   // R51: this template's own launches - the gate/up grid, then the shared expert's down in its own tail
+        const double gu_b = (double) row_bytes(T, n_embd) * 2.0 * (double) n_ff * (double) std::max(0, k);
+        if constexpr (SPLIT) {
+            stage_ledger_tev(s, T, gu_b);
+        } else if (shared) {
+            stage_ledger_tevm(s, T, gu_b, sh_type, (double) row_bytes(sh_type, n_ff_sh) * (double) n_embd);
+        } else {
+            stage_ledger_tev(s, T, gu_b);
+        }
+    }
     if constexpr (SPLIT) {
-        if (shared) rdna_shared_down_kernel<<<(n_embd + 7) / 8, 256, 0, s>>>(
-            (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
+        if (shared) {
+            rdna_shared_down_kernel<<<(n_embd + 7) / 8, 256, 0, s>>>(
+                (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
+            stage_ledger_tev(s, sh_type, (double) row_bytes(sh_type, n_ff_sh) * (double) n_embd);
+        }
     }
 }
 template<int T, int NR, bool GLOBAL = false, bool LUT = true, bool DIRECT = false, bool WIDE = false>
@@ -7732,13 +8299,70 @@ void launch_expert_down(const MoeDev& d, int k, int n_embd, int n_ff, size_t off
 } // namespace
 #endif
 
+namespace {
+// one counter a reason, so an "on" run that fell back everywhere cannot be read as a test of the dense path
+std::atomic<uint64_t> q6stats[9]{};
+}   // 0 requested, 1 taken, 2 format, 3 shape, 4 scratch, 5 plan, 6 shared, 7 unsafe, 8 shared type
+
+bool q6_dense_gu_enabled() {
+    const char* v=std::getenv("MAYA_GLM_Q6_DENSE_GU");return v && std::atoi(v)==1;
+}
+Q6DenseStats q6_dense_stats() {
+    Q6DenseStats v;
+    v.requested=q6stats[0].load();v.taken=q6stats[1].load();v.format=q6stats[2].load();v.shape=q6stats[3].load();
+    v.scratch=q6stats[4].load();v.plan=q6stats[5].load();v.shared=q6stats[6].load();v.unsafe=q6stats[7].load();
+    v.shared_type=q6stats[8].load();return v;
+}
+bool iq3_expand(const void* src, void* dst, size_t n_blocks, cudaStream_t s) {
+    const int nb = (int) n_blocks;
+    if (nb <= 0) return true;
+    iq3_expand_kernel<<<(nb + 255) / 256, 256, 0, s>>>((const uint8_t*) src, (uint8_t*) dst, nb);
+    return cudaGetLastError() == cudaSuccess;
+}
+
 void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s) {
     MoeDev d = d_in;
     d.skip = g_skip;
+#if defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA)
+    int q6reason=-1;
+    if (q6_dense_gu_enabled()) {
+        ++q6stats[0];
+        q6reason=1;
+        if (gu_type!=14) q6reason=2;   // the dense entry is a Q6_K one
+        else if (n_embd!=4096 || n_ff!=2048 || k<1 || k>8) q6reason=3;
+        else if (d.q6_unsafe) q6reason=7;
+        else if (!d.q6_gu) q6reason=4;
+        else if (!d.plan_ptr) q6reason=5;
+        else if (sh_down || sh_out) {
+            // the entry now computes the shared expert's down itself, with the same inputs the fused tail takes;
+            // its rows must be whole 256-value blocks.  Q8_0 alone: that is the shared experts' type in these
+            // models, and no other shared type has a measured case to be compared against.
+            if (!sh_down || !sh_out || !sh_hq || n_ff_sh<=0 || n_ff_sh%256!=0) q6reason=6;
+            else if (sh_type!=8) q6reason=8;
+        }
+        ++q6stats[q6reason];
+    }
+    if (q6reason==1) {
+        if (sh_down && sh_out) {
+            MvBatch b{};b.n=1;b.skip=d.skip;
+            b.j[0].w=sh_down;b.j[0].xq=sh_hq;b.j[0].y=sh_out;b.j[0].type=sh_type;
+            b.j[0].n_in=n_ff_sh;b.j[0].n_out=n_embd;
+            b.blk_end[0]=(n_embd+MV_ROWS-1)/MV_ROWS;
+            mv_kernel_t<8><<<b.blk_end[0],256,0,s>>>(b);
+        }
+        stage_ledger_note(14, 1, n_embd, 2 * n_ff, (uint64_t) k);
+        stage_ledger_tbegin(s);
+        q6_plan_dense_kernel<<<dim3(256,k),256,0,s>>>(d,(const block_q8_1*)xq);
+        q6_plan_post_kernel<<<dim3(8,k),256,0,s>>>(d,limit,(block_q8_1*)hq);
+        launch_check("q6_plan_dense_gu");
+        return;
+    }
+#endif
     // the ledger: the routed experts' gate and up rows (the shared down, when fused here, its own)
     stage_ledger_note(gu_type, 1, n_embd, 2 * n_ff, (uint64_t) std::max(0, k));
     if (sh_down != nullptr && sh_out != nullptr) stage_ledger_note(sh_type, 1, n_ff_sh, n_embd, 1);
+    stage_ledger_tbegin(s);
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
     // R1: types 21 (IQ3_S) and 23 (IQ4_XS) join the tuned dispatch.  Every piece the tuned kernel needs is already
     // there for 21 - TabWords<21> (the iq3s_grid codebook in shared memory, 512 words), dw_rdna<21> (which is dw<21>,
@@ -7839,6 +8463,11 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
             g_launch_errors.fetch_add(1, std::memory_order_relaxed);
             return;
     }
+    {   // R51: the legacy dispatch fuses the shared expert's down into this one launch (grid.y = k + 1)
+        const double gu_b = (double) row_bytes(gu_type, n_embd) * 2.0 * (double) n_ff * (double) std::max(0, k);
+        if (sh) stage_ledger_tevm(s, gu_type, gu_b, sh_type, (double) row_bytes(sh_type, n_ff_sh) * (double) n_embd);
+        else stage_ledger_tev(s, gu_type, gu_b);
+    }
     launch_check("moe_gate_up");
 }
 
@@ -7930,6 +8559,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
     MoeDev d = d_in;
     d.skip = g_skip;
     stage_ledger_note(d_type, 1, n_ff, n_embd, (uint64_t) std::max(0, k));   // the routed experts' down rows
+    stage_ledger_tbegin(s);
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
     // IQ3_XXS down regresses on gfx1151; let it use the original dispatch below.
     if ((d_type == 22 || d_type == 18) && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(d_type == 22)) {
@@ -7937,6 +8567,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
         // while the smaller IQ3_XXS grid is faster in LDS on gfx1100.
         if (d_type == 22) launch_expert_down<22, 2, true, true, true>(d, k, n_embd, n_ff, down_off, hq, sh_out, out, s);
         else launch_expert_down<18, 2, false, true, true>(d, k, n_embd, n_ff, down_off, hq, sh_out, out, s);
+        stage_ledger_tev(s, d_type, (double) row_bytes(d_type, n_ff) * (double) n_embd * (double) std::max(0, k));
         launch_check("moe_down RDNA3");
         return;
     }
@@ -7966,7 +8597,11 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
             }
         }
 #undef GLMF_DN_R
-        if (done) { launch_check("moe_down rows"); return; }
+        if (done) {
+            stage_ledger_tev(s, d_type, (double) row_bytes(d_type, n_ff) * (double) n_embd * (double) std::max(0, k));
+            launch_check("moe_down rows");
+            return;
+        }
     }
     const int blocks = n_embd / DOWN_ROWS;   // n_embd % DOWN_ROWS == 0 (4096)
     const auto* H = (const block_q8_1*) hq;
@@ -7981,6 +8616,7 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
             g_launch_errors.fetch_add(1, std::memory_order_relaxed);
             return;
     }
+    stage_ledger_tev(s, d_type, (double) row_bytes(d_type, n_ff) * (double) n_embd * (double) std::max(0, k));
     launch_check("moe_down");
 }
 

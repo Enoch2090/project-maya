@@ -452,6 +452,17 @@ namespace glmdsa { struct GlmDsaFast; }   // glm-dsa B2.4: src/core/glm_dsa_fast
 namespace glmtier { struct TierState; }   // glm-dsa B8.2-B8.4: src/core/glm_tier_numa.hpp
 
 struct Glm5Model::FastState {
+    // Debug trace context: logical position is supplied by the producer, never inferred from arrival order.
+    int64_t expert_trace_position = -1;
+    const char* expert_trace_phase = "unknown";
+    struct ExpertTraceContext {
+        FastState* f; int64_t position; const char* phase;
+        ExpertTraceContext(FastState* state, int64_t p, const char* name)
+            : f(state), position(state->expert_trace_position), phase(state->expert_trace_phase) {
+            f->expert_trace_position = p; f->expert_trace_phase = name;
+        }
+        ~ExpertTraceContext() { f->expert_trace_position = position; f->expert_trace_phase = phase; }
+    };
     bool unified_memory = false;   // set for integrated devices on Linux (HIP APUs, CUDA's GB10 / Grace); Windows keeps the discrete policy
     cudaStream_t cs = nullptr, copy = nullptr, ps = nullptr;   // ps: the prefetch side stream
     // R41: MAYA_GLM_MTP_STREAM=1 - the MTP draft's own stream, so the tail's next position does not queue behind
@@ -524,6 +535,15 @@ struct Glm5Model::FastState {
     uint64_t ah_issued = 0, ah_used = 0, ah_waited = 0, ah_stolen = 0, ah_full = 0, ah_nofree = 0;
     std::atomic<uint64_t> ah_wait_us{0};
     void *sh_hq = nullptr, *hq = nullptr;
+    float* q6_gu_baseline = nullptr;
+    // R75: the expanded IQ3_S experts (262 B a block).  exp_pool is one device allocation, exp_next its fill level,
+    // exp_tab_host / exp_tab_dev map a key (layer * n_expert + expert) to its expanded blob, 0 = still packed.
+    void* exp_pool = nullptr;
+    size_t exp_next = 0;
+    std::vector<unsigned long long> exp_tab_host;
+    unsigned long long* exp_tab_dev = nullptr;
+    unsigned long long* exp_ptr_dev = nullptr;
+    unsigned long long* exp_stat_dev = nullptr;
     float *dg = nullptr, *du = nullptr;
     void* dhq = nullptr;
     float* head_x = nullptr;

@@ -59,3 +59,22 @@ build-vision.bat
 /third_party/*.zip
 
 /data/glm-link-cpu-cal.txt
+
+# tools/experiments: 源码进 git，编译产物、权重片段和运行日志不进
+tools/experiments/*/*.o
+tools/experiments/*/*.log
+tools/experiments/*/*.exit
+tools/experiments/*/*.bin
+tools/experiments/*/*.result
+tools/experiments/*/*.map
+tools/experiments/*/*.sha256
+tools/experiments/*/*.pyc
+tools/experiments/*/*.txt
+tools/experiments/dense_moe_controlled/controlled
+tools/experiments/iq3_lossless/expand
+tools/experiments/iq3_lossless/layout
+tools/experiments/q6_dense_dispatch/shared_test
+tools/experiments/q6_dense_dispatch/random_test
+tools/experiments/*/*.pre-trace
+tools/experiments/*/*.jsonl
+tools/experiments/*/*.patch

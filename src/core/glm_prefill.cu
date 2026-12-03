@@ -988,6 +988,7 @@ struct Glm5Model::PrefillState {
     // stats
     double ms = 0, ms_plan = 0, ms_disk = 0;
     int64_t tokens = 0, chunks = 0;
+    uint64_t big_experts = 0;   // expert-runs the batch staging could not hold (rows > kRowCap)
     // MAYA_GLM_PREFILL_PROF=1: events between the phases of every layer, summed per phase (debug)
     bool prof = false;
     std::vector<cudaEvent_t> pev;
@@ -2215,6 +2216,9 @@ void Glm5Model::prefill_destroy() {
         std::fprintf(stderr, "glm prefill prof CUDA%d (%lld tokens, %.0f ms of stream time; waits on disk %.0f ms, plan %.0f "
                              "ms host; disk experts used %llu, read %llu):\n", dev_, (long long) S->tokens, tot, S->ms_disk,
                      S->ms_plan, (unsigned long long) S->staged_disk, (unsigned long long) S->disk_issued);
+        if (S->big_experts > 0)
+            std::fprintf(stderr, "glm prefill: CUDA%d %llu expert-runs above the batch row cap (%.0f a chunk)\n", dev_,
+                         (unsigned long long) S->big_experts, (double) S->big_experts / (double) std::max<int64_t>(1, S->chunks));
         std::vector<std::pair<double, std::string>> v;
         for (auto& kv : S->pacc) v.push_back({kv.second, kv.first});
         std::sort(v.rbegin(), v.rend());
@@ -2807,14 +2811,21 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             ok = cudaHostAlloc((void**) &S->x_h, S->x_h_n * sizeof(float),
                                S->ev_xh != nullptr ? cudaHostAllocPortable : cudaHostAllocDefault) == cudaSuccess;
         }
-        if (ok && S->rows_h_n < (size_t) cpu_nrows) {
+        // One allocation at the largest size this chunk can ever need (T x K routes), never grown again: growing
+        // means free + alloc, and on MUSA the freed pinned addresses are not reused, so a chunk that needs a few
+        // KB more than the last one fails with "out of memory" while the machine has hundreds of GB free.
+        if (ok && S->rows_h_n < (size_t) T * K) {
             if (S->rt_h) cudaFreeHost(S->rt_h);
             if (S->out_h) cudaFreeHost(S->out_h);
-            // (what this layer needs and a quarter more, at most a chunk's routes: T x K rows of n_embd floats
-            // would be 2 GB of pinned memory at 16K tokens)
-            S->rows_h_n = std::min((size_t) T * K, (size_t) cpu_nrows + (size_t) cpu_nrows / 4 + 64);
-            ok = cudaHostAlloc((void**) &S->rt_h, S->rows_h_n * sizeof(int), cudaHostAllocDefault) == cudaSuccess &&
-                 cudaHostAlloc((void**) &S->out_h, S->rows_h_n * E * sizeof(float), cudaHostAllocDefault) == cudaSuccess;
+            S->rows_h_n = (size_t) T * K;
+            cudaGetLastError();
+            cudaError_t e_rt = cudaHostAlloc((void**) &S->rt_h, S->rows_h_n * sizeof(int), cudaHostAllocDefault);
+            cudaError_t e_out = cudaSuccess;
+            if (e_rt == cudaSuccess)
+                e_out = cudaHostAlloc((void**) &S->out_h, S->rows_h_n * E * sizeof(float), cudaHostAllocDefault);
+            ok = (e_rt == cudaSuccess && e_out == cudaSuccess);
+            if (!ok) {
+            }
         }
         return ok;
     };
@@ -3429,9 +3440,33 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         const int pre_n = S->pre_layer == il ? (int) S->pre_e.size() : 0;
         if (S->stages) S->ct_pre += (uint64_t) pre_n;
         int* h_light = S->h_bounds + kLightOff;
+        // MAYA_GLM_PREFILL_BAND_PACK=1: the resident set's ROW SPACE in row-panel band order, and the merged batch
+        // flushed ON a band's panel target instead of at every 256-row tile boundary.  A merged call is priced in
+        // waves of ~3.5 panels (research/r44: gu 0.366 + dn 0.200 ms a wave, P = nb * ceil(max_rows/256)): 7 or 14
+        // panels is the fill (0.16 ms a panel), 8 panels is 3 waves (+27% a panel), 4 is 2.  Today the scan meets
+        // the experts in slot order (= the expert order, which carries no row-count order) and the tile flush cuts
+        // at every band change, so 55% of the merged calls carry one expert and the mean is 2.38 panels.  The row
+        // space itself is arbitrary (h_base is a host assignment, the kernels reach it through M.base/expert_scatter):
+        // permuting it changes no arithmetic - moe_combine_add sums a token's routes in route order, and the window
+        // is the whole row space (moe_window_rows), so each layer still combines once.
+        static const bool band_pack = [] {
+            const char* v = getenv("MAYA_GLM_PREFILL_BAND_PACK");
+            if (v == nullptr || v[0] == 0 || std::atoi(v) == 0) return false;
+            const char* b = getenv("MAYA_GLM_PREFILL_BATCH");   // the per-expert products: no merged call to pack
+            return !(b != nullptr && b[0] != 0 && std::atoi(b) == 0);
+        }();
+        static const int band_pan = [] {   // the merged call's row-panel target inside a band
+            const char* v = getenv("MAYA_GLM_PREFILL_BAND_P");
+            const int n = v != nullptr ? std::atoi(v) : 0;
+            return n > 0 ? std::min(n, 32) : 14;
+        }();
+        std::vector<int> rperm;   // (band_pack) the resident row space's slot order, see pass 2
         {
             std::lock_guard<std::mutex> lk(F->mu);
             S->h_bounds[nb++] = 0;
+            // pass 1: what this chunk's routing gives each slot (its claim), and the slot's row count
+            std::vector<int> scnt((size_t) std::max(0, P.n_main), 0);
+            std::vector<int> se((size_t) std::max(0, P.n_main), -1);
             for (int sl = 0; sl < P.n_main; ++sl) {
                 int cnt = 0;
                 if (P.st[(size_t) sl] == FastState::kResident && P.key[(size_t) sl] >= 0) {
@@ -3445,14 +3480,37 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         ++n_light;
                         cnt = 0;
                     } else if (cnt > 0) {
-                        S->h_base[e] = rows_res;
-                        S->h_counts[e] = -cnt;   // claimed
+                        S->h_counts[e] = -cnt;   // claimed (the rows are assigned in pass 2, in the row space's order)
+                        se[(size_t) sl] = e;
                     }
                 }
-                rows_res += std::max(0, cnt);
+                scnt[(size_t) sl] = std::max(0, cnt);
                 max_res = std::max(max_res, cnt);
+            }
+            // pass 2: the row space.  In slot order as before; band_pack puts the one-panel experts first, then the
+            // two-panel ones, then the >kRowCap ones, then the empty slots - so the merged batch's scan meets one
+            // band at a time and the band's flush target is reachable.
+            std::vector<int> bperm;
+            if (band_pack) {
+                bperm.reserve((size_t) std::max(0, P.n_main));
+                for (int band = 1; band <= 3; ++band)
+                    for (int sl = 0; sl < P.n_main; ++sl) {
+                        const int c = scnt[(size_t) sl];
+                        if (c <= 0) continue;
+                        const int p = (c + 255) / 256, b = p == 1 ? 1 : (p == 2 ? 2 : 3);
+                        if (b == band) bperm.push_back(sl);
+                    }
+                for (int sl = 0; sl < P.n_main; ++sl)
+                    if (scnt[(size_t) sl] <= 0) bperm.push_back(sl);
+            }
+            for (int k = 0; k < P.n_main; ++k) {
+                const int sl = band_pack ? bperm[(size_t) k] : k;
+                const int e = se[(size_t) sl], cnt = scnt[(size_t) sl];
+                if (e >= 0) S->h_base[e] = rows_res;
+                rows_res += cnt;
                 S->h_bounds[nb++] = rows_res;
             }
+            if (band_pack) rperm.swap(bperm);
             rows_mmq = rows_res;
             for (int i = 0; i < n_light; ++i) {
                 const int e = h_light[3 * i + 1];
@@ -3513,6 +3571,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             lc.resize((size_t) NE);
             for (int e = 0; e < NE; ++e) lc[(size_t) e] = std::abs(S->h_counts[e]);
         }
+        // (band_pack: the resident group's row space was built in rperm's order; a product's expert pointer takes
+        // the slot a batch member names through it)
+        const int* const rperm_p = band_pack && (int) rperm.size() == P.n_main ? rperm.data() : nullptr;
         // RAM-tier experts first (DMA), disk ones last (their reads overlap the earlier groups)
         std::stable_partition(staged.begin(), staged.end(), [](const Staged& x) { return x.ram != nullptr; });
         // THE CPU'S SHARE (a host whose CPU lane computes an expert faster than PCIe moves it - one GPU beside two
@@ -4227,7 +4288,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             const char* v = getenv("MAYA_GLM_PREFILL_BATCH");
             return v == nullptr || v[0] == 0 || std::atoi(v) != 0;
         }();
-        constexpr int kB = 4, kRowCap = 512;
+        constexpr int kB = 4;
+        // MAYA_GLM_PREFILL_ROW_CAP: the rows one expert may hold in the merged batch's padded staging.  An expert
+        // above it takes the single-expert product instead (run_blas_q_reuse), and the band order sorts those last.
+        // 512 is the value every delivery number was measured with; the knob exists for the row-cap diagnosis.
+        static const int kRowCap = [] {
+            const char* v = getenv("MAYA_GLM_PREFILL_ROW_CAP");
+            const int n = v ? std::atoi(v) : 0;
+            return n >= 256 ? n : 512;
+        }();
         // The batch cap the flush loop below uses: MAYA_GLM_PREFILL_BATCH_N (1..32), else kB.  The staging buffers
         // are sized by THIS, not by kB - a cap larger than the allocation dequantized past its end (BATCH_N=16 hung
         // the card at layer 3 until the serve watchdog stopped the engine).
@@ -4313,7 +4382,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         struct BItem { const uint8_t* blob; int a; int nrows; };
         // in set order: runs of lighter experts through MMQ (run_set over the run), the heavy ones through cuBLAS
         const auto run_set_q = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds, const int* hb,
-                                   int r0) {
+                                   int r0, const int* perm = nullptr) {
             // !! NOT YET NUMERICALLY CORRECT - off unless MAYA_PF_WMMA=1, and it still produces non-finite router
             // scores on a 32K prompt (round 2's open bug).  Everything under it is in place and independently
             // verified (the tensor-core bodies compile and run on MUSA, iq_kernels.cu:GLMF_WG_TC; the IQ2_XXS
@@ -4323,7 +4392,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             // each weight chunk decoded into shared memory and multiplied on the tensor cores, so an expert's
             // matrix is never written to global memory as FP16.  This is the branch that matters here - use_blas
             // takes every run before run_set's own WMMA branch is ever reached.  A refused shape falls through.
-            if (wmma && !wmma_fell_back) {
+            // (band_pack reorders the experts in memory: the grouped product walks the run's own +k*stride, so it is
+            // not the branch for that row space; the merged batch path below is.)
+            if (wmma && !wmma_fell_back && perm == nullptr) {
                 // hb[i] is the run's sorted row start for expert i (expert i holds rows [hb[i], hb[i+1]));
                 // `a` is the run's base, so the activations start a rows back and the products' output rows are
                 // the run's own window rows [a, hb[n_exp]).  max_rows is the widest single expert of the run -
@@ -4403,8 +4474,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             // sees.  R28 charged the padded rows to "waste" without ever printing them; this counts the
             // issue: 18 batches a layer, nb experts each, max_rows the widest, sum_rows what is useful.
             static const bool bstats = getenv("MAYA_GLM_PREFILL_BATCH_STATS") != nullptr;
+            int bpan = 0;   // (band_pack) the open batch's row panels: a one-panel member counts 1, a two-panel one 2
             const auto flush_batch = [&] {
                 if (batch.empty()) return;
+                bpan = 0;
                 if (bstats) {
                     int mx = 0, sum = 0;
                     for (const BItem& it : batch) { mx = std::max(mx, it.nrows); sum += it.nrows; }
@@ -4617,18 +4690,30 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const int rows = hb[i + 1] - hb[i];
                 if (rows >= blas_rows && rows <= kRowCap) {
                     const int cap = bn_alloc;   // (the staging buffers hold this many experts, see above)
-                if (!batch.empty() &&
+                    const int bp = (rows + 255) / 256;   // this member's row panels
+                    // band_pack: flush ON the band's panel target (7 or 14 panels is a wave fill, 8 is 3 waves).
+                    // A band holds one panel size, so the members before the flush are 14 one-panel experts or 7
+                    // two-panel ones.  BEFORE the cap test: the target (14 < bn_alloc) is what should fire.
+                    if (perm != nullptr && !batch.empty() && bpan + bp > band_pan) flush_batch();
+                    if (!batch.empty() &&
                     (int) batch.size() >= cap) flush_batch();
                     if (tile_rows > 0 && !batch.empty()) {
                         int bmx = 0;
                         for (const BItem& it : batch) bmx = std::max(bmx, it.nrows);
                         if ((bmx - 1) / tile_rows != (rows - 1) / tile_rows) flush_batch();
                     }
-                    batch.push_back({wbase + (size_t) i * stride, hb[i], rows});
+                    batch.push_back({wbase + (size_t) (perm != nullptr ? perm[i] : i) * stride, hb[i], rows});
+                    bpan += bp;
                     ++i;
                 } else if (rows > kRowCap) {   // too many rows for the padded staging: the single-expert product
                     flush_batch();
-                    run_blas_q_reuse(wbase + (size_t) i * stride, hb[i], rows, r0, nullptr);
+                    run_blas_q_reuse(wbase + (size_t) (perm != nullptr ? perm[i] : i) * stride, hb[i], rows, r0, nullptr);
+                    ++S->big_experts;
+                    if (S->prof) S->mark("res_bigexp", s);
+                    ++i;
+                } else if (perm != nullptr) {   // (band_pack: the empty slots sit last; rows 0 is the only case)
+                    flush_batch();
+                    if (rows > 0) run_blas_q_reuse(wbase + (size_t) perm[i] * stride, hb[i], rows, r0, nullptr);
                     ++i;
                 } else {
                     int j = i + 1;
@@ -4639,13 +4724,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 }
             }
             flush_batch();
+            if (S->prof) S->mark("res_run_end", s);
         };
         const auto run_set_x3 = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds, const int* hb,
                                     int r0) { x3_run_set(x3l, wbase, n_exp, stride, d_bounds, hb, r0); };
         const auto run_any = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds, const int* hb,
-                                 int r0) {
+                                 int r0, const int* perm = nullptr) {
             if (Ly.exl3) run_set_x3(wbase, n_exp, stride, d_bounds, hb, r0);
-            else if (use_blas) run_set_q(wbase, n_exp, stride, d_bounds, hb, r0);
+            else if (use_blas) run_set_q(wbase, n_exp, stride, d_bounds, hb, r0, perm);
             else run_set(wbase, n_exp, stride, d_bounds, hb, r0);
         };
         if (2 * nff > E) {   // glm-dsa B9.1: was != (glm-dsa: 2 x 2048 < 6144 fits the set's output rows)
@@ -4736,7 +4822,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             std::fprintf(stderr, "glm prefill light check layer %d: %d experts, %d rows, rel L2 %.3e, worst row %.3e\n", il,
                          n_light, nl_rows, std::sqrt(num / std::max(1e-30, den)), worst);
         }
-        run_any(P.base, P.n_main, P.stride, M.bounds + b_res, S->h_bounds + b_res, 0);
+        if (S->prof) S->mark("res_run_begin", s);
+        run_any(P.base, P.n_main, P.stride, M.bounds + b_res, S->h_bounds + b_res, 0, rperm_p);
         (void) max_res;
         S->rows_resident += (uint64_t) rows_res;
         if (S->stages) {

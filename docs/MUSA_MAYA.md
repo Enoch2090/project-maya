@@ -12,6 +12,10 @@ Measured on 4× MTT S4000 48 GB (MUSA 5.2.0, driver 5.2.0, mcc 5.2.0 = clang 14)
 | **Prefill** | **1091 tok/s at 128K** (120.1 s), 845 at 32K - the FP16 expert products over muBLAS, six chunks of 5504 tokens pipelined across the four cards; `docs/musa/perf/ROUNDS.md` has the campaign that got there |
 | Start | ~40 s to `READY` (97.6 GB of weights read from NVMe at 5.5–6 GB/s per card) |
 
+Maya-L (147 GB, IQ3_S) is a different model on the same four cards and does not fit all its
+experts: its campaign is [`musa/MAYA_L_PERF.md`](musa/MAYA_L_PERF.md) (decode 20.31, prefill 960
+tok/s at the delivered settings), and the measured numbers are not comparable with the ones above.
+
 ## What the port adds
 
 - `include/strata/musa_compat/` — the mapping layer, the MUSA counterpart of `hip_compat/`:
