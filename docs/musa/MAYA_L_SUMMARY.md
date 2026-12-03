@@ -11,7 +11,10 @@ distinct ids**, which collapses the routing; `nat32k256` has **4337** distinct i
 | | benchmark (88 ids) | natural text (4337 ids) |
 |---|---:|---:|
 | **prefill** | **964.7 tok/s** (was 780.6, **+23.6%**) | **~887 tok/s** |
-| **decode**, 32K output | **20.46 tok/s** with `MAYA_GLM_NGRAM_DRAFT=1` (16.54 without) | **20.51 tok/s** |
+| **decode**, by answer length (sampled, T=0.7) | | |
+| — 128 tokens | 17.31 tok/s (79.4% acceptance) | |
+| — **512 tokens** | **19.29–19.61 tok/s (93–95%)** | **the number to quote** |
+| — 8K tokens | 20.32 tok/s (99.2%) | |
 
 **Decode depends on the repeat period of the output, not on its length.** Greedy output of this
 quantised model always collapses into a cycle; what matters is the period. A 3-token cycle puts the MTP

@@ -500,6 +500,49 @@ repeated content.** On real text the selector declines it, so the cost is a hash
 (154820/154827/154829), so a long run wants `--eos-ids 0`; the greedy spec path also ignores
 `logit_bias`, so banning 154827 does not stop it being generated.
 
+### The sampled case: decode by answer length, all directly measured
+
+Every number above is greedy. Sampling was then measured directly — `temperature=0.7`, `top_k=20`,
+`top_p=0.95`, `MAYA_GLM_SPEC_SAMPLE=1`, 32K prompt, fixed seed — and **the model collapses into a
+repeat cycle under sampling too**, just with a longer period (160 or 171 tokens instead of 3 or 103).
+Sampling was verified to be on: the output shares 1.37% of its tokens with the greedy run, and the
+first two thousand tokens are coherent Markdown. **Sampling is deterministic under a fixed seed**:
+two runs of the same arm are bit identical on 8192 of 8192 tokens and differ 0.1% in speed.
+
+So the sampled decode is a function of **answer length**, because only the first 64–200 tokens are in
+the high-entropy phase before the model locks into a cycle:
+
+| answer length | decode | draft acceptance | what it is |
+|---|---:|---:|---|
+| ≤128 tokens | **17.31** | 79.4% | almost the whole answer is in the entropy phase |
+| **512 tokens** | **19.29–19.61** | 93.3–95.1% | **the delivered reference for chat** |
+| 8K tokens | **20.32** (mean of 20.28/20.30/20.38) | 99.2% | most tokens are inside the cycle |
+
+Position-resolved acceptance makes the shape explicit: at seed 1 the first 64 tokens accept 76.6%, the
+next 64 82.8%, then 92.2%, 95.3%, and **100% from token 256 on**; at seed 1001 it is 67.2% then 95.3%
+then ~100%. **A 128-token answer is almost entirely in that first phase; a 512-token answer has only a
+quarter of it there.** A real chat answer of 200–800 tokens therefore sits at **18.5–19.6 tok/s**, and
+**19.3 is the single number to quote** — 17.3 is specific to answers of 128 tokens or less.
+
+The cost model `ms/token ≈ 49.0 + 41.4 × (1 − acceptance)` holds across all of them, including the
+128-token arm (measured 57.76 ms against a predicted 57.5), so the short runs are not distorted by a
+fixed launch cost. And tokens are reproducible across lengths: the first 128 tokens of a 512-token arm
+are bit identical to the 128-token arm.
+
+**`MAYA_GLM_SPEC_SAMPLE=0` is not free speed.** On this workload it measures 20.54 against 20.28
+(`SPEC_SAMPLE=1`) because the cycle's distribution is so peaked that sampling and argmax agree, and it
+saves two sampler calls — but `distinct ids` falls from 81 to 52 and the cycle stretches from 160 to 228.
+It buys the 1% with distribution correctness, and the delivered configuration keeps the sampler on.
+
+**`MAYA_GLM_NGRAM_DRAFT` is neutral under sampling.** On the same text, with and without it, is
+bit-identical (md5 `9e2bc7d1...`) and 0.05% apart in speed; it issues 8 drafts and is declined 8128 times.
+It stays in the delivered configuration because it is worth +23.7% on the 3-token cycle and costs a hash
+lookup elsewhere.
+
+**A judgement that points the wrong way**: "acceptance is the same with and without `SPEC_SAMPLE`, so
+sampling is not on" is false here. Acceptance matches because the output distribution is peaked, not
+because the sampler is off — the token stream is 98.6% different from greedy, which is the real check.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move
