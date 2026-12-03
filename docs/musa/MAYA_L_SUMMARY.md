@@ -12,9 +12,10 @@ distinct ids**, which collapses the routing; `nat32k256` has **4337** distinct i
 |---|---:|---:|
 | **prefill** | **964.7 tok/s** (was 780.6, **+23.6%**) | **~887 tok/s** |
 | **decode**, by answer length (sampled, T=0.7) | | |
-| — 128 tokens | 17.31 tok/s (79.4% acceptance) | |
-| — **512 tokens** | **19.29–19.61 tok/s (93–95%)** | **the number to quote** |
-| — 8K tokens | 20.32 tok/s (99.2%) | |
+| — 128 tokens | 17.31 tok/s (79.4% acceptance), one run | |
+| — **512 tokens** | **19.66 ± 0.31 tok/s (93–96%), five runs** | **the number to quote** |
+| — 8K tokens | 20.3 ± 0.1 tok/s (99.2%), six runs | |
+| — 8K, widest sampler | 18.79 tok/s (90.9%) | top_k=64 top_p=1.0; the output really does come apart (580 ids, 14% 4-gram diversity) |
 
 **Decode depends on the repeat period of the output, not on its length.** Greedy output of this
 quantised model always collapses into a cycle; what matters is the period. A 3-token cycle puts the MTP
@@ -23,8 +24,15 @@ head's near-tie on one of the three positions — acceptance floors at 66.7% and
 `MAYA_GLM_NGRAM_DRAFT=1` supplies the position the MTP head misses on the short cycle (**+23.7%**) and is
 declined by its own selector on the long one (neutral, 8144 of 8146 candidates declined).
 
-**Both are greedy loops, not chat workloads.** Sampled requests have higher output entropy and lower
-acceptance; that case is not measured.
+**Both are greedy loops, not chat workloads.** Sampled runs were then measured: the model collapses
+into a cycle under sampling too (period 160 or 171 rather than 3 or 103), and only the first 64–200 tokens
+are in the high-entropy phase — which is why decode is a function of answer length. The widest sampler
+(`top_k=64 top_p=1.0`) does break the cycle, at 18.79.
+
+**A fixed seed is bit-reproducible only when the expert-residency state matches** (the `STAT` lines
+report the CPU-lane count; compare that, do not assume). When experts are fetched from RAM and computed
+on the CPU lane, the host's accumulation order shifts with thread scheduling, a logit's last bits move,
+and a near-tie flips — one same-length pair reproduced and another did not, so `max_new` is not the cause.
 
 **Read decode carefully.** The campaign's ABBA arms used `MAYA_GLM_SPEC_FOLLOW`, which forces the draft
 down the same continuation and lifts acceptance from 93.7% to 98.8%; that harness reads **20.27**.

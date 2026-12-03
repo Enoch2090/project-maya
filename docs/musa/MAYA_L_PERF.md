@@ -512,11 +512,20 @@ two runs of the same arm are bit identical on 8192 of 8192 tokens and differ 0.1
 So the sampled decode is a function of **answer length**, because only the first 64–200 tokens are in
 the high-entropy phase before the model locks into a cycle:
 
-| answer length | decode | draft acceptance | what it is |
-|---|---:|---:|---|
-| ≤128 tokens | **17.31** | 79.4% | almost the whole answer is in the entropy phase |
-| **512 tokens** | **19.29–19.61** | 93.3–95.1% | **the delivered reference for chat** |
-| 8K tokens | **20.32** (mean of 20.28/20.30/20.38) | 99.2% | most tokens are inside the cycle |
+| answer length | decode | draft acceptance | n | what it is |
+|---|---:|---:|---:|---|
+| ≤128 tokens | **17.31** | 79.4% | 1 | almost the whole answer is in the entropy phase |
+| 256 tokens | **18.3–19.4** | 98.4% | 3 | wide spread, see below |
+| **512 tokens (T=0.7)** | **19.66 ± 0.31** | 93–96% | 5 | **the delivered reference for chat** |
+| 512 tokens (T=1.0) | 17.79 ± 0.26 | — | 3 | higher temperature, lower acceptance |
+| 8K tokens | **20.3 ± 0.1** | 99.2% | 6 | most tokens are inside the cycle |
+| 8K, widest sampler | 18.79 | 90.9% | 1 | top_k=64, top_p=1.0 — see below |
+
+The widest sampler is worth recording: at `top_k=64 top_p=1.0` the output really does come apart —
+**580 distinct ids and 14.0% 4-gram diversity in the last 4K, with no strict period** — acceptance falls
+to 90.9% and decode to **18.79**. So the entropy-versus-speed curve exists; the default sampler
+(`top_k=20 top_p=0.95`) simply sits at its collapsed end. 8K answers therefore span **18.8 to 20.4**
+depending on how wide the sampler is, and a workload closer to the wide end should expect the lower half.
 
 Position-resolved acceptance makes the shape explicit: at seed 1 the first 64 tokens accept 76.6%, the
 next 64 82.8%, then 92.2%, 95.3%, and **100% from token 256 on**; at seed 1001 it is 67.2% then 95.3%
@@ -526,8 +535,24 @@ quarter of it there.** A real chat answer of 200–800 tokens therefore sits at 
 
 The cost model `ms/token ≈ 49.0 + 41.4 × (1 − acceptance)` holds across all of them, including the
 128-token arm (measured 57.76 ms against a predicted 57.5), so the short runs are not distorted by a
-fixed launch cost. And tokens are reproducible across lengths: the first 128 tokens of a 512-token arm
-are bit identical to the 128-token arm.
+fixed launch cost.
+
+**Bit reproducibility under a fixed seed is conditional, and the condition matters.** It needs the
+expert-residency state to match. Four reruns at the same seed and parameters show both cases:
+
+| pair | token md5 | what differed |
+|---|---|---|
+| 256 tokens, twice | **identical**, all 256 | CPU lane 0.69/tok both |
+| 8K tokens, twice | **identical**, all 8192 | CPU lane 0.84/tok both |
+| 512 tokens, twice | different from the **first token** | CPU lane **0.47 vs 1.02/tok**, vram hit 99.86% vs 99.71% |
+
+The mechanism: when experts are not resident, the engine fetches from RAM and computes them on the CPU
+lane, and the host's accumulation order depends on thread scheduling — so a logit's last bits move and a
+near-tie flips. **`max_new` is not the cause** (one same-length pair reproduced and another did not). The
+practical rule: a fixed-seed run is bit-reproducible when the CPU-lane count matches; the `STAT` lines
+report it, so check that rather than assuming. Long runs reproduced because both of their runs happened to
+land on the same residency (0.84/tok, zero fetches); a short run starts decoding while the prompt's pool
+borrow is still being refilled, so its residency is a coin toss.
 
 **`MAYA_GLM_SPEC_SAMPLE=0` is not free speed.** On this workload it measures 20.54 against 20.28
 (`SPEC_SAMPLE=1`) because the cycle's distribution is so peaked that sampling and argmax agree, and it
