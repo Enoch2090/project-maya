@@ -71,8 +71,14 @@ md5 instead.
 - **`--prefill 6144` and `--prefill 5120` produce different token streams** (different FP16 tiling, so
   different rounding, so occasionally a different token at temperature 0). A changed md5 across chunk
   sizes is expected, not a bug. Compare like with like.
-- **`--layer-split` cannot help decode.** The tail group being heavier does not move the wall, because
-  the round-trip cost h exceeds the imbalance. It is a prefill knob.
+- **`--layer-split`: keep every card that owns an expert pool at eleven MoE layers or fewer.** Twelve
+  MoE layers on one card doubles that card per-layer cost (2.0 -> 3.7 ms) and takes **29% off decode
+  and 25% off prefill**, with `vram_hit 100%` and no paging - so the reflex of checking residency finds
+  nothing. The delivered `12,23,34` is already on the right side (9 / 11 / 11 / 11 MoE; CUDA0 three
+  dense layers do not count). Rearranging the same layers does not move the wall otherwise - the
+  invariant is `wall = (sum BUSY + h) / 2` - but tripping this cliff changes sum BUSY itself. The
+  trigger may be the layer count or the pool crossing ~44 GB; not separated. **`auto` is not tuned for
+  this machine:** it resolves to `12,24,36` here and costs 29% of decode against the delivered split.
 - **PROF's stage ledger is not free, and `MAYA_GLM_R63_STAGE=1` much less so** (28.49 against 24.88 ms
   for the same configuration). And a MUSA event pair carries about 80 µs; wrapping nine launches in one
   invents ~11 µs a launch.

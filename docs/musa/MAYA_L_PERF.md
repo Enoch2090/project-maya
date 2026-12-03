@@ -568,6 +568,26 @@ lookup elsewhere.
 sampling is not on" is false here. Acceptance matches because the output distribution is peaked, not
 because the sampler is off — the token stream is 98.6% different from greedy, which is the real check.
 
+### --layer-split: twelve MoE layers on one card is a cliff
+
+Two claims in the first version of this page were wrong. The delivered 12,23,34 **is** the best split, but not because the split only affects prefill:
+
+| split | prefill | decode (8K out) |
+|---|---:|---:|
+| **12,23,34** (9/11/11/11 MoE) | **897.1** | **20.54** |
+| auto -> 12,24,36 (9/**12**/**12**/9) | 674.8 (-24.8%) | **14.50 (-29.4%)** |
+| 12,23,35 (9/11/**12**/10) | 686.6 | 14.69 |
+
+**The cost is not the split and not the imbalance: twelve MoE layers on one card doubles that card per-layer cost, 2.0 -> 3.7 ms.** CUDA0 and CUDA3 get lighter in the bad splits. The locating arm (12,23,35, twelfth layer on CUDA2 instead of CUDA1) shows the same doubling in the same shape, so **the trigger is the layer count, not the card position**.
+
+It is not residency: those arms report vram_hit 100.00%, ram_fetch 0.00, cpu lane 0, promotions 0, and the twelve-layer card has *more* pool slots (3840 against 3542), the log saying `complete: every expert, 3 spares and 29 lendable slots a layer`. **Only the pool size (41.3 -> 44.8 GB) and free VRAM (5.5 -> 1.9 GB) move with it**, so count-versus-pool is not separated here. For anyone re-arranging the split the usable form is the same: **keep every card that owns an expert pool at eleven MoE layers or fewer** (CUDA0 three dense layers do not count).
+
+`wall = (sum BUSY + h)/2` survives: base 91.62/2 + 2.9 = 48.8 against 48.77 measured; auto 132.07/2 + 5.3 = 71.3 against 71.29. What the earlier text got wrong was calling sum BUSY invariant. **Re-arranging the same 45 layers does not change sum BUSY - unless it trips this cliff.**
+
+**And auto is not tuned for decode here**: it resolves to 12,24,36 and costs 29% of decode and 25% of prefill against the delivered split.
+
+**Prefill slows on the bad splits too, but by 20-44% rather than a clean doubling, and the mechanism differs.** In 12,23,35 CUDA3 loses a layer yet its per-chunk wall rises 24%, with its RAM tier shrinking 5.03 GB / 432 slots to 0.59 GB / 48 slots and the window 3.4 -> 2.4 MB at the same time. Recorded as also slower, mechanism not separated, not as the same rule.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move
