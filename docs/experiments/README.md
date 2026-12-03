@@ -15,5 +15,6 @@ in English. Back to the [documentation index](../README.md).
 | [dense-moe-controlled.md](dense-moe-controlled.md) | a same-shape dense vs MoE gate/up comparison |
 | [q6-dense-dispatch.md](q6-dense-dispatch.md) | Q6's experts through the dense device path |
 | [q6-full.md](q6-full.md) / [q6-full-ab.md](q6-full-ab.md) | Q6 (275 GB, UD-Q6_K_XL) on four cards: the A/B and the real numbers |
+| [`sampled-load.md`](sampled-load.md) | sampled decode by answer length: the 32K-prompt arms at T=0.7 / T=1.0, the widest-sampler arm, and why a fixed seed only reproduces when expert residency matches |
 
 The programmes these notes ran live in [`tools/experiments/`](../../tools/experiments/).
