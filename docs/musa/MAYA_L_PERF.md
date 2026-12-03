@@ -442,6 +442,64 @@ per layer: `350` shrank CUDA0's pool from 33.68 GB / 328 slots to **4.21 GB / 41
 the chunk from 5120 to 2560 (13 chunks), and the watchdog stopped the run at the 55th token. There is no
 value above auto to try.
 
+## The decode number depends on the repeat period, and that is the whole story
+
+A 32K prompt of this benchmark collapses the model's greedy output into a **3-token cycle** — 32768
+tokens, 3 distinct ids, `t[i] == t[i-3]` throughout. The spec draft tracks two of the three positions
+perfectly and misses the third, because the MTP head has a near-tie there (`131973` against `92716`)
+that drifts with absolute position. The result is a sudden floor at **66.7% acceptance** (exactly 2 of
+3) from about 7K tokens on, and decode falls from 20.55 to **15.9 tok/s**:
+
+| output position | acceptance | decode |
+|---|---:|---:|
+| 0–4032 | **100.00%** | 20.55 tok/s |
+| 4032–6144 | 99.4 → 91.4% | 20.42 → 19.03 |
+| 6144–7168 | 78.3 → 67.8% | 17.25 → 15.93 |
+| 7168–32768 | **66.6–67.4% floor** | 15.4–16.0 |
+| whole 32K | 73.5% | 16.51 |
+
+**It is not a cost of long context.** A prompt whose output collapses into a **103-token cycle** instead
+(29 distinct ids, period 103) keeps acceptance at **99.7%** and decode at **20.51 through all 32K** —
+flat, 20.62 / 20.57 / 20.46 / 20.42 by 8K window. Greedy output of this quantised model always
+collapses into a cycle; the difference is only the period, and the draft can track a long period but not
+the 3-cycle's near-tie.
+
+**So 20.5 is the decode ceiling when the draft can track, and 16.5 was a property of the 3-cycle.**
+
+### `MAYA_GLM_NGRAM_DRAFT=1`: a third draft source (decode +23.7% on the 3-cycle, zero elsewhere)
+
+An n-gram draft book proposes from the output's own history and competes with the MTP draft; the engine
+only takes an n-gram draft when it scores better. On the 3-cycle it supplies the position the MTP head
+keeps missing:
+
+| scenario | period | decode, ngram off | decode, ngram on |
+|---|---:|---:|---:|
+| 3-cycle, 32K out | 3 | 16.54 | **20.46 (+23.7%)** |
+| 103-cycle, 32K out | 103 | **20.51** | 20.51 (neutral) |
+| 3-cycle, 8K out | 3 | 19.00 | 20.54 (+8.1%) |
+| 103-cycle, 8K out | 103 | 20.55 | 20.54 (neutral) |
+
+On the 103-cycle it is pure overhead-without-cost: `declined 8144` of 8146 candidates, 8 drafts issued,
+and prefill and VRAM unchanged. **It is not an acceptance-rate optimisation — it is a draft source for
+repeated content.** On real text the selector declines it, so the cost is a hash lookup.
+
+**Two traps in the numbers, both of which will mislead anyone reading a log:**
+
+1. **There are two different "acceptance rates", 26 points apart, in the same log.**
+   `STAT` lines report `draft_acc / draft_off` — the actual pipeline drafts, n-gram included (99.98% on
+   the ngram arm). `glm spec acceptance (this load)` reports **MTP drafts only** (`glm_ngram_draft.hpp`
+   says an n-gram draft is never counted), so the same run reads 73.6%. Taking the second as "the engine
+   is stuck at 73.6%" is wrong; taking the first as "MTP is at 99.98%" is also wrong.
+2. **Both scenarios are greedy loops, not human text.** A sampled request (`temperature > 0` with
+   `MAYA_GLM_SPEC_SAMPLE=1`) has higher output entropy and its acceptance will sit below 99.4%.
+   **The greedy numbers are what is measured here; the sampled case is not measured.**
+
+**Two more measurement traps from this round**: the loop guard (`MAYA_GLM_LOOP_ANSWER`, default window
+1024) sees a 3-cycle and ends the run at 2742 tokens with `finish=length` — long-output runs must set
+`MAYA_GLM_LOOP_ANSWER=1000000 MAYA_GLM_LOOP_THINK=1000000`. And `--serve` stops on GLM's EOG ids
+(154820/154827/154829), so a long run wants `--eos-ids 0`; the greedy spec path also ignores
+`logit_bias`, so banning 154827 does not stop it being generated.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move

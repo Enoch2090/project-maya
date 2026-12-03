@@ -11,7 +11,17 @@ distinct ids**, which collapses the routing; `nat32k256` has **4337** distinct i
 | | benchmark (88 ids) | natural text (4337 ids) |
 |---|---:|---:|
 | **prefill** | **964.7 tok/s** (was 780.6, **+23.6%**) | **~887 tok/s** |
-| **decode**, free generation | **19.35 tok/s** (was 18.81, **+2.9%**) | **18.96 tok/s** |
+| **decode**, 32K output | **20.46 tok/s** with `MAYA_GLM_NGRAM_DRAFT=1` (16.54 without) | **20.51 tok/s** |
+
+**Decode depends on the repeat period of the output, not on its length.** Greedy output of this
+quantised model always collapses into a cycle; what matters is the period. A 3-token cycle puts the MTP
+head's near-tie on one of the three positions — acceptance floors at 66.7% and decode at 16.5. A
+103-token cycle is tracked completely — acceptance 99.7% and decode 20.5, flat across all 32K.
+`MAYA_GLM_NGRAM_DRAFT=1` supplies the position the MTP head misses on the short cycle (**+23.7%**) and is
+declined by its own selector on the long one (neutral, 8144 of 8146 candidates declined).
+
+**Both are greedy loops, not chat workloads.** Sampled requests have higher output entropy and lower
+acceptance; that case is not measured.
 
 **Read decode carefully.** The campaign's ABBA arms used `MAYA_GLM_SPEC_FOLLOW`, which forces the draft
 down the same continuation and lifts acceptance from 93.7% to 98.8%; that harness reads **20.27**.
@@ -38,6 +48,7 @@ Every one is bit identical — the token md5 does not move on any of the three b
 | `MAYA_GLM_SPEC_BOUNDARY_N=8` | decode +0.5% | the spec boundary runs every 8 positions |
 | `MAYA_GLM_KDA_PREP_FAST=1` | decode +0.235% | `head_dim` as a compile-time 128, loops unrolled |
 | `MAYA_GLM_MV_SHAPE=2,1,4,-1` | decode +0.22% | four waves a block, not the APU's eight |
+| `MAYA_GLM_NGRAM_DRAFT=1` | decode **+23.7%** on a 3-token cycle, neutral otherwise | a third draft source that proposes from the output's own history; the engine takes it only when it beats the MTP draft |
 
 ## What the costs are, and where they stop
 

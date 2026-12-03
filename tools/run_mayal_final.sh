@@ -9,7 +9,7 @@
 # into one number. Every one is bit identical (the token md5 is unchanged on 16K, 32K and the
 # delivered arm).
 #
-#   decode  18.81 -> 20.31 (+8.0%)
+#   decode  18.81 -> 20.5 (+9%): 32K output, on a long-period cycle
 #     MAYA_GLM_HC_SPLIT=1         hc3's 32-block spin barrier split into two kernels     +3.88%
 #     MAYA_GLM_Q6_MERGED=1        Q6_K GEMV: one 32-bit load, not two 16-bit halves      +2.53%
 #     MAYA_GLM_KDA_PREP_FAST=1    kda_prep: head_dim as a compile-time 128, loops unrolled +0.235%
@@ -52,6 +52,9 @@ export MAYA_GLM_Q6_MERGED=1
 export MAYA_GLM_KDA_PREP_FAST=1
 # decode: four waves a block for the dense GEMVs (re-swept on MUSA; 8 came from an APU sweep)
 export MAYA_GLM_MV_SHAPE=2,1,4,-1
+# decode +23.7% on repeating output, neutral on text: a third draft source from the
+# output's own history; the selector declines it when the MTP draft is better
+export MAYA_GLM_NGRAM_DRAFT=1
 # prefill +0.63%: a 2048-row staging cap puts the >512-row experts on the merged
 # GEMM path instead of the single-expert one (2048 is the sweep's peak; 4096 collapses)
 export MAYA_GLM_PREFILL_ROW_CAP=2048
