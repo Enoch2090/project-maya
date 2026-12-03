@@ -8,6 +8,26 @@ campaign is about the pipeline over them, not about the kernels alone.
 **The engine default** is `--layer-split auto`; the delivered configuration below is what the
 campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_PROF`.
 
+**The decode number depends on what the draft is allowed to see, and the headline one is not the
+delivery's.** Three measurements on the same 32K prompt and the same 256 output tokens:
+
+| how | draft acceptance | decode |
+|---|---:|---:|
+| free generation | 93.7% | **19.35 tok/s** |
+| `MAYA_GLM_SPEC_FOLLOW=r10/follow256.txt` (the draft is forced down the same continuation) | 98.8% | **20.23 tok/s** |
+| free generation, natural text (`nat32k256`) | 91.7% | **18.96 tok/s** |
+
+**20.27 is the `SPEC_FOLLOW` figure** — the campaign's ABBA arms all used it so that the two arms draft
+identically (its md5 `c7c863e7` matches the ABBA runs). It is an internally consistent comparison
+harness, **not what a delivery sees**: free generation on the same prompt is 19.35, and natural text is
+18.96.
+
+**So the decode gain should be read against the same harness it was measured in.** The starting point
+(18.81) and every arm in between were free-generation or `SPEC_FOLLOW` depending on the round, so the
++7.8% figure is a campaign-internal comparison; a real workload should expect about **19.0–19.4 tok/s
+free generation** on this prompt and **18.96** on natural text. **The prefill numbers are unaffected** —
+prefill does not involve the draft.
+
 **Two measurement lengths, and they agree.** Most of the ABBA work ran on a 32K prompt with 256
 output tokens, because a full 32K output takes half an hour and eight ABBA arms would take four. The
 final configuration was then run at 32K in and **32K out** to check that the short length had not
