@@ -384,6 +384,19 @@ weights stay in L2.
 **`ROW_CAP` survives the change of prompt**: +0.62% on the repetitive prompt, +0.54% on the natural
 one. It is a real 0.5–0.6%, not an artefact of the benchmark.
 
+**Decode is affected the same way.** Same configuration, 32K prompt, 256 out:
+
+| prompt | distinct ids | prefill | decode |
+|---|---:|---:|---:|
+| `in_real32k_256out` | 88 | 964.2 | **20.41** |
+| `nat32k256` | 4337 | 887.0 | **18.96** |
+
+7.1% lower, the same cause — the collapsed routing keeps the hot experts' weights in L2 and the
+natural prompt does not. **So the two headline numbers are the favourable-case pair.** A workload of
+natural text should expect roughly **887 tok/s prefill and 19.0 tok/s decode** on these four cards,
+and the campaign's gains are measured against the same benchmark throughout, so the *ratios* are
+unaffected — only the absolute level is.
+
 **Read the table at the top of this page accordingly**: those are the numbers at the benchmark, and
 every ABBA in this campaign was run on it, so the comparisons are all like-for-like — but a workload
 with natural text should expect the prefill side to sit near 880–900 rather than 964.
