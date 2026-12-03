@@ -88,5 +88,23 @@ The GPU is shared. `GPU_LEASE` in the working directory is a mutex: write your n
 cards, put it back when done. Run `pgrep -af "maya|probe"` before and after a measurement. If a probe
 crashes, `rm -f core_*.mudmp`. Never `pkill` a process you did not start.
 
+**After something goes wrong, wait for the VRAM before starting the next run.** An engine stopped by its
+own watchdog (`no progress for N s`, exit 3) can leave its allocations behind with no process holding
+them: `/proc/*/maps` shows nothing mapped, `mthreads-gmi` lists no process, and yet the cards read 45 GB
+in use. Starting another run on top of that ends in `pack: out of memory` at startup, and the engine
+will have already shrunk the chunk to fit the phantom pressure — which reads as if the configuration
+were the problem. Check `mthreads-gmi` for four idle cards before any run that follows a crash.
+
+**`mthreads-gmi -r` is not a recovery tool on this machine.** `-r 0` reports success for all four cards
+and frees nothing; `-r 2` deadlocks in `futex_wait_queue_me` and leaves a defunct process (there was a
+23-hour-old one already). Killing a stuck reset only adds a zombie. A driver-side orphan allocation of
+this kind needs an instance restart; sysfs PCI reset is not writable inside the container and
+`reboot`/`kill -9 1` are refused by the kernel.
+
+**`--expert-cache N` counts experts per card, not per layer.** `auto` sizes the pool to fit every expert
+plus a small lendable tail and stops — it does not fill the card. An explicit `N` can only be smaller:
+`350` shrank CUDA0's pool from 33.68 GB / 328 slots to 4.21 GB / 41 slots, the engine cut the prefill
+chunk from 5120 to 2560, and the watchdog stopped the run. **There is no value above `auto` to try.**
+
 **Do not `git commit` without being asked to**, and never push: work is reviewed locally first.
 `docs/` and `tools/` belong to whoever is documenting; do not reformat them as a side effect.
