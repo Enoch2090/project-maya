@@ -332,6 +332,38 @@ ids** — which is what collapses the routing and creates the heavy tail. Every 
 was measured on that prompt, so the tail and this win are real *for that benchmark*; a prompt with
 natural text would have a smaller tail and a smaller gain.
 
+### The last gap in α was a denominator mistake twice over
+
+`res_gemm_gu+dn` looked like it ran at **43 TFLOP/s against a probe's 66** — 140 ms a chunk, 4% of the
+chunk wall, the last thing left in α. It is neither a gap nor 140 ms.
+
+**The two shapes differ, and the denominator is a useful-FLOP rate.** The probe's 66.3 TFLOP/s is
+288 experts at **227 rows** — 89% of a 256-row panel. The delivered chunk has 131.6 rows an expert,
+**49% of a panel**. Rebuilt the same `mublasGemmStridedBatchedEx` call (the R29 source no longer exists,
+only its numbers in `RALPH_STATE.md`): **a panel costs 115.24 µs at M=131 and 117.00 µs at M=227** — 1.5%
+apart. **Rows inside a panel are free.** The engine pays **108.5–117.0 µs a panel**, the probe
+115.2–117.0: **93–100%, the engine is the cheaper one.** Nothing is slow; each panel just holds 124.5
+useful rows instead of 227. `66.3 × 124.5/227 = 36.4`, measured **36.0** — 99%.
+
+**And the 43 was itself 28% too high**: its 17.15 TFLOP counted 37,888 rows while the interval it was
+divided by (`res_gemm_gu+dn`, 397.6 ms) covers only 29,497 — the 8,391 rows of >512-row experts are in
+`res_bigexp`. Corrected: **33.6** at cap 512, **36.0** at the delivered cap 2048.
+
+The same correction kills a cross-check that had pointed the other way: "T=8192 reaches 71.3 TFLOP/s,
+above the probe" counted every row into an interval covering part of them, and at T=8192 the useful
+rows a panel holds are 159, not 227.
+
+**So α has no 140 ms left.** α ≈ 1.00 s/card/chunk is the floor of a 256-row-panel design: 288 experts,
+one panel each, 131 useful rows inside it. Filling it needs a bigger chunk (T=8192 reaches 227 rows but
+the panels climb to 387 and the run is 888.9 against 964.6 tok/s) or packing other experts' rows into
+the same panel (the MMQ fusion measured −10.3%).
+
+**`res_deq`'s "105%" was the milder version of the same mistake** and is also resolved: the real byte
+count is 130.4 GB a chunk (not 152), giving 223.6 GB/s; the format-matched ceiling — two thirds IQ3_S at
+222.9, the rest IQ4_XS at 326.6 and Q5_K at 160.5, weighted by byte — is 223.2. **100.2%.** The
+earlier 105% compared a mixed-format workload against a single-format probe, and IQ4_XS is the faster
+format. **`res_deq` is at its ceiling, with no denominator problem.**
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move
