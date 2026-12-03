@@ -588,6 +588,23 @@ It is not residency: those arms report vram_hit 100.00%, ram_fetch 0.00, cpu lan
 
 **Prefill slows on the bad splits too, but by 20-44% rather than a clean doubling, and the mechanism differs.** In 12,23,35 CUDA3 loses a layer yet its per-chunk wall rises 24%, with its RAM tier shrinking 5.03 GB / 432 slots to 0.59 GB / 48 slots and the window 3.4 -> 2.4 MB at the same time. Recorded as also slower, mechanism not separated, not as the same rule.
 
+## The configuration layer is exhausted too
+
+Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:
+
+| knob | result | verdict |
+|---|---|---|
+| `--kv-streaming on` vs `off` | decode **20.38 against 20.51** (−0.63%), prefill −0.2%; 31 more slots bought nothing | keep `off` |
+| `--prefill` 5504 arm against the delivered 4736 arm | **+0.51%** prefill, stable (ABBA over 8 arms, groups fully separated) but under the 2% bar | keep 4736; the arm is **903.4** on natural text if the bar ever moves |
+| `--layer-split` re-sweep | delivered `12,23,34` still best; `auto` and every variant are 20–29% worse | unchanged |
+| prompt length (2K–32K) | short prompts are **not** faster; fill/drain is **77.2 / 76.6 / 62.5 / 45.2 / 33.5%** against a `(n+3)/n` prediction of 75 / 75 / 60 / 42.9 / 30 | expected flow-shop behaviour, not a knob |
+
+**Three facts from the sweep worth keeping:**
+
+1. **Prefill does not depend on output length.** The same configuration measures 898.4 / 897.8 / 896.6 at 256 / 8K / 32K output — within 0.1%. Any prefill number can be measured with a short run.
+2. **Natural-text run-to-run scatter is 0.1–0.4%**, against 0.04–0.1% on the repetitive synthetic prompt. **A 0.5% claim needs multiple arms on natural text**, which is why the 5504 arm above is reported with eight.
+3. **Steady per-chunk walls** for the four real chunk sizes: 4096 → 3257 ms, 4736 → 3503, 5504 → 3882, 8192 → 5245. Together with `α = 1.00 s/chunk` and `β = 0.520 ms/token` these give T* = 4577, consistent with the measured optimum landing in the 5504 arm.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move
