@@ -8,10 +8,18 @@ campaign is about the pipeline over them, not about the kernels alone.
 **The engine default** is `--layer-split auto`; the delivered configuration below is what the
 campaign settled on. Every number is a `DONE` line from a run with no `MAYA_GLM_PROF`.
 
+**Two measurement lengths, and they agree.** Most of the ABBA work ran on a 32K prompt with 256
+output tokens, because a full 32K output takes half an hour and eight ABBA arms would take four. The
+final configuration was then run at 32K in and **32K out** to check that the short length had not
+flattered it: **prefill 959.0 against 958.8, decode 20.27 against 20.31** — a 0.02% and 0.2%
+difference, smaller than the smallest change in this campaign (+0.22%). The short length is a fair
+stand-in for the delivered one here; it would not be if VRAM were tight, which is why the long run
+also reports `vram hit 99.86%` and `ram fetches 0.00/tok`.
+
 | | delivered configuration | engine default |
 |---|---|---|
-| **decode**, 32K context + 32K output, one stream | **20.31 tok/s** (49.2 ms/token) | 18.81 tok/s |
-| **prefill**, 32K prompt | **960 tok/s** (34.1 s) | 780.6 tok/s |
+| **decode**, 32K context + 32K output, one stream | **20.27 tok/s** (49.3 ms/token) | 18.81 tok/s |
+| **prefill**, 32K prompt | **964.7 tok/s** (33.96 s) | 780.6 tok/s |
 | start to `READY` | ~40 s | |
 
 ```bash
@@ -24,12 +32,13 @@ MAYA_GLM_PREFILL_BAND_PACK=1
 MAYA_GLM_Q6_MERGED=1
 MAYA_GLM_KDA_PREP_FAST=1
 MAYA_GLM_MV_SHAPE=2,1,4,-1
+MAYA_GLM_PREFILL_ROW_CAP=2048
 ```
 
 `tools/run_mayal_final.sh` is the launcher that was measured. Two independent runs of it agree
 to 0.02% on prefill.
 
-## The eight changes that paid
+## The nine changes that paid
 
 Each is a separate effect; they do not add up into one number.
 
@@ -288,6 +297,40 @@ profiled wall.
 wall, because h (5.9) exceeds it — so **`--layer-split` cannot help decode**, only prefill. And the
 account reconciles with HC_SPLIT: that round took ΣBUSY down 7.28 and the wall down 3.74 = 7.28/2,
 with h barely moving (6.11 → 5.90) — a pure device-side win, as claimed.
+
+### 9. `MAYA_GLM_PREFILL_ROW_CAP=2048`: the big experts join the merged path (prefill +0.63%)
+
+The merged expert GEMM takes experts of 1 to 512 rows; anything over 512 fell out of the batch and ran
+the single-expert product instead. With the Maya-L routing's heavy tail that is not rare: a 32K prompt
+sends **491 / 591 / 1048** experts past 512 rows at 4096 / 4736 / 8192 tokens a chunk (61 / 84 / 262 a
+chunk), and each costs a constant 1.45–1.53 ms. This was the unexplained tail in `moe_resident` — once
+a mark was put on it the residual fell from 88–398 ms to 0.1 ms a chunk and the account closed exactly.
+
+The cap was a compile-time 512; it is now `MAYA_GLM_PREFILL_ROW_CAP`. The sweep has a peak, not a
+monotone curve:
+
+| cap | staging | prefill | against 512 |
+|---:|---:|---:|---:|
+| 512 (default) | 1.15 GB | 958.4 tok/s | — |
+| 1024 | 1.51 GB | −0.38% | |
+| **2048** | **2.23 GB** | **964.6** | **+0.63%** |
+| 4096 | 3.67 GB | **+39.8%** | |
+
+At 4096 the 2049–4096 row band admits only 1–3 experts a call, so each call pays full padding, and
+3.67 GB presses on the prefill borrow. **2048 is the peak.**
+
+| | |
+|---|---|
+| ABBA, 4 pairs 8 arms, no PROF | **958.4 → 964.6 tok/s (+0.63% prefill)**, arms fully separated (A's fastest 34179.9 ms > B's slowest 33979.9) |
+| what did not move | decode 51.74 → 51.66 ms/token; `vram hit` unchanged at 99.69–99.77% |
+| bit identity | all eight arms give `297f8d5a` |
+
+**Two limits on this number, and they matter.** First, it is a **prefill** result: as a fraction of a
+full 32K-in / 32K-out run (about 1650 s) 215 ms is **+0.013%**, so it must not be quoted as an end-to-end
+gain. Second, the benchmark prompt is highly repetitive — 32768 tokens with only **88 distinct token
+ids** — which is what collapses the routing and creates the heavy tail. Every number in this campaign
+was measured on that prompt, so the tail and this win are real *for that benchmark*; a prompt with
+natural text would have a smaller tail and a smaller gain.
 
 ## What was tried and did not work — and the one pattern behind it
 

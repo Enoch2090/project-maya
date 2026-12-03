@@ -988,6 +988,7 @@ struct Glm5Model::PrefillState {
     // stats
     double ms = 0, ms_plan = 0, ms_disk = 0;
     int64_t tokens = 0, chunks = 0;
+    uint64_t big_experts = 0;   // expert-runs the batch staging could not hold (rows > kRowCap)
     // MAYA_GLM_PREFILL_PROF=1: events between the phases of every layer, summed per phase (debug)
     bool prof = false;
     std::vector<cudaEvent_t> pev;
@@ -2215,6 +2216,9 @@ void Glm5Model::prefill_destroy() {
         std::fprintf(stderr, "glm prefill prof CUDA%d (%lld tokens, %.0f ms of stream time; waits on disk %.0f ms, plan %.0f "
                              "ms host; disk experts used %llu, read %llu):\n", dev_, (long long) S->tokens, tot, S->ms_disk,
                      S->ms_plan, (unsigned long long) S->staged_disk, (unsigned long long) S->disk_issued);
+        if (S->big_experts > 0)
+            std::fprintf(stderr, "glm prefill: CUDA%d %llu expert-runs above the batch row cap (%.0f a chunk)\n", dev_,
+                         (unsigned long long) S->big_experts, (double) S->big_experts / (double) std::max<int64_t>(1, S->chunks));
         std::vector<std::pair<double, std::string>> v;
         for (auto& kv : S->pacc) v.push_back({kv.second, kv.first});
         std::sort(v.rbegin(), v.rend());
@@ -4284,7 +4288,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             const char* v = getenv("MAYA_GLM_PREFILL_BATCH");
             return v == nullptr || v[0] == 0 || std::atoi(v) != 0;
         }();
-        constexpr int kB = 4, kRowCap = 512;
+        constexpr int kB = 4;
+        // MAYA_GLM_PREFILL_ROW_CAP: the rows one expert may hold in the merged batch's padded staging.  An expert
+        // above it takes the single-expert product instead (run_blas_q_reuse), and the band order sorts those last.
+        // 512 is the value every delivery number was measured with; the knob exists for the row-cap diagnosis.
+        static const int kRowCap = [] {
+            const char* v = getenv("MAYA_GLM_PREFILL_ROW_CAP");
+            const int n = v ? std::atoi(v) : 0;
+            return n >= 256 ? n : 512;
+        }();
         // The batch cap the flush loop below uses: MAYA_GLM_PREFILL_BATCH_N (1..32), else kB.  The staging buffers
         // are sized by THIS, not by kB - a cap larger than the allocation dequantized past its end (BATCH_N=16 hung
         // the card at layer 3 until the serve watchdog stopped the engine).
@@ -4696,6 +4708,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 } else if (rows > kRowCap) {   // too many rows for the padded staging: the single-expert product
                     flush_batch();
                     run_blas_q_reuse(wbase + (size_t) (perm != nullptr ? perm[i] : i) * stride, hb[i], rows, r0, nullptr);
+                    ++S->big_experts;
+                    if (S->prof) S->mark("res_bigexp", s);
                     ++i;
                 } else if (perm != nullptr) {   // (band_pack: the empty slots sit last; rows 0 is the only case)
                     flush_batch();
@@ -4710,6 +4724,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 }
             }
             flush_batch();
+            if (S->prof) S->mark("res_run_end", s);
         };
         const auto run_set_x3 = [&](const uint8_t* wbase, int n_exp, size_t stride, const int* d_bounds, const int* hb,
                                     int r0) { x3_run_set(x3l, wbase, n_exp, stride, d_bounds, hb, r0); };
@@ -4807,6 +4822,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             std::fprintf(stderr, "glm prefill light check layer %d: %d experts, %d rows, rel L2 %.3e, worst row %.3e\n", il,
                          n_light, nl_rows, std::sqrt(num / std::max(1e-30, den)), worst);
         }
+        if (S->prof) S->mark("res_run_begin", s);
         run_any(P.base, P.n_main, P.stride, M.bounds + b_res, S->h_bounds + b_res, 0, rperm_p);
         (void) max_res;
         S->rows_resident += (uint64_t) rows_res;

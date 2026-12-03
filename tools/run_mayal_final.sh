@@ -21,6 +21,7 @@
 #     MAYA_GLM_PREFILL_BAND_PACK=1 one GEMM call carries 14 row panels, not 2.4           +6.99%
 #     --layer-split 12,23,34      the four-card prefill chain is more even               +5.9%
 #     --prefill 5120              a smaller chunk, a thinner fill (the optimum moved)    +4.49%
+#     MAYA_GLM_PREFILL_ROW_CAP=2048  2048-row staging cap, >512-row experts join the merged path +0.63%
 #
 # Usage:
 #   tools/run_mayal_final.sh < prompt.txt
@@ -51,6 +52,9 @@ export MAYA_GLM_Q6_MERGED=1
 export MAYA_GLM_KDA_PREP_FAST=1
 # decode: four waves a block for the dense GEMVs (re-swept on MUSA; 8 came from an APU sweep)
 export MAYA_GLM_MV_SHAPE=2,1,4,-1
+# prefill +0.63%: a 2048-row staging cap puts the >512-row experts on the merged
+# GEMM path instead of the single-expert one (2048 is the sweep's peak; 4096 collapses)
+export MAYA_GLM_PREFILL_ROW_CAP=2048
 
 exec "$root/build-musa/maya" --serve \
   --glm-pack "${MAYA_L_PACK:-/root/autodl-tmp/models/Maya-L/pack}" \
