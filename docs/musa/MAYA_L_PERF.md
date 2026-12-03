@@ -401,6 +401,27 @@ unaffected — only the absolute level is.
 every ABBA in this campaign was run on it, so the comparisons are all like-for-like — but a workload
 with natural text should expect the prefill side to sit near 880–900 rather than 964.
 
+### Two settings that look like knobs and are not
+
+**`--prefill N` does not run chunks of N.** The engine aligns the chunk to
+`ceil(n / ceil(n/N))` and rounds up to 64, so for a 32768-token prompt only four distinct chunk sizes
+exist: 4096 (8 chunks), **4736** (7), **5504** (6), 8192 (4). Asking for 5120 gives 4736; asking for
+6144 gives 5504. So there are four chunk sizes to choose between, not five — and the delivered 5120 is
+the 4736 arm.
+
+**`--max-context` cannot be lowered for a speed win.** 131072 → 65536 → 40960 leaves prefill and decode
+inside 0.1% while `expert_slots` *falls* (13492 → 13421 → 13381), and CUDA3's chunk walls stay
+3384–3388 ms. The reason is what `--expert-cache auto` means: it sizes the pool to **fit every expert
+plus a small lendable tail**, not to fill the card. At 131072 each card still had about 9 GB unused. The
+0.29–0.39 GB of KV that a smaller context frees becomes no slots at all. 32768 does not fit a 32K prompt
+plus 256 out (the base prompt emits one token, the natural one errors), so 40960 is the floor and it buys
+nothing. **The delivered 131072 stays.**
+
+**`--expert-cache`'s explicit values are all smaller than auto.** Its `N` counts experts per *card*, not
+per layer: `350` shrank CUDA0's pool from 33.68 GB / 328 slots to **4.21 GB / 41 slots**, the engine cut
+the chunk from 5120 to 2560 (13 chunks), and the watchdog stopped the run at the 55th token. There is no
+value above auto to try.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move
