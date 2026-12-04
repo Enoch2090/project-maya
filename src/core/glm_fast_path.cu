@@ -6807,6 +6807,21 @@ static void fast_dump(cudaStream_t s, const std::string& name, const float* dev,
     }
 }
 
+// MAYA_GLM_MV_PERSTAGE: give a stage's jobs its own dense-GEMV launch shape (MvJob::sh_*, default off: every job keeps
+// the process-wide MAYA_GLM_MV_SHAPE / mv_config one and the calls below are byte for byte the old ones).  One mv() call
+// is one stage's batch, so all of its jobs carry the same values.  lds: 1 auto, 2 off, 3 on.
+namespace {
+void mv_stage_shape(gf::MvJob* j, int n, const char* stage, int r, int u, int wpb, int lds) {
+    if (!gf::mv_perstage(stage)) return;
+    for (int i = 0; i < n; ++i) {
+        j[i].sh_r = (int8_t) r;
+        j[i].sh_u = (int8_t) u;
+        j[i].sh_wpb = (int8_t) wpb;
+        j[i].sh_lds = (int8_t) lds;
+    }
+}
+}  // namespace
+
 // ---------------------------------------------------------------- the forward
 // ---- one DSA (MLA + indexer) mixer: F->x / F->xq -> F->mixer at position p (the trunk's DSA layers and the NextN block)
 bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
@@ -6823,6 +6838,7 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
     j[2] = {Ly.idx_k, nullptr, F->x, F->ik_raw, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.idx_key};
     j[3] = {Ly.idx_gate, nullptr, F->x, F->ig_raw, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.idx_key};
     j[4] = {Ly.idx_proj, nullptr, F->x, F->iw, nullptr, prescale, gf::kTypeBF16, g.n_embd, g.idx_heads};
+    mv_stage_shape(j, 5, "dsa_proj", 1, 2, 8, 1);
     if (!gf::mv(j, 5, s)) { err = "glm fast: dsa projections"; return false; }
     if (F->prof_on) F->mark("dsa_proj_mv");
     // the latent cache - with KV streaming the layer's VRAM slots, the whole cache being the host copy
@@ -6863,6 +6879,7 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
                             g.idx_heads * g.idx_key}
                 : gf::MvJob{Ly.idx_q_b, nullptr, F->qr, F->iq, nullptr, 1.0f, gf::kTypeBF16, g.q_lora,
                             g.idx_heads * g.idx_key};
+    mv_stage_shape(j2, all ? 1 : 2, "dsa_q", 4, 1, 4, 2);
     if (!gf::mv(j2, all ? 1 : 2, s)) { err = "glm fast: dsa q"; return false; }
     if (F->prof_on) F->mark("dsa_q_mv");
     if (dumps) {
@@ -6889,6 +6906,7 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
             F->prof_on ? &mla_marks : nullptr, true);
     gf::MvJob o = {Ly.out.q, F->attn_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type,
                    g.n_head * g.v_head, g.n_embd};
+    mv_stage_shape(&o, 1, "dsa_out", 2, 1, 4, 1);
     if (!gf::mv(&o, 1, s)) { err = "glm fast: dsa output"; return false; }
     if (F->prof_on) F->mark("dsa_out_mv");
     return true;
@@ -6958,6 +6976,7 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         ah_bias[d] = La.router_bias;
         ++n_ah;
     }
+    mv_stage_shape(j, nj, "router_shexp", 2, 1, 4, 1);
     if (!gf::mv(j, nj, s)) { err = "glm fast: router / shared expert"; return false; }
     if (F->prof_on) F->mark("router_shexp_mv");
     moe_defer_wait_ = !cpu_wait;
@@ -7286,6 +7305,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             j[3] = {Ly.f_a, nullptr, F->x, pfa, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.kda_head_dim};
             j[4] = {Ly.g_a, nullptr, F->x, pga, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.kda_head_dim};
             j[5] = {Ly.beta, nullptr, F->x, pbeta, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.n_head};
+            mv_stage_shape(j, 6, "kda_proj", 2, 1, 8, 1);
             if (!gf::mv(j, 6, s)) { err = "glm fast: kda projections"; return false; }
             if (F->prof_on) F->mark("kda_proj_mv");
             gf::KdaPrepArgs k;
@@ -7313,6 +7333,7 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                         Ly.ssm_norm, g.norm_eps, g.n_head, g.kda_head_dim, F->gated_q, s);
             if (F->prof_on) F->mark("kda_rec");
             gf::MvJob o = {Ly.out.q, F->gated_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type, DI, g.n_embd};
+            mv_stage_shape(&o, 1, "kda_out", 2, 1, 4, 1);
             if (!gf::mv(&o, 1, s)) { err = "glm fast: kda output"; return false; }
             if (F->prof_on) F->mark("kda_out_mv");
         } else {
@@ -7481,6 +7502,7 @@ bool Glm5Model::fast_token(int32_t token, std::string& err) {
     const WSlot& ow = tail->ws_map_.at("output.weight");
     gf::MvJob o = {ow.q, hxq, hx, lg, nullptr, 1.0f, ow.type, g.n_embd, g.n_vocab};
     if (ow.type == 0) o.w = ow.f32;
+    mv_stage_shape(&o, 1, "head", 2, 1, 4, 1);
     if (!gf::mv(&o, 1, FT->cs)) {
         err = "glm fast: output head (type " + std::to_string(ow.type) + ")";
         return false;
@@ -7660,6 +7682,7 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         n_rows = F->mtp_dv + F->mtp_dx;
         n_jobs = F->mtp_dx > 0 ? 2 : 1;
     }
+    mv_stage_shape(o, n_jobs, "mtp_head", 2, 1, 4, 1);
     if (!gf::mv(o, n_jobs, s)) {
         err = "glm mtp: the head";
         return false;
@@ -8380,6 +8403,7 @@ bool Glm5Model::spec_tail_head(FastState* F, int64_t p, float** lg_out, int** tk
         o.xq_cstride = (int64_t) (g.n_embd / 32) * 36;   // q8_1: 36 B a 32-value block
         o.y_cstride = g.n_vocab;
     }
+    mv_stage_shape(&o, 1, "head", 2, 1, 4, 1);
     if (!gf::mv(&o, 1, F->cs)) {
         err = what;
         return false;

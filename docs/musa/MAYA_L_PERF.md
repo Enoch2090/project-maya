@@ -755,6 +755,37 @@ enqueue head 5.92 | enqueue tail 1.68 | redo 0.31`, and per card `DEVICE token 1
 `gap before 23.59 ms`. **Each card computes 19 ms a token and waits 23.6 ms.** That is `h` in
 `wall = (ΣBUSY + h)/2`: the price of a two-deep pipeline, paid once a token, not a property of a kernel.
 
+### The eight decode arms that measured negative after the round-trip was identified
+
+Once the per-step ledger showed 19 ms of device work inside a 23.6 ms gap, the remaining candidates
+were the things that could shorten the gap or make the compute denser. **Every one of them lost.** All
+are bit identical to the delivered answer (the token md5 matches), which means none of them changed what
+is computed - only how long it took.
+
+| arm | what it changes | decode | against 19.65-19.67 |
+|---|---|---:|---:|
+| `MAYA_GLM_MV_SHAPE=2,1,2,-1` | dense GEMV 4 → 2 waves a block, 23% → 31% occupancy | 19.28 / 19.30 | −1.9% |
+| `MAYA_GLM_MV_SHAPE=2,1,1,-1` | one wave a block, same occupancy jump | 19.28 / 19.24 | −2.0% |
+| `MAYA_GLM_MV_SHAPE=1,1,2,-1` | R=2 → R=1 a warp (87 → 67 VGPR, 23% → 31%) | 19.28 / 19.26 | −2.0% |
+| `MAYA_GLM_GU_NW=16` | gate/up 1024 → 512 threads a block, two blocks an SM | 17.46 / 17.48 | **−11.2%** |
+| `MAYA_GLM_KDA_GRAPH=1` | capture and replay the KDA launches as a graph | 18.57 / 18.56 | **−5.5%** |
+| `MAYA_GLM_AHEAD=1` | prefetch the next layer's routing into the gap | 19.15 / 19.08 | −2.7% |
+| `MAYA_GLM_PREFETCH_N=1` | prefetch experts for the next token | 18.40 / 18.45 | **−6.4%** |
+| `MAYA_GLM_PREFETCH_N=2` | the same, two ahead | 18.39 / 18.40 | **−6.5%** |
+
+**The occupancy arms are the informative ones: raising a GEMV from 23% to 31% occupancy does nothing,
+and cutting the gate/up block in half costs 11%.** That is the opposite of a kernel starved of warps -
+more warps in flight cannot fill a gap that is waiting on the other card. **The money is in the round
+trip, and the round trip is depth 2.** Depth 3 would divide it by three (30.4 tok/s modelled) and needs
+six cards; on four there is nothing left to buy.
+
+**`moe_gate_up` at 97.7 GB/s is not the anomaly it looks like.** Against `head_mv`'s 314.7 GB/s on the
+same card it looks like a third of the throughput, but the two do different work: IQ3_S costs one
+codebook lookup and a `dp4a` chain per 256-weight super-block, Q6_K costs integer shifts. The page
+already recorded the shape of this - **IQ3_S 19.15 ns a row against Q6_K's 15.38**, the bytes differing
+1.91x and the cost only 1.245x - and the R45 sweep (KU/NW/RB) measured every arm negative. **The gap is
+the price of a dequantise a row, not headroom.**
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:
