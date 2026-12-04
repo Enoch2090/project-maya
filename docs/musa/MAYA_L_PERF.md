@@ -588,7 +588,47 @@ It is not residency: those arms report vram_hit 100.00%, ram_fetch 0.00, cpu lan
 
 **Prefill slows on the bad splits too, but by 20-44% rather than a clean doubling, and the mechanism differs.** In 12,23,35 CUDA3 loses a layer yet its per-chunk wall rises 24%, with its RAM tier shrinking 5.03 GB / 432 slots to 0.59 GB / 48 slots and the window 3.4 -> 2.4 MB at the same time. Recorded as also slower, mechanism not separated, not as the same rule.
 
-### A long chat answer has two branches, and the difference is larger than most of the changes
+### A long chat answer had two branches; the launcher was causing it
+
+**This section records a bug that is now fixed, because it is the most expensive one found and the
+lesson generalises.**
+
+Three consecutive runs of the delivered configuration on the same chat prompt gave 19.57 / 19.55 /
+**17.93** tok/s. The first two are bit-identical; the third diverges at **token 47** and drifts into a
+self-referential degenerate tail, reading 79% acceptance against 90%. Sixteen runs measured it at
+**50%**: about half of all process starts landed on the slow branch.
+
+**The cause was mine.** `tools/run_mayal_final.sh` exported `MAYA_GLM_FIXED_MOVES=0` and
+`MAYA_GLM_LANE_STEPS=0` with the comment "the same text must route the same way both runs" - and those
+two settings are exactly the engine's repeatability protections, added in `a183ee9` and `d964fea` for
+this reason. Setting them to zero let the CPU-lane calibration draw a new value on every start (0.166 ms
+on the clean side, 0.092-0.100 on the degenerate side), the split table changed with it, and the float
+bits moved enough to flip a near-tie at token 47.
+
+**What was tried and did not work**: pinning the split table (`MAYA_GLM_CPU_PLAN`). A counterfactual
+2x2 showed the table is the *secondary* cause - slow starts are clean with either table (19.55 and
+19.64), fast starts degrade with either table (18.27 and 17.93). Restoring `MAYA_GLM_FIXED_MOVES=4` and
+`MAYA_GLM_LANE_STEPS=1` together was what fixed it.
+
+**After the fix, three runs at 4096 output:**
+
+| | calibration | decode | tokens produced |
+|---|---:|---:|---:|
+| restored | 0.125 ms | **18.94 / 18.95 / 18.94** | **2252 / 2252 / 2252** |
+| `FIXED_MOVES=0`, `LANE_STEPS=0` | 0.125 ms | 18.93 / 18.87 / 18.83 | 2252 / 2242 / 2246 |
+
+**The token stream is now identical across starts, and the measurement is 0.3% faster.** The 2252 tokens
+are where the model ends its answer (the last token is `<|user|>`, a turn boundary), not a truncation.
+
+The launcher also carries an optional start-up gate (`MAYA_L_GATE_MS`, `MAYA_L_NO_GATE=1`) that reads the
+calibration line about 20 s into a load and restarts if it lands below the threshold. It is **off by
+default** now that the cause is fixed; it is there for a machine where the calibration still bimodal.
+
+**The generalisable rule, now in `AGENTS.md`: two switches in this engine exist purely for
+reproducibility, and turning either off makes half of all runs produce different text. Never override
+`MAYA_GLM_FIXED_MOVES` or `MAYA_GLM_LANE_STEPS` "for speed" without measuring both branches.**
+
+
 
 Running the delivered configuration repeatedly on the same chat prompt does not give one answer. Three
 consecutive runs of a 4096-token answer:

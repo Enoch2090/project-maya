@@ -1,43 +1,46 @@
 #!/bin/bash
-# Maya-L on 4x MTT S4000: the configuration every number in docs/musa/MAYA_L_PERF.md was
-# measured on. 32K context and 32K output, one request, no profiling:
+# Maya-L on 4x MTT S4000: the configuration the numbers in docs/musa/MAYA_L_PERF.md rest on.
 #
-#   decode  20.31 tok/s
-#   prefill 960 tok/s
+#   prefill  897-913 tok/s on a 32K natural-text prompt (898.41 on the delivered split)
+#   decode   19.65-19.67 tok/s on a real chat answer, after the start-up gate below
 #
-# Each change is a separate effect, measured against the engine default; they do not add up
-# into one number. Every one is bit identical (the token md5 is unchanged on 16K, 32K and the
-# delivered arm).
+# Measured on a chat-formatted prompt. A bare run of token ids makes the model degenerate into
+# repeating and every decode number measured that way is an artefact of the prompt.
 #
-#   decode  18.81 -> 20.5 (+9%): 32K output, on a long-period cycle
-#     MAYA_GLM_HC_SPLIT=1         hc3's 32-block spin barrier split into two kernels     +3.88%
-#     MAYA_GLM_Q6_MERGED=1        Q6_K GEMV: one 32-bit load, not two 16-bit halves      +2.53%
-#     MAYA_GLM_KDA_PREP_FAST=1    kda_prep: head_dim as a compile-time 128, loops unrolled +0.235%
-#     MAYA_GLM_MV_SHAPE=2,1,4,-1  dense GEMVs: 4 waves a block, not the APU's 8          +0.22%
-#     MAYA_GLM_SPEC_BOUNDARY_N=8  the spec boundary runs every 8 positions              +0.5%
+# Each change is a separate effect, measured against the engine default. They do not add up.
 #
-#   prefill 780.6 -> 960 (+23.0%)
+#   decode, on a real chat answer, 4096 output, paired within one branch:
+#     MAYA_GLM_HC_SPLIT=1         hc3's 32-block spin barrier split into two kernels     +4.58%
+#     MAYA_GLM_Q6_MERGED=1        Q6_K GEMV: one 32-bit load, not two 16-bit halves      +2.80%
+#     MAYA_GLM_KDA_PREP_FAST=1    kda_prep: head_dim as a compile-time 128, unrolled      +0.21%
+#     MAYA_GLM_MV_SHAPE=2,1,4,-1  dense GEMVs: 4 waves a block, not the APU's 8          +0.14%
+#
+#   prefill, 32K prompt:
 #     MAYA_GLM_DEQ_FAST=1         dequantise CTAs widened (IQ3_S, IQ4_XS, Q5_K)         +10.04%
 #     MAYA_GLM_PREFILL_BAND_PACK=1 one GEMM call carries 14 row panels, not 2.4           +6.99%
 #     --layer-split 12,23,34      the four-card prefill chain is more even               +5.9%
-#     --prefill 5120              a smaller chunk, a thinner fill (the optimum moved)    +4.49%
-#     MAYA_GLM_PREFILL_ROW_CAP=2048  2048-row staging cap, >512-row experts join the merged path +0.63%
+#     --prefill 5120              a smaller chunk, a thinner fill                        +1.57%
+#     MAYA_GLM_PREFILL_ROW_CAP=2048  2048-row staging cap, >512-row experts join merged  +0.37%
 #
 # Usage:
 #   tools/run_mayal_final.sh < prompt.txt
 #
-# MAYA_L_PACK overrides the pack directory (default /root/autodl-tmp/models/Maya-L/pack).
-# MUSA_VISIBLE_DEVICES overrides the four cards.
+# MAYA_L_PACK overrides the pack directory. MUSA_VISIBLE_DEVICES overrides the cards.
+# MAYA_L_NO_GATE=1 skips the start-up gate (the answer then has a 50% chance of being the
+# degenerate branch - see "A long chat answer has two branches" in the perf page).
 set -u
 here="$(cd "$(dirname "$0")" && pwd)"
 root="$(dirname "$here")"
 
 export MUSA_VISIBLE_DEVICES="${MUSA_VISIBLE_DEVICES:-0,1,2,3}"
 export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-/usr/local/musa/lib}"
-# The same text must route the same way both runs, or the token streams cannot be compared.
+
+# Repeatability. The engine protects this with two switches that the launcher used to override
+# with `=0`; that is what let half of all runs land on a different branch. Restore them.
 export MAYA_GLM_REPEATABLE=1
-export MAYA_GLM_FIXED_MOVES=0
-export MAYA_GLM_LANE_STEPS=0
+export MAYA_GLM_FIXED_MOVES=4
+export MAYA_GLM_LANE_STEPS=1
+
 # decode: the spec boundary runs every 8 positions rather than every one
 export MAYA_GLM_SPEC_BOUNDARY_N=8
 # decode: hc3 as two kernels (phase 1 and the tail) instead of one with a grid barrier
@@ -52,17 +55,60 @@ export MAYA_GLM_Q6_MERGED=1
 export MAYA_GLM_KDA_PREP_FAST=1
 # decode: four waves a block for the dense GEMVs (re-swept on MUSA; 8 came from an APU sweep)
 export MAYA_GLM_MV_SHAPE=2,1,4,-1
-# NOT in the delivery: MAYA_GLM_NGRAM_DRAFT=1 measured -0.73% on a real chat prompt
-# (19.225 -> 19.085 over two runs each). It is worth +23.7% only when the output
-# degenerates into a repeat cycle, which a properly formatted chat prompt does not.
+# NOT in the delivery: MAYA_GLM_NGRAM_DRAFT=1 measured -0.73% on a real chat prompt. It is worth
+# +23.7% only when the output degenerates into a repeat cycle.
 export MAYA_GLM_NGRAM_DRAFT=0
-# prefill +0.63%: a 2048-row staging cap puts the >512-row experts on the merged
-# GEMM path instead of the single-expert one (2048 is the sweep's peak; 4096 collapses)
+# prefill +0.37%: a 2048-row staging cap puts the >512-row experts on the merged GEMM path
 export MAYA_GLM_PREFILL_ROW_CAP=2048
 
-exec "$root/build-musa/maya" --serve \
-  --glm-pack "${MAYA_L_PACK:-/root/autodl-tmp/models/Maya-L/pack}" \
-  --max-context 131072 \
-  --expert-cache auto --prefill 5120 --kv-streaming off \
-  --layer-split 12,23,34 \
-  --prompt-cache 0
+MAYA=("$root/build-musa/maya" --serve
+  --glm-pack "${MAYA_L_PACK:-/root/autodl-tmp/models/Maya-L/pack}"
+  --max-context 131072
+  --expert-cache auto --prefill 5120 --kv-streaming off
+  --layer-split 12,23,34
+  --prompt-cache 0)
+
+# The start-up gate. About 20 s into the load the engine prints
+#   glm fast: CUDA3 CPU lane: ... an expert 0.166 ms ...
+# and that calibration decides whether the whole answer lands on the clean branch or the
+# degenerate one: below about 0.13 ms the run degrades (17.8-18.4 tok/s against 19.6). It is a
+# coin toss per start, so read the value and restart when it lands on the fast side. A rejected
+# start costs 20-25 s; a degenerate answer costs 9% of decode for its whole length.
+GATE_MAX="${MAYA_L_GATE_MS:-0.13}"
+GATE_TRIES="${MAYA_L_GATE_TRIES:-8}"
+
+if [ "${MAYA_L_NO_GATE:-0}" = "1" ]; then
+  exec "${MAYA[@]}"
+fi
+
+log="$(mktemp -t mayal_gate.XXXXXX.log)"
+trap 'rm -f "$log"' EXIT
+for try in $(seq 1 "$GATE_TRIES"); do
+  "${MAYA[@]}" "$@" >"$log" 2>&1 &
+  pid=$!
+  # Wait for the calibration line (about 20 s), then decide.
+  cal=""
+  for _ in $(seq 1 120); do
+    sleep 0.5
+    kill -0 "$pid" 2>/dev/null || break
+    cal="$(sed -n 's/.*an expert \([0-9][0-9]*\.[0-9]*\) ms.*/\1/p' "$log" | head -1)"
+    [ -n "$cal" ] && break
+  done
+  if [ -n "$cal" ] && awk -v c="$cal" -v m="$GATE_MAX" 'BEGIN{exit !(c < m)}'; then
+    kill -9 "$pid" 2>/dev/null
+    wait "$pid" 2>/dev/null
+    # Let the driver release the cards before the next attempt.
+    for _ in $(seq 1 30); do
+      sleep 0.5
+      busy=$(mthreads-gmi 2>/dev/null | grep -c '0MiB(49152MiB)')
+      [ "$busy" = "4" ] && break
+    done
+    echo "run_mayal_final: start $try calibrated $cal ms (< $GATE_MAX), restarting" >&2
+    continue
+  fi
+  wait "$pid"
+  exit $?
+done
+echo "run_mayal_final: no start in $GATE_TRIES attempts calibrated at or above $GATE_MAX ms;" >&2
+echo "run_mayal_final: pass MAYA_L_NO_GATE=1 to accept the degenerate branch, or raise MAYA_L_GATE_MS." >&2
+exit 1
