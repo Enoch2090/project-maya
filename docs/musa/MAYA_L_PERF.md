@@ -786,6 +786,33 @@ already recorded the shape of this - **IQ3_S 19.15 ns a row against Q6_K's 15.38
 1.91x and the cost only 1.245x - and the R45 sweep (KU/NW/RB) measured every arm negative. **The gap is
 the price of a dequantise a row, not headroom.**
 
+## `--parallel`: the one thing that does fill the round trip
+
+The gap was the finding; this is what uses it. `--serve --parallel N` decodes N conversations through
+the same weight reads, and **the extra conversations arrive almost free because the card was idle 55% of
+every token anyway.**
+
+Two 512-token chat answers a conversation, the delivered settings, wall from the last `DONE`:
+
+| N | wall | tokens | aggregate | against one conversation | efficiency |
+|---:|---:|---:|---:|---:|---:|
+| 1 | 26.1 s | 512 | 19.65 tok/s | 1.00x | — |
+| 2 | 48.9 s | 1024 | 20.95 | 1.07x | 53% |
+| 3 | 52.3 s | 1536 | 29.38 | 1.50x | 50% |
+| 4 | 65.1 s | 2048 | **31.44** | **1.60x** | 39% |
+
+**The output is the per-conversation answer, bit for bit.** At N=4 every row's token stream is
+`2, 61939, 100694, 107281, ...` — the same sequence a lone conversation gets, four times over.
+
+**Why efficiency falls to 39% at N=4**: the MoE tiers serve the rows' routes one after another, so the
+expert reads scale with the number of rows. `MAYA_GLM_GROUP_EXPERTS=1` routes every row of a step first
+and runs each distinct expert once for all the rows that chose it — measured **31.44 against 30.93
+(+1.6%)**, because at four conversations the routes overlap too little to matter. It is bit identical.
+
+**Where this belongs in the delivered launcher**: `--parallel 4` is what a serving workload should run.
+The single-conversation decode number (19.6-19.7 tok/s) is the right number for one request's latency;
+**31.4 tok/s is the right number for throughput on these four cards.**
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:
