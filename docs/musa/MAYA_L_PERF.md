@@ -605,6 +605,43 @@ Four more knobs were swept and none of them is worth 2%. Recorded so that nobody
 2. **Natural-text run-to-run scatter is 0.1–0.4%**, against 0.04–0.1% on the repetitive synthetic prompt. **A 0.5% claim needs multiple arms on natural text**, which is why the 5504 arm above is reported with eight.
 3. **Steady per-chunk walls** for the four real chunk sizes: 4096 → 3257 ms, 4736 → 3503, 5504 → 3882, 8192 → 5245. Together with `α = 1.00 s/chunk` and `β = 0.520 ms/token` these give T* = 4577, consistent with the measured optimum landing in the 5504 arm.
 
+## The repeat cycles were an artefact of the test prompt
+
+**Every decode number earlier in this page was measured on a prompt that was a bare run of token
+ids - `GEN 256 temperature=0 100,8019,15938,...` - with no `[gMASK]<sop>`, no `<|user|>`, no
+`<|assistant|>`. The model was never told what it was answering, and it degenerated into repeating.
+The periods the page records (3 and 103 for greedy, 160 and 171 for sampled) are properties of that
+degeneracy, not of the engine or the context length.**
+
+`pack/tokenizer/chat_template.jinja` is in the pack and starts with `[gMASK]<sop>`. Tokens:
+`[gMASK]` = 154822, `<sop>` = 154824, `<|system|>` = 154826, `<|user|>` = 154827, `<|assistant|>` =
+154828, `<|observation|>` = 154829. Note that **154827 is one of the ids that `--serve` treats as an
+end-of-turn**, which is why a bare-prompt run that drifts into emitting `<|user|>` gets cut short.
+
+With a real chat prompt (system + a question about attention mechanisms + `<|assistant|>`) the output
+is ordinary Markdown and does not cycle at all:
+
+| output length | decode | draft acceptance | distinct ids |
+|---|---:|---:|---:|
+| 256 | 19.18 | 84.3% | 169 / 256 |
+| 512 | **18.90** | 82.7% | **512 / 512** |
+| 1024 | 19.17 | 84.6% | **1024 / 1024** |
+| 4096 | **17.84** | 79.2% | 1017 / 4096 (no period above 30%) |
+
+Acceptance falls slowly with length (85% at 1K, 79% at 4K) because the text gets harder to predict -
+which is the normal behaviour, and the opposite of the artefact's floor. **So the real decode is
+17.8-19.2, not the 16.5-20.5 the repeat-cycle tests produced.**
+
+**What this invalidates, and what it does not:**
+
+- **Prefill is unaffected.** It only encodes the prompt; every prefill number in this page stands.
+- **Decode numbers must come from chat-formatted prompts.** The table in the sampled section is a
+  measurement of the artefact and is kept only as a record of the mistake.
+- **`MAYA_GLM_NGRAM_DRAFT=1` is out of the delivery configuration.** On the real chat prompt it costs
+  **0.73%** (19.225 without against 19.085 with, two runs each, groups fully separated: 19.19-19.26
+  against 19.06-19.11). It is worth +23.7% only on the degenerate cycle, and a properly formatted
+  prompt does not produce one. It now defaults to 0 in `tools/run_mayal_final.sh`.
+
 ## What was tried and did not work — and the one pattern behind it
 
 Nine routes were measured to zero or negative. They share a property: **each one tries to move

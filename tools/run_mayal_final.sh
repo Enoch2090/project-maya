@@ -52,9 +52,10 @@ export MAYA_GLM_Q6_MERGED=1
 export MAYA_GLM_KDA_PREP_FAST=1
 # decode: four waves a block for the dense GEMVs (re-swept on MUSA; 8 came from an APU sweep)
 export MAYA_GLM_MV_SHAPE=2,1,4,-1
-# decode +23.7% on repeating output, neutral on text: a third draft source from the
-# output's own history; the selector declines it when the MTP draft is better
-export MAYA_GLM_NGRAM_DRAFT=1
+# NOT in the delivery: MAYA_GLM_NGRAM_DRAFT=1 measured -0.73% on a real chat prompt
+# (19.225 -> 19.085 over two runs each). It is worth +23.7% only when the output
+# degenerates into a repeat cycle, which a properly formatted chat prompt does not.
+export MAYA_GLM_NGRAM_DRAFT=0
 # prefill +0.63%: a 2048-row staging cap puts the >512-row experts on the merged
 # GEMM path instead of the single-expert one (2048 is the sweep's peak; 4096 collapses)
 export MAYA_GLM_PREFILL_ROW_CAP=2048
