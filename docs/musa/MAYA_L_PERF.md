@@ -618,6 +618,52 @@ controls measured nothing. To disable it, leave the variable unset. The other bo
 `BAND_PACK`, `Q6_MERGED`, `KDA_PREP_FAST`) parse with `atoi` and do accept `=0`; `ROW_CAP=512` and an
 empty `MV_SHAPE` behave as expected.
 
+### The nine changes re-measured on a real chat answer
+
+The ABBA numbers earlier in this page were taken on the repeating output of a bare-token prompt. Every
+one of the nine was re-measured on the chat prompt, 4096-token answer, with each arm paired **inside one
+branch** (the A/B token md5 matches on every pair) - so these are the numbers to quote.
+
+**Decode (4096 output, chat prompt, paired within a branch):**
+
+| change | delivered | baseline | gain | earlier figure |
+|---|---:|---:|---:|---:|
+| `MAYA_GLM_HC_SPLIT=1` vs unset | 17.94 | 17.16 | **+4.58%** | +3.88% |
+| `MAYA_GLM_Q6_MERGED=1` vs `0` | 19.55 | 19.02 | **+2.80%** | +2.53% |
+| `MAYA_GLM_KDA_PREP_FAST=1` vs `0` | 17.93 | 17.89 | +0.21% | +0.235% |
+| `MAYA_GLM_MV_SHAPE=2,1,4,-1` vs unset | 17.91 | 17.89 | +0.14% | +0.22% |
+
+**The earlier `HC_SPLIT` figure of +3.88% was a two-binary comparison, not an environment control** - the
+page says so itself ("two different binaries"). The +4.58% here is the first environment-level
+measurement, and it is larger because the old control arms were not actually off.
+
+**Prefill (51-token prompt, 256 output, `prompt_tokens / prefill_ms`):**
+
+| change | delivered | baseline | gain |
+|---|---:|---:|---:|
+| `MAYA_GLM_DEQ_FAST=1` vs `0` | 13.58 | 10.56 | +28.55% |
+| `MAYA_GLM_PREFILL_BAND_PACK=1` vs `0` | 13.62 | 10.64 | +27.93% |
+| `--layer-split 12,23,34` vs `auto` | 13.63 | 9.83 | +38.67% |
+| `--prefill 5120` vs 4096 | 13.61 | 13.61 | blind (chunk is always 64) |
+| `MAYA_GLM_PREFILL_ROW_CAP=2048` vs 512 | 13.61 | 13.64 | blind (no expert over 512 rows) |
+
+**Those first three look far larger than the +10.0 / +7.0 / +5.9% they are worth on 32K, because a
+51-token prompt runs a single 64-token chunk and the prefill is almost entirely per-chunk fixed cost
+(dequantising whole experts, filling one panel wave). The direction and the ordering carry over; the
+percentages do not.** So the two that a short prompt cannot measure were taken on 32K:
+
+| change | delivered | baseline | gain | earlier figure |
+|---|---:|---:|---:|---:|
+| `--prefill 5120` (4736 x 7) vs 4096 (4096 x 8) | 913.21 | 899.10 | **+1.57%** | +1.05% |
+| `MAYA_GLM_PREFILL_ROW_CAP=2048` vs 512 (natural 32K) | 898.41 | 895.12 | +0.37% | +0.54% |
+
+Both are prefill-phase percentages; against a full 4096-output run they are about 0.2% and 0.05%.
+
+**Health of this batch**: no arm repeated (worst 4K period 4.3%, distinct/token 0.203-0.248), and the
+repeat run-to-run error was 0.10-0.17%. Note that "acceptance 79-86%" is not a valid health check - the
+two branches run at 90.08% and 79.24% and **both are non-repeating text**, so acceptance follows the
+branch, not the quality. Distinct ids and the repeat period are the reliable checks.
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:
