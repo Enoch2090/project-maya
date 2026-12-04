@@ -720,6 +720,41 @@ Measured on a chat-formatted prompt with the launcher's reproducibility switches
 out to be degenerate.** The model ends its own answers at a `<|user|>` turn boundary, so "output
 length" is whatever it decides rather than what was asked for.
 
+## Where a decode token actually goes, and the one kernel that is not waiting
+
+`MAYA_GLM_PROF=1` on a 512-token chat answer, per card, ms of GPU stream time a token:
+
+| stage | CUDA0 | CUDA1 | CUDA2 | CUDA3 | share |
+|---|---:|---:|---:|---:|---|
+| `moe_gate_up` | 5.494 | **7.412** | **7.336** | **7.430** | **25-32%** |
+| `moe_down` | 3.009 | 3.951 | 3.872 | 4.039 | 14-17% |
+| `kda_proj_mv` | 2.801 | 2.983 | 2.624 | 2.670 | 10-13% |
+| `kda_out_mv` | 1.246 | 1.330 | 1.162 | 1.174 | 4-6% |
+| `moe_route` | 0.895 | 1.216 | 1.196 | 1.353 | 4-5% |
+| `router_shexp_mv` | 0.817 | 1.086 | 1.087 | — | 4-5% |
+| `hc_attn` / `hc_ffn` | 1.020 / 0.985 | | | | 4-5% each |
+| `head_mv` | — | — | — | 1.601 | 6% |
+
+**`moe_gate_up` is 8.085 ms a token on the moE cards and moves 789.7 MB — 97.7 GB/s.** For comparison
+`head_mv` reads 518.4 MB a token at **314.7 GB/s**, the same Q6_K GEMV format on the same card. **So the
+largest stage in decode runs at one third of what an identical kernel already reaches, and a flat read
+on this card reaches 745-752 GB/s.**
+
+Why the block shape does not fix it: `moe_gate_up` runs NW=32, so a block is 1024 threads and occupies
+8 of the 11 waves an SM can hold by registers (83 VGPR a lane) — **one block an SM, 25% occupancy**, and
+the grid usually has thousands of blocks queued, so there is nothing to gain from more blocks. Trying
+NW=16 (512 threads, two blocks an SM) measured **17.46 / 17.48 against 19.68 / 19.63 tok/s, −11%**,
+because each warp then serves 4 gate and 4 up rows and the per-row chain gets longer.
+
+The same experiment on the dense GEMV says the same thing from the other side: `MAYA_GLM_MV_SHAPE` with
+`wpb=2` and `wpb=1` lifts the dense GEMV from 23% to 31% occupancy and measures **19.28 / 19.30 and
+19.28 / 19.24 against 19.29 / 19.29 — nothing**. That kernel is not the wall either.
+
+**The wall is the round trip, not any kernel.** Per step: `wait tail token 40.16 ms | draft 3.05 |
+enqueue head 5.92 | enqueue tail 1.68 | redo 0.31`, and per card `DEVICE token 19.08 ms` inside a
+`gap before 23.59 ms`. **Each card computes 19 ms a token and waits 23.6 ms.** That is `h` in
+`wall = (ΣBUSY + h)/2`: the price of a two-deep pipeline, paid once a token, not a property of a kernel.
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:
