@@ -704,6 +704,22 @@ repeat run-to-run error was 0.10-0.17%. Note that "acceptance 79-86%" is not a v
 two branches run at 90.08% and 79.24% and **both are non-repeating text**, so acceptance follows the
 branch, not the quality. Distinct ids and the repeat period are the reliable checks.
 
+## The delivered numbers, after the launcher fix
+
+Measured on a chat-formatted prompt with the launcher's reproducibility switches restored:
+
+| run | prompt | output | prefill | decode | acceptance |
+|---|---|---:|---:|---:|---:|
+| 24K-token chat context, 32K asked | 24039 | 1729 (ended at `<|user|>`) | **812.9** | **18.15** | 84.3% |
+| 51-token chat question, 1024 asked | 51 | 1024 | — | **19.24-19.36** | 84.9-85.4% |
+| 51-token chat question, 4096 asked | 51 | 2252 (ended at `<|user|>`) | — | **18.94-18.95** | 84.3% |
+| 32K natural text, 8K asked | 32767 | 8192 | **898.4** | 19.2-19.4 | 84-85% |
+
+**Prefill is 15% above where this campaign started (780.6 on the old benchmark) and the decode is
+18.2-19.4 depending on answer length, against 18.81 at the start measured on a benchmark that turned
+out to be degenerate.** The model ends its own answers at a `<|user|>` turn boundary, so "output
+length" is whatever it decides rather than what was asked for.
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:

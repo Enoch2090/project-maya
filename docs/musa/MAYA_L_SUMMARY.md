@@ -8,14 +8,24 @@ measurements, the nine routes that measured zero or negative, and the seven coun
 Two prompts, because they behave differently. `in_real32k_256out` packs 32768 tokens into only **88
 distinct ids**, which collapses the routing; `nat32k256` has **4337** distinct ids and behaves like text.
 
-| | benchmark (88 ids) | natural text (4337 ids) |
+**Measured on a real chat prompt.** Everything before 2026-12-04 was measured on a bare run of token
+ids, which makes the model degenerate into repeating - those decode figures were an artefact of the
+prompt and have been withdrawn. Prefill was never affected, because it only encodes the prompt.
+
+| | 24K-token chat context | 32K natural text |
 |---|---:|---:|
-| **prefill** | **964.7 tok/s** (was 780.6, **+23.6%**) | **~887 tok/s** |
-| **decode**, by answer length (sampled, T=0.7) | | |
-| — 128 tokens | 17.31 tok/s (79.4% acceptance), one run | |
-| — **512 tokens** | **19.66 ± 0.31 tok/s (93–96%), five runs** | **the number to quote** |
-| — 8K tokens | 20.3 ± 0.1 tok/s (99.2%), six runs | |
-| — 8K, widest sampler | 18.79 tok/s (90.9%) | top_k=64 top_p=1.0; the output really does come apart (580 ids, 14% 4-gram diversity) |
+| **prefill** | **812.9 tok/s** | **898.4 tok/s** (was 780.6 on the old benchmark, **+15%**) |
+| **decode** | **18.15–18.95 tok/s**, 84–85% acceptance | **19.2–19.4 tok/s** at 1024 output |
+
+Decode depends on how long the answer runs: about 19.6 at 512 output, 19.2-19.4 at 1024, 18.9 at
+4096, 18.15 for a 1729-token answer to a 24K-token document. The model ends its own answer at a
+`<|user|>` turn boundary, so the natural length is whatever it decides.
+
+**A 50% decode bug was found and fixed on 2026-12-04.** The launcher was overriding two engine
+switches that exist for reproducibility (`MAYA_GLM_FIXED_MOVES=0`, `MAYA_GLM_LANE_STEPS=0`), which let
+the CPU-lane calibration redraw on every start and made about half of all runs land on a degenerate
+branch at 17.9 instead of 19.5. Restored to `4` and `1`; the token stream is now identical across
+starts.
 
 **Decode depends on the repeat period of the output, not on its length.** Greedy output of this
 quantised model always collapses into a cycle; what matters is the period. A 3-token cycle puts the MTP
