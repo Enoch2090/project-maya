@@ -588,6 +588,36 @@ It is not residency: those arms report vram_hit 100.00%, ram_fetch 0.00, cpu lan
 
 **Prefill slows on the bad splits too, but by 20-44% rather than a clean doubling, and the mechanism differs.** In 12,23,35 CUDA3 loses a layer yet its per-chunk wall rises 24%, with its RAM tier shrinking 5.03 GB / 432 slots to 0.59 GB / 48 slots and the window 3.4 -> 2.4 MB at the same time. Recorded as also slower, mechanism not separated, not as the same rule.
 
+### A long chat answer has two branches, and the difference is larger than most of the changes
+
+Running the delivered configuration repeatedly on the same chat prompt does not give one answer. Three
+consecutive runs of a 4096-token answer:
+
+| run | decode | acceptance | distinct ids | branch |
+|---|---:|---:|---:|---|
+| 10:22 | 19.57 | 90.08% | 831 | **A**, clean Markdown |
+| 10:30 | 19.55 | 90.08% | 831 | **A**, bit-identical to the first |
+| 10:39 | **17.93** | **79.24%** | 1017 | **B**, with a degenerate tail |
+
+**The two branches diverge at token 47.** The cause is the one recorded above: while the expert pool is
+still being refilled, non-resident experts go through the CPU lane, the host's accumulation order
+depends on thread scheduling, and a near-tie at token 49 flips. Branch B then drifts into a self-
+referential degenerate tail, which is why it is slower - 79% acceptance against 90%.
+
+**This is a 9% difference in decode, larger than HC_SPLIT's 3.88% and Q6_MERGED's 2.53%, so an ABBA that
+straddles the branches measures the branch, not the change.** Any decode comparison on this model must
+first fingerprint the branch: **distinct ids 831 and acceptance 90.08% identify branch A**, and two A
+runs are bit-identical and 0.01% apart in speed, so one pair on the same branch is enough. The
+17.84 / 79.2% / 1017 figure quoted earlier was branch B.
+
+### MAYA_GLM_HC_SPLIT cannot be turned off with =0
+
+Its switch is `getenv(...) != nullptr` - **the variable's presence turns it on, and `=0` still turns it
+on.** Every earlier arm labelled `HC_SPLIT=0` was in fact running with the split enabled, so those
+controls measured nothing. To disable it, leave the variable unset. The other booleans (`DEQ_FAST`,
+`BAND_PACK`, `Q6_MERGED`, `KDA_PREP_FAST`) parse with `atoi` and do accept `=0`; `ROW_CAP=512` and an
+empty `MV_SHAPE` behave as expected.
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:

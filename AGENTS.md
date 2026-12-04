@@ -22,6 +22,25 @@ turning on with measurements behind them; the delivery config is the set that pa
 
 ## Measuring: the rules that were learned the hard way
 
+**A long chat answer has two branches, and the branch difference is 9% of decode - larger than most
+changes worth measuring.** Three consecutive runs of the delivered configuration on the same chat prompt
+gave 19.57 / 19.55 / **17.93** tok/s; the first two are bit-identical, the third diverged at **token 47**.
+The cause is the CPU-lane accumulation order during pool refill: a near-tie at token 49 flips
+differently. Branch B drifts into a self-referential degenerate tail, so it reads 79% acceptance against
+90%. **Fingerprint before pairing: distinct ids 831 and acceptance 90.08% identify branch A.** Two runs
+on one branch are bit-identical and 0.01% apart, so a single pair suffices.
+
+**`MAYA_GLM_HC_SPLIT` is on if the variable merely exists** - `HC_SPLIT=0` does not disable it, it must be
+left unset. Every control arm that used `=0` was running with the split on. `DEQ_FAST`, `BAND_PACK`,
+`Q6_MERGED` and `KDA_PREP_FAST` parse with `atoi` and do accept `=0`.
+
+**And format the prompt as chat.** A bare run of token ids (`GEN N temperature=0 100,8019,...`) gives the
+model nothing to answer and it degenerates into repeating with a period of 3 or 103 - every decode number
+measured that way is an artefact of the prompt, not of the engine. Use
+`[gMASK]<sop><|system|>...<|user|>...<|assistant|>`; `tools/strata_tokenizer.py` encodes text to ids and
+`pack/tokenizer/chat_template.jinja` has the format. A normal answer reads 79-90% acceptance and
+17.8-19.2 tok/s; **acceptance above 95% means the output is repeating.**
+
 **A performance claim needs an ABBA, not a run.** Interleave the two arms (A B B A), four pairs,
 eight arms, and report the spread. A single run is a rumour: the 876 tok/s prefill that looked like
 +8% was 865.10 under ABBA. This machine's run-to-run spread on prefill is 0.04-0.1%; a claim inside
