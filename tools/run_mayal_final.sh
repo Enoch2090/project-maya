@@ -41,6 +41,10 @@ export MAYA_GLM_REPEATABLE=1
 export MAYA_GLM_FIXED_MOVES=4
 export MAYA_GLM_LANE_STEPS=1
 
+# decode: three parts on the head side, one on the tail (the default is n/2 = 2 + 2).
+# Measured 19.65 -> 19.90 at 512 output and 19.33 -> 19.63 at 1024, both arms bit identical
+# to the default's token stream on the 512 arm; the split stays 12,23,34 (11,22,33 measures 17.97).
+export MAYA_GLM_SPEC_HEAD=3
 # decode: the spec boundary runs every 8 positions rather than every one
 export MAYA_GLM_SPEC_BOUNDARY_N=8
 # decode: hc3 as two kernels (phase 1 and the tail) instead of one with a grid barrier

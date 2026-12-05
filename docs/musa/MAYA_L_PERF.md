@@ -854,6 +854,33 @@ whole model against 22.8 GB free across four cards, where the 262 B form needs 1
 figure is 235.7 GB/s (2.9x the packed path), so if anyone does the kernel work, that is the format to
 do it for.
 
+## `MAYA_GLM_SPEC_HEAD=3`: how the split is grouped, not just where it is cut
+
+Every arm that tried to make the compute denser lost, and the reason is in the round trip. This one
+changes the round trip's shape instead, and it is the only post-campaign change that paid.
+
+The split's four cards are divided into a head group and a tail group, and `spec_head_parts` chooses
+how many cards are in the head — **the default is `n/2`, so four cards become two head parts and two
+tail parts.** `MAYA_GLM_SPEC_HEAD` overrides it.
+
+| `SPEC_HEAD` | head / tail cards | decode, 512 output | decode, 1024 output |
+|---:|---|---:|---:|
+| 1 | 1 / 3 | 14.74 | — |
+| **2 (default)** | 2 / 2 | **19.65 / 19.67** | **19.30 / 19.37** |
+| **3** | **3 / 1** | **19.87 / 19.92** | **19.61 / 19.65** |
+
+**+1.2% at 512 output and +1.6% at 1024, with the two arms fully separated and repeatable.** The token
+md5 is unchanged, so the answer is identical — only the schedule moves.
+
+**It only works with the delivered `--layer-split 12,23,34`.** Pairing three head parts with any other
+cut loses badly: `11,22,33` measures **17.97** and `12,24,36` measures **16.97** at the same
+`SPEC_HEAD=3`. So the grouping and the cut have to be chosen together, which is why the split sweep
+alone never found this — the two were being scanned one at a time.
+
+Nothing else in that family moves it: `MAYA_GLM_SPEC_HOP` at 3 or 4 is 19.64 / 19.69, `SPEC_TAIL_PIPE=1`
+19.86, `SPEC_HEAD_RING` at 2 or 4 gives 19.89 / 19.91 (inside the noise of the 19.88 baseline). It is
+`SPEC_HEAD` itself.
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:
