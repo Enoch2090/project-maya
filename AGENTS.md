@@ -20,6 +20,32 @@ Maya-L delivery configuration and the place to start any reproduction.
 **A local build is not a delivery.** Several `MAYA_GLM_*` switches default to off and are only worth
 turning on with measurements behind them; the delivery config is the set that paid.
 
+## What this project optimises for: ONE user, latency
+
+**The owner's goal is single-user latency. It is not aggregate throughput, and it is not
+requests-per-second.** He has said so repeatedly and the point has been missed repeatedly, so it goes
+first here.
+
+- **The number that matters is the tok/s one conversation sees, and the seconds it waits for its own
+  answer.** Nothing else is a result.
+- **Do not report, and do not spend GPU time measuring, aggregate throughput across concurrent
+  conversations.** `--serve --parallel N` raises aggregate tokens/s (1.60x at four conversations) and
+  **that is worthless here** - one user does not run four conversations. If a change only helps many
+  conversations at once, it is not a change for this project; mention it in one line at most and move
+  on. Do not build a table, do not sweep N, do not write it up as an achievement.
+- **A result stated as "aggregate tok/s" or "efficiency against N conversations" is a non-answer.** The
+  owner reads it as evasion.
+- **Prefill and decode are both single-request latency.** A prompt's prefill time and one answer's
+  decode tok/s, with the prompt and the output length stated.
+
+**The single-conversation decoding wall, and why it is the wall**: per step 51 ms, of which each card
+computes **19 ms** and waits **23.6 ms** (`wait tail token 40.16 | draft 3.05 | enqueue head 5.92 |
+enqueue tail 1.68` per step; `DEVICE token 19.08 ms` inside `gap before 23.59 ms`). That wait is `h` in
+`wall = (ΣBUSY + h)/2`, the price of a two-deep pipeline paid once a token. **Every arm that tried to
+density the compute instead measured negative** - raising GEMV occupancy 23% → 31% (nothing), halving
+the gate/up block (−11%), KDA graphs (−5.5%), expert prefetch (−6.4%), routing lookahead (−2.7%). The
+remaining lever is to make one round produce more than one accepted token.
+
 ## Measuring: the rules that were learned the hard way
 
 **A long chat answer has two branches, and the branch difference is 9% of decode - larger than most
