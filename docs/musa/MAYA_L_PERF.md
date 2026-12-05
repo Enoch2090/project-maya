@@ -813,6 +813,47 @@ and runs each distinct expert once for all the rows that chose it — measured *
 The single-conversation decode number (19.6-19.7 tok/s) is the right number for one request's latency;
 **31.4 tok/s is the right number for throughput on these four cards.**
 
+## The expanded (262 B) path: the probe says 6x, the engine says 6x slower
+
+`docs/experiments/expand8-probe-formats.md` measured a lossless IQ3_S expansion into a 262 byte block and
+got **487.9 GB/s against the packed form's 81.1** on this same card - a 6.0x. The engine already carries
+that format end to end: `iq3_expand_kernel`, the `MAYA_GLM_IQ3_EXPAND=<MB>` pool plus
+`MAYA_GLM_IQ3_EXPAND_LIST=<file>` of `device layer expert` triples, `exp_ptr` in `MoeDev`, and
+`rows_dot_exp21` in `moe_gate_up_kernel`. So it was measured on a real decode, and **it is 6.2x slower,
+not faster**:
+
+| experts expanded | decode | `moe_gate_up` |
+|---:|---:|---:|
+| 0 (delivered) | **19.64 tok/s** | 7.98 ms |
+| 4 | 19.70 | — |
+| 412 (101-105 a card) | **6.19** | **49.53 ms** |
+
+The token md5 is unchanged with four experts and changes with 412, so the format itself is exact; what
+collapses is the kernel. **The author's own comment on the branch says why**:
+
+> R75b: one row a warp, like the probe that measured 1.77x (**rows_dot_tab's 2 rows a warp share the
+> activation load but put two dp4a chains in one warp - measured 3.4x *slower* than packed**, so the
+> shape matters more than the saved loads).
+
+**So the 6x belongs to the probe's kernel shape, not to the format.** `rows_dot_exp21` gives a warp one
+row and calls it twice (gate, then up), which re-reads the activation and re-runs the k loop for the same
+super-block; it also reads `exp_blob` through a run-time pointer, so every weight load loses its address
+space — the same trap R6 recorded at 15% and this page records at 5x under "the code-generation trap".
+
+**A run-time branch is enough to lose it**: expanding 4 experts already leaves the token stream
+bit-identical but the branch is taken for those 4 experts only, which is why it costs nothing; expanding
+412 puts ~3.4% of the routes on the slow path and takes decode from 19.6 to 6.2.
+
+**What would make it real**: a `rows_dot_exp21` shaped like the probe — N rows a warp with one
+activation load shared by them, and the row base precomputed from a compile-time-selected pointer. That
+is kernel work, not a switch, and it has to be measured against the packed path before anything is
+claimed. **Nothing of it is in the delivery; the format stays packed.**
+
+**The 4-bit (136 B) variant is also unbuilt**, and it is the only one that would fit: 20.6 GB for the
+whole model against 22.8 GB free across four cards, where the 262 B form needs 120.5 GB. Its probe
+figure is 235.7 GB/s (2.9x the packed path), so if anyone does the kernel work, that is the format to
+do it for.
+
 ## The configuration layer is exhausted too
 
 Four more knobs were swept and none of them is worth 2%. Recorded so that nobody re-runs them:
