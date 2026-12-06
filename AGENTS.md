@@ -133,10 +133,24 @@ md5 instead.
 - **MUSAs physical warp is 128 threads.** Code written for 32-lane substreams inside a 256-thread block
   must account for it (this was a real correctness bug in `MAYA_PF_WMMA`).
 
+## A bad kernel wedged a card, and `kill -9` made it permanent
+
+**On 2026-12-06 I wrote `moe_gate_up_exp4_kernel` with an out-of-bounds device write** (the block's q8_1
+store started at `hq + ei*(n_ff/32) + chunk` with `chunk` in 0..63, so at `chunk = 63` it wrote 31 slots
+past a 64-slot expert and into the next one's rows). It produced `decode=-nan`; the watchdog stopped the
+engine; **and every four-card start after it hung on card 3, including after a full instance restart.**
+`docs/musa/GPU_DAMAGE.md` has the account.
+
+**The lesson is not only "check the index". It is that a wedged four-card process must not be
+`kill -9`'d and then followed by another arm.** 200 engine starts that day, most ending in
+`pkill -9 -f "maya --serve"` with 5-25 s before the next, is what turned one bad kernel into a card that
+cannot create a context. **Before writing to a device buffer, compute its last written byte and compare it
+with the allocation** - especially in a kernel that runs across a split, where an overrun lands in another
+card's live pass.
+
 ## Stopping the engine: never `kill -9`, and always confirm the cards drained
 
-**This cost a card on the 2026-12-06 machine and it will cost one on any machine. `docs/musa/GPU_DAMAGE.md`
-has the evidence and the full account; this is the rule.**
+`docs/musa/GPU_DAMAGE.md` has the evidence; this is the rule.**
 
 `--serve` holds a 45 GB expert pool across four cards. `SIGKILL` gives the driver no chance to tear the
 context down - the engine's own teardown (two stream synchronises, the pool freed) never runs, and the
