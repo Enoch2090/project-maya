@@ -133,6 +133,20 @@ md5 instead.
 - **MUSAs physical warp is 128 threads.** Code written for 32-lane substreams inside a 256-thread block
   must account for it (this was a real correctness bug in `MAYA_PF_WMMA`).
 
+## The same three steps have destroyed a machine twice
+
+**Both times: something wedged inside the engine, I `SIGKILL`'d it, and I started the next arm 5-25 s
+later on cards that had not drained.** First machine (`blaz5eh0g2`): `--expert-cache 350` shrank the pool
+and the watchdog stopped the run, leaving 45.8/46.1/46.2 GB on cards 1-3 with no process listed and
+`mthreads-gmi -r` unable to free it - that instance was abandoned. Second machine (`p5m4fn65fq`): an
+out-of-bounds write in `moe_gate_up_exp4_kernel` gave `-nan`, and card 3 has been unable to create a MUSA
+context since, through an instance restart.
+
+**So the rule is not "don't write that bug"** - a kernel change can wedge a process again tomorrow. It is
+that **a wedged four-card process ends the session's use of the cards until they are proven drained.**
+`SIGTERM`, wait, poll `mthreads-gmi` for four idle cards, and if one does not come back, stop and report
+it. Never `kill -9` and retry in a loop.
+
 ## A bad kernel wedged a card, and `kill -9` made it permanent
 
 **On 2026-12-06 I wrote `moe_gate_up_exp4_kernel` with an out-of-bounds device write** (the block's q8_1

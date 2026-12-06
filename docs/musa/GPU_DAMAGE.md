@@ -3,6 +3,33 @@
 Written 2026-12-06 after the fourth card stopped accepting a MUSA context. The point of this file is
 that the next person (or the next session of me) does not do it again.
 
+## This is the second time, and the shape is the same both times
+
+**It is not one bad kernel. It is a pattern that has now destroyed a machine twice.**
+
+| | first machine (`blaz5eh0g2`, port 24427) | this machine (`p5m4fn65fq`, port 16017) |
+|---|---|---|
+| what wedged it | `--expert-cache 350` shrank CUDA0's expert pool to 4.21 GB / 41 slots, the engine cut the chunk 5120 -> 2560 and its watchdog stopped the run (exit 3) | `moe_gate_up_exp4_kernel` wrote 31 slots past a 64-slot expert's q8_1 rows; `decode=-nan`, then the watchdog stopped it |
+| what the cards looked like | 45.8 / 46.1 / 46.2 GB on cards 1-3 and 12.6 GB on card 0, **`mthreads-gmi` listing no process**, nothing in `/proc/*/maps` | card 3: 0 MiB, 0%, 49 C, ECC on, **no process**, and no MUSA context possible |
+| what I did | `pkill -9`, `mthreads-gmi -r`, wait 5-25 s, next arm | `pkill -9`, wait 5-25 s, next arm - over 200 starts that day |
+| outcome | `-r 0` printed success on all four cards and freed nothing; `-r 2` deadlocked; **the instance was abandoned** | **card 3 never came back, not even after an instance restart** |
+
+**The three steps are identical:**
+
+1. **Something inside the engine wedges** - a watchdog stop, or a kernel whose write ran past its buffer.
+2. **I `SIGKILL` it.** The engine's own teardown (two stream synchronises, the 45 GB pool freed) never
+   runs. The driver is left holding four cards' worth of context with no owner.
+3. **I start the next arm 5-25 s later**, on cards that have not drained, and repeat - 200 times.
+
+Both times the memory was left with **no process attached**: `mthreads-gmi` shows nothing, `/proc/*/maps`
+shows nothing, and the cards cannot be recovered from inside the container. That is the signature, and it
+is what the two incidents share.
+
+**So the rule is not "avoid that bug".** A wedged process is going to happen again - any kernel change
+can wedge one. **The rule is that a wedged four-card process ends the session's use of the cards until
+they are proven drained.** Not `kill -9` and retry. `SIGTERM`, wait, poll `mthreads-gmi` for four idle
+cards, and if a card does not come back, stop and say so.
+
 ## What the damage looks like
 
 The card is fine by every visible measure and broken in the one that matters:
