@@ -133,6 +133,31 @@ md5 instead.
 - **MUSAs physical warp is 128 threads.** Code written for 32-lane substreams inside a 256-thread block
   must account for it (this was a real correctness bug in `MAYA_PF_WMMA`).
 
+## Stopping the engine: never `kill -9`, and always confirm the cards drained
+
+**This cost a card on the 2026-12-06 machine and it will cost one on any machine. `docs/musa/GPU_DAMAGE.md`
+has the evidence and the full account; this is the rule.**
+
+`--serve` holds a 45 GB expert pool across four cards. `SIGKILL` gives the driver no chance to tear the
+context down - the engine's own teardown (two stream synchronises, the pool freed) never runs, and the
+driver is left to notice by itself. A card that reaches this state looks perfect (`0 MiB` used, `0%`,
+normal temperature, no processes) and **cannot create a MUSA context at all**: the nine-line probe in
+`GPU_DAMAGE.md` prints `OK` on three cards and hangs on that one, and an instance restart does not clear
+it.
+
+    kill -TERM <pid>       # let it run its own teardown
+    sleep 20
+    mthreads-gmi           # every card must read 0MiB(49152MiB)
+    # still alive after that? kill -9 and then stop using the cards for a while
+
+**And do not start the next run until all four cards read `0MiB(49152MiB)` with no `maya`/`probe`
+process.** 5-25 s is not enough for that pool to come back; 30 s is normal, 60 s is not unusual. A run
+begun on a card that has not drained is how the earlier `pack: out of memory` at startup happened, and it
+is the condition that leaves an orphaned context behind.
+
+**Before blaming the code for a multi-card hang, run `/tmp/t3` on each card.** Three fine and one hanging
+is a card problem. Only then read the engine log.
+
 ## Working alongside other agents
 
 The GPU is shared. `GPU_LEASE` in the working directory is a mutex: write your name before taking the
