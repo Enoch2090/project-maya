@@ -6599,18 +6599,11 @@ void mv_rdna_launch_x(const MvBatch& b, int blocks, int lds, bool q6m, cudaStrea
 }
 template<int NT, int R, int U>
 void mv_rdna_launch_w(const MvBatch& b, int blocks, int wpb, int lds, bool q6m, cudaStream_t s) {
-    // wpb 2 and 1 are the occupancy arms: at 87 VGPR a wave, a 56-SM mp_22 part holds 11 waves
-    // an SM by registers and 2 blocks at wpb=4 - so 3 of every 11 wave slots go empty. wpb=2 lets
-    // 5 blocks an SM sit there (20 waves), wpb=1 all 11. Same arithmetic per row, so bit identical.
     if (lds > 0) {
-        if (wpb == 1) mv_rdna_launch_x<R, NT, U, 1, true>(b, blocks, lds, q6m, s);
-        else if (wpb == 2) mv_rdna_launch_x<R, NT, U, 2, true>(b, blocks, lds, q6m, s);
-        else if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, true>(b, blocks, lds, q6m, s);
+        if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, true>(b, blocks, lds, q6m, s);
         else mv_rdna_launch_x<R, NT, U, 8, true>(b, blocks, lds, q6m, s);
     } else {
-        if (wpb == 1) mv_rdna_launch_x<R, NT, U, 1, false>(b, blocks, 0, q6m, s);
-        else if (wpb == 2) mv_rdna_launch_x<R, NT, U, 2, false>(b, blocks, 0, q6m, s);
-        else if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, false>(b, blocks, 0, q6m, s);
+        if (wpb == 4) mv_rdna_launch_x<R, NT, U, 4, false>(b, blocks, 0, q6m, s);
         else mv_rdna_launch_x<R, NT, U, 8, false>(b, blocks, 0, q6m, s);
     }
 }
@@ -6657,21 +6650,12 @@ bool mv_rdna(const MvJob* jobs, int n, int nt, bool* done, cudaStream_t s) {
     }();
     (void) env_shape;
     int r = g_mv_r.load(std::memory_order_relaxed), u = g_mv_u.load(std::memory_order_relaxed);
-    const int wpb_env = g_mv_wpb.load(std::memory_order_relaxed);
-    int wpb = (wpb_env == 1 || wpb_env == 2) ? wpb_env : (wpb_env == 4 ? 4 : 8);
+    const int wpb = g_mv_wpb.load(std::memory_order_relaxed) == 4 ? 4 : 8;
     // (r < 0: the measured shape below.  The APU's was R=1 row a wave with U=2 super-blocks in flight; on this part
     // U=1 with R=2 measured 1.053x end to end - decode 18.38 -> 19.35 tok/s, three paired runs, and it is the
     // direction research/r18/u19 found for the expert kernels (in-flight depth monotonically worse).  The family it
     // moves: kda_proj_mv 1.147x, kda_out_mv 1.179x, dsa_out_mv 1.154x, router_shexp_mv 1.062x.)
     if (r < 0) { r = 2; u = 1; }
-    // MAYA_GLM_MV_PERSTAGE: this stage's own shape (MvJob::sh_*, every job of the call carrying it) overrides the
-    // process-wide one for this launch only.  It changes which rows a wave or a block takes and how far ahead a row's
-    // loads run, not any row's arithmetic (q6_rows_rdna sums a row's super-blocks in order for every U, warp_sum is the
-    // same, the LDS staging copies the same q8_1 blocks), so the outputs are bit for bit the process-wide shape's.
-    const MvJob& sh = jobs[0];
-    if (sh.sh_r) r = sh.sh_r;
-    if (sh.sh_u) u = sh.sh_u;
-    if (sh.sh_wpb) wpb = (sh.sh_wpb == 1 || sh.sh_wpb == 2) ? sh.sh_wpb : (sh.sh_wpb == 4 ? 4 : 8);
     if (nt > 1 && r > 2) r = 2;
     MvBatch b{};
     int acc = 0, m = 0, max_in = 0;
@@ -6686,8 +6670,7 @@ bool mv_rdna(const MvJob* jobs, int n, int nt, bool* done, cudaStream_t s) {
             }
     if (m == 0) return true;
     b.n = m;
-    int lds_mode = g_mv_lds.load(std::memory_order_relaxed);
-    if (sh.sh_lds) lds_mode = sh.sh_lds - 2;   // MvJob::sh_lds: 1 auto, 2 off, 3 on
+    const int lds_mode = g_mv_lds.load(std::memory_order_relaxed);
     // (R61) nt > 1 included: the verify window's Q6_K jobs stage their activations too.  S6 of R61's shape
     // sweep measured the staging worth 3.5% at nt = 1 (LDS off: 45.80 ms/21.83 against 44.22/22.61), and the
     // window is the serial chain (R56), yet it was the one path still served from global memory.
@@ -6781,23 +6764,6 @@ static bool mv_inputs_ok(const MvJob* jobs, int n, const char* who) {
         return false;
     }
     return true;
-}
-
-// MAYA_GLM_MV_PERSTAGE: which stages run mv() with their own launch shape (MvJob::sh_*); unset or 0 (the default) is
-// the process-wide MAYA_GLM_MV_SHAPE / mv_config one for every call.  One parse a process; "1" is every stage.
-bool mv_perstage(const char* stage) {
-    static const std::string list = [] {
-        const char* v = std::getenv("MAYA_GLM_MV_PERSTAGE");
-        return std::string(v != nullptr ? v : "");
-    }();
-    if (list.empty() || list == "0") return false;
-    if (list == "1") return true;
-    for (size_t i = 0; i < list.size();) {
-        const size_t j = std::min(list.find(',', i), list.size());
-        if (j > i && list.compare(i, j - i, stage) == 0) return true;
-        i = j + 1;
-    }
-    return false;
 }
 
 bool mv(const MvJob* jobs, int n, cudaStream_t s) {
