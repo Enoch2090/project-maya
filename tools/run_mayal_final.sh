@@ -64,6 +64,9 @@ export MAYA_GLM_MV_SHAPE=2,1,4,-1
 export MAYA_GLM_NGRAM_DRAFT=0
 # prefill +0.37%: a 2048-row staging cap puts the >512-row experts on the merged GEMM path
 export MAYA_GLM_PREFILL_ROW_CAP=2048
+# prefill +0.90%: the KDA/DSA projections as BF16 tensor-core buBLAS GEMMs (paired on one 32K prompt,
+# same binary: 33.55 -> 33.18 s of chunk wall, every card down 0.2-0.3 s)
+export MAYA_GLM_PF_BF16_TC=1
 
 MAYA=("$root/build-musa/maya" --serve
   --glm-pack "${MAYA_L_PACK:-/root/autodl-tmp/models/Maya-L/pack}"
@@ -78,15 +81,20 @@ MAYA=("$root/build-musa/maya" --serve
 # degenerate one: below about 0.13 ms the run degrades (17.8-18.4 tok/s against 19.6). It is a
 # coin toss per start, so read the value and restart when it lands on the fast side. A rejected
 # start costs 20-25 s; a degenerate answer costs 9% of decode for its whole length.
-GATE_MAX="${MAYA_L_GATE_MS:-0.13}"
+# 0.12, not 0.13: the calibration is an absolute ms of the CPU lane, so it belongs to the CPU the
+# campaign ran on.  This instance calibrates 0.125 every start (8 of 8) and 0.13 therefore refuses to
+# start at all, while the runs it does start measure 22.5-24.6 tok/s, not the 17.8-18.4 the gate guards
+# against.  Re-tune it on a new machine rather than trusting the number.
+GATE_MAX="${MAYA_L_GATE_MS:-0.12}"
 GATE_TRIES="${MAYA_L_GATE_TRIES:-8}"
 
 if [ "${MAYA_L_NO_GATE:-0}" = "1" ]; then
   exec "${MAYA[@]}"
 fi
 
-log="$(mktemp -t mayal_gate.XXXXXX.log)"
-trap 'rm -f "$log"' EXIT
+# the engine's own output, kept (not a mktemp): a run is read after it finishes, and the trap
+# that deleted it is why the numbers could not be checked against the log afterwards.
+log=/tmp/mayal_gate_last.log
 for try in $(seq 1 "$GATE_TRIES"); do
   "${MAYA[@]}" "$@" >"$log" 2>&1 &
   pid=$!
