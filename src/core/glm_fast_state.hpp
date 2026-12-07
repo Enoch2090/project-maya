@@ -420,7 +420,8 @@ inline size_t expert_stride(size_t blob, int gu_type, int d_type) {
     if (gu_type == strata::kernels::exl3::kTypeEXL3 || d_type == strata::kernels::exl3::kTypeEXL3)
         return (blob + 255) / 256 * 256;
     size_t a = 16;
-    const size_t b1 = ggml_type_size((ggml_type) gu_type), b2 = ggml_type_size((ggml_type) d_type);
+    const size_t b1 = gu_type == gf::kTypeIQ3S_EXP4 ? (size_t) 136 : ggml_type_size((ggml_type) gu_type);
+    const size_t b2 = d_type == gf::kTypeIQ3S_EXP4 ? (size_t) 136 : ggml_type_size((ggml_type) d_type);
     if (b1 > 0) a = std::lcm(a, b1);
     if (b2 > 0) a = std::lcm(a, b2);
     return (blob + a - 1) / a * a;
@@ -763,7 +764,7 @@ struct Glm5Model::FastState {
         WSlot sh_gate, sh_up, sh_down;
         WSlot ffn_gate, ffn_up, ffn_down;
         int gu_type = 0, d_type = 0;
-        size_t blob = 0, down_off = 0, gu_bytes = 0, dn_bytes = 0;
+        size_t blob = 0, down_off = 0, gu_bytes = 0, dn_bytes = 0, disk_gu_bytes = 0, disk_blob = 0;
         // EXL3 (an exl3.txt pack): the routed experts' blob layout, and the indexer's q_b when it is an EXL3 matrix
         bool exl3 = false;
         strata::kernels::exl3::ExpertLayout xl;

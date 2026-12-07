@@ -6259,9 +6259,17 @@ bool mv_supported(int type) { return mv_type_ok(type) != 0 && ext_mv_type_ok(typ
 bool mv_supported_ext(int type) { return mv_type_ok(type) != 0; }   // glm-dsa B10.7: + Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL/F16
 bool mv_dsa(const MvJob* jobs, int n, cudaStream_t s, int cfg) { return ext_mv_dsa(jobs, n, s, cfg); }   // glm-dsa L1-4
 
+struct block_iq3s_exp4 {
+    half d;
+    uint16_t pad;
+    uint8_t scales[4];
+    uint8_t qs[128];
+};
+static_assert(sizeof(block_iq3s_exp4) == 136, "block_iq3s_exp4 must be 136 bytes");
+
 bool moe_supported(int type) {   // moe_gate_up's and moe_down's instantiations
     return type == 8 || type == 10 || type == 11 || type == 12 || type == 13 || type == 14 || type == 16 || type == 17 ||
-           type == 18 || type == 19 || type == 21 || type == 22 || type == 23 || type == 29;
+           type == 18 || type == 19 || type == 21 || type == 22 || type == 23 || type == 29 || type == kTypeIQ3S_EXP4;
 }
 
 int launch_errors() { return g_launch_errors.load(std::memory_order_relaxed) + exl3::launch_errors(); }
@@ -6283,6 +6291,7 @@ size_t row_bytes(int type, int64_t n_in) {
         case 17: return (size_t) (n_in / 256) * sizeof(block_iq2_xs);
         case 22: return (size_t) (n_in / 256) * sizeof(block_iq2_s);
         case 21: return (size_t) (n_in / 256) * sizeof(block_iq3_s);
+        case kTypeIQ3S_EXP4: return (size_t) (n_in / 256) * sizeof(block_iq3s_exp4);
         case 29: return (size_t) (n_in / 256) * sizeof(block_iq1_m);
         default: return ext_row_bytes(type, n_in);   // glm-dsa B10.7
     }
@@ -8447,6 +8456,112 @@ moe_gate_up_iq3s_musa_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
         q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + (size_t) ei * (n_ff / 32) + chunk, lane);
     }
 }
+
+__global__ void __launch_bounds__(256) iq3_expand_136_kernel(const block_iq3_s* __restrict__ src,
+                                                             block_iq3s_exp4* __restrict__ dst, int nb) {
+    __shared__ uint32_t s_grid[512];
+    load_tab<21>(s_grid);
+    __syncthreads();
+    const int sb = (int) blockIdx.x * 8 + (int) (threadIdx.x >> 5);
+    if (sb >= nb) return;
+    const int lane = (int) (threadIdx.x & 31);
+    const block_iq3_s& x = src[sb];
+    block_iq3s_exp4& y = dst[sb];
+    if (lane == 0) {
+        y.d = x.d;
+        y.pad = 0;
+        *(uint32_t*) y.scales = *(const uint32_t*) x.scales;
+    }
+    const int g = lane & 7, p = lane >> 3;
+    const uint8_t* qs = x.qs + 8 * g;
+    const uint32_t qh = x.qh[g];
+    const uint32_t g0 = s_grid[qs[2 * p + 0] | ((qh << (8 - 2 * p)) & 256u)];
+    const uint32_t g1 = s_grid[qs[2 * p + 1] | ((qh << (7 - 2 * p)) & 256u)];
+    const uint32_t sg = x.signs[4 * g + p];
+    uint32_t word = 0u;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const int a0 = (int) ((g0 >> (8 * j)) & 0xFFu);
+        const int a1 = (int) ((g1 >> (8 * j)) & 0xFFu);
+        const int v0 = ((sg >> (j + 0)) & 1u) ? -a0 : a0;
+        const int v1 = ((sg >> (j + 4)) & 1u) ? -a1 : a1;
+        const uint32_t n0 = (uint32_t) ((v0 + 15) >> 1);
+        const uint32_t n1 = (uint32_t) ((v1 + 15) >> 1);
+        word |= ((n0 | (n1 << 4)) << (8 * j));
+    }
+    ((uint32_t*) (y.qs + 16 * g))[p] = word;
+}
+
+__global__ void __launch_bounds__(1024)
+moe_gate_up_exp4_u32_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
+                            const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq,
+                            const uint8_t* __restrict__ gbase = nullptr) {
+    if (d.skip != nullptr && *d.skip) return;
+    const int ei = (int) blockIdx.y, chunk = (int) blockIdx.x;
+    if (ei >= k) return;
+    const unsigned long long ptr = d.plan_ptr[ei];
+    if (ptr == 0ull) return;
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ unsigned s_wu[128 * 8];
+    __shared__ float s_xd[128];
+    __shared__ int s_sw[128];
+    __shared__ float sg[GU_ROWS], su[GU_ROWS];
+
+    if (tid < 128) {
+        const block_q8_1* xb = xq + tid;
+        const int* q = (const int*) xb->qs;
+        unsigned sw = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned w = (unsigned) q[i] ^ 0x80808080u;
+            s_wu[tid * 8 + i] = w;
+            sw = __dp4a(w, 0x01010101u, sw);
+        }
+        s_xd[tid] = __low2float(xb->ds);
+        s_sw[tid] = (int) sw;
+    }
+    __syncthreads();
+
+    const uint8_t* __restrict__ blob = gbase + (size_t) ptr;
+    const size_t rb = (size_t) (n_embd / 256) * sizeof(block_iq3s_exp4);
+    const int r = chunk * GU_ROWS + warp;
+    const uint8_t* __restrict__ rg = blob + (size_t) r * rb;
+    const uint8_t* __restrict__ ru = blob + (size_t) (n_ff + r) * rb;
+
+    auto dot_row = [&](const uint8_t* __restrict__ row) -> float {
+        float acc = 0.0f;
+        for (int kk = lane; kk < 128; kk += 32) {
+            const int kbx = kk >> 3, g = kk & 7;
+            const block_iq3s_exp4* blk = (const block_iq3s_exp4*) row + kbx;
+            const uint4 q4 = *(const uint4*) (blk->qs + 16 * g);
+            const unsigned* wu = s_wu + kk * 8;
+            unsigned snw = 0u, sn4 = 0u;
+            unsigned n0 = q4.x & 0x0F0F0F0Fu, n1 = (q4.x >> 4) & 0x0F0F0F0Fu;
+            snw = __dp4a(n0, wu[0], snw); snw = __dp4a(n1, wu[1], snw); sn4 += n0 + n1;
+            n0 = q4.y & 0x0F0F0F0Fu; n1 = (q4.y >> 4) & 0x0F0F0F0Fu;
+            snw = __dp4a(n0, wu[2], snw); snw = __dp4a(n1, wu[3], snw); sn4 += n0 + n1;
+            n0 = q4.z & 0x0F0F0F0Fu; n1 = (q4.z >> 4) & 0x0F0F0F0Fu;
+            snw = __dp4a(n0, wu[4], snw); snw = __dp4a(n1, wu[5], snw); sn4 += n0 + n1;
+            n0 = q4.w & 0x0F0F0F0Fu; n1 = (q4.w >> 4) & 0x0F0F0F0Fu;
+            snw = __dp4a(n0, wu[6], snw); snw = __dp4a(n1, wu[7], snw); sn4 += n0 + n1;
+            const unsigned sn = __dp4a(sn4, 0x01010101u, 0u);
+            int sumi = 2 * (int) snw - 256 * (int) sn - 15 * s_sw[kk] + 61440;
+            sumi *= 1 + 2 * ((blk->scales[g >> 1] >> ((g & 1) * 4)) & 0x0F);
+            acc += __half2float(blk->d) * s_xd[kk] * sumi;
+        }
+        return warp_sum(acc);
+    };
+
+    const float s0 = dot_row(rg);
+    const float s1 = dot_row(ru);
+    if (lane == 0) { sg[warp] = s0; su[warp] = s1; }
+    __syncthreads();
+    if (warp == 0) {
+        const float g = fminf(sg[lane], limit);
+        const float u = fminf(fmaxf(su[lane], -limit), limit);
+        q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + (size_t) ei * (n_ff / 32) + chunk, lane);
+    }
+}
 #endif
 __global__ void __launch_bounds__(256) rdna_shared_down_kernel(const uint8_t* weights, int type,
                                                          const block_q8_1* h, int n_in,
@@ -8557,6 +8672,17 @@ bool iq3_expand(const void* src, void* dst, size_t n_blocks, cudaStream_t s) {
     iq3_expand_kernel<<<(nb + 255) / 256, 256, 0, s>>>((const uint8_t*) src, (uint8_t*) dst, nb);
     return cudaGetLastError() == cudaSuccess;
 }
+bool iq3_expand_136(const void* src, void* dst, size_t n_blocks, cudaStream_t s) {
+#ifdef STRATA_USE_MUSA
+    const int nb = (int) n_blocks;
+    if (nb <= 0) return true;
+    iq3_expand_136_kernel<<<(nb + 7) / 8, 256, 0, s>>>((const block_iq3_s*) src, (block_iq3s_exp4*) dst, nb);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) src; (void) dst; (void) n_blocks; (void) s;
+    return false;
+#endif
+}
 
 void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s) {
@@ -8609,6 +8735,22 @@ void moe_gate_up(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_ff, f
     // Maya-L's IQ3_S experts the 32-lane in-flight-load geometry never ran: the ledger reads 59.8 GB/s on
     // moe_gate_up type 21 against 215 GB/s for a dense Q6_K GEMV on the same card.  MAYA_HIP_EXPERTS_LEGACY=1 still
     // takes the old dispatch (rdna3_expert_device reads it) for an A/B.
+#ifdef STRATA_USE_MUSA
+    if (gu_type == kTypeIQ3S_EXP4 && n_embd == 4096 && n_ff % GU_ROWS == 0) {
+        const bool shared = sh_down && sh_out;
+        const dim3 grid(n_ff / GU_ROWS, k);
+        moe_gate_up_exp4_u32_kernel<<<grid, 32 * 32, 0, s>>>(
+            d, k, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq);
+        stage_ledger_tev(s, kTypeIQ3S_EXP4, (double) row_bytes(kTypeIQ3S_EXP4, n_embd) * 2.0 * (double) n_ff * (double) std::max(0, k));
+        if (shared) {
+            rdna_shared_down_kernel<<<(n_embd + 7) / 8, 256, 0, s>>>(
+                (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, n_embd, sh_out);
+            stage_ledger_tev(s, sh_type, (double) row_bytes(sh_type, n_ff_sh) * (double) n_embd);
+        }
+        launch_check("moe_gate_up_exp4");
+        return;
+    }
+#endif
     const bool gu_tuned_type = gu_type == 16 || (gu_type == 22 && gu22_tuned()) || gu_type == 21 || gu_type == 23;
     const bool tuned = gu_tuned_type && n_embd == 4096 && n_ff == 2048 && rdna3_expert_device(true, gu_type == 22 && gu22_tuned());
     if (gu_type == 22) note_gu22(tuned, 0);

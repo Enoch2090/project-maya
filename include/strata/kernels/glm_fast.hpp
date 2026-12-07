@@ -20,6 +20,7 @@ namespace strata::kernels::glmf {
 
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
+constexpr int kTypeIQ3S_EXP4 = 101;   // in-place 136-byte lossless 4-bit expanded IQ3_S
 
 /// y[r] = alpha * (W_r . x) + (bias ? bias[r] : 0) for r in [0, n_out).  Quantized types read
 /// `xq` (q8_1, n_in / 32 blocks); F32 / BF16 weights read `xf`.
@@ -565,6 +566,7 @@ void moe_cpu_wait_rows(const CpuWaitRows& w, int n, int n_embd, cudaStream_t s);
 /// R75: convert `n_blocks` packed IQ3_S blocks (110 B each) at `src` to the 262-byte expanded form at `dst`.
 /// Lossless: the values are the codebook's with the block's own signs, d and the scales copied unchanged.
 bool iq3_expand(const void* src, void* dst, size_t n_blocks, cudaStream_t s);
+bool iq3_expand_136(const void* src, void* dst, size_t n_blocks, cudaStream_t s);
 void moe_gate_up(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s);
 /// out[r] = (sum_i w_i * down_i(r) . h_i over the resident experts) [+ cpu_part[r]] + sh_out[r] (when given).

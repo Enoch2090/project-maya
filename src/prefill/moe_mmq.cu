@@ -110,7 +110,17 @@ bool supported(int t) {
     }
 }
 
+constexpr int kTypeIQ3S_EXP4 = 101;
+struct block_iq3s_exp4 {
+    half d;
+    uint16_t pad;
+    uint8_t scales[4];
+    uint8_t qs[128];
+};
+static_assert(sizeof(block_iq3s_exp4) == 136, "block_iq3s_exp4 must be 136 bytes");
+
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
+    if (t == kTypeIQ3S_EXP4) return (size_t) rows * (size_t) (cols / QK_K) * sizeof(block_iq3s_exp4);
     return (size_t) rows * (size_t) (cols / ggml_blck_size((ggml_type) t)) * ggml_type_size((ggml_type) t);
 }
 
@@ -265,7 +275,12 @@ void iota(int32_t* dst, int64_t n, void* stream) {
     ck(cudaGetLastError(), "iota");
 }
 
-bool to_f16_supported(int t) { return ggml_get_to_fp16_cuda((ggml_type) t) != nullptr; }
+bool to_f16_supported(int t) {
+#ifdef STRATA_USE_MUSA
+    if (t == kTypeIQ3S_EXP4) return true;
+#endif
+    return ggml_get_to_fp16_cuda((ggml_type) t) != nullptr;
+}
 
 // ---- fast IQ2_XXS / IQ2_S dequantization --------------------------------------------------------------
 // ggml's dequantize_row_iq2_xxs launches one 32-thread block a 256-value superblock: 512 bytes of output a block,
@@ -771,6 +786,8 @@ template <int SBS> __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_ke
 template <int SBS> __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
 template <int SBS> __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
 void deq_check_wide(int t, const void* w, const uint16_t* got, int64_t n, cudaStream_t s);
+template <int SBS> __global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
+__global__ void __launch_bounds__(512) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nb);
 #endif
 
 bool to_f16_multi_ok(int t, int64_t n, int count) {
@@ -779,6 +796,7 @@ bool to_f16_multi_ok(int t, int64_t n, int count) {
     const int64_t nsb = n / QK_K;
     if (nsb == 0 || nsb * QK_K != n) return false;
 #ifdef STRATA_USE_MUSA
+    if (t == kTypeIQ3S_EXP4) return true;
     if ((t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_Q5_K) && deq_wide_on()) return true;
 #endif
     if (!deq_fast_on() || !deq_smem_on()) return false;
@@ -798,6 +816,12 @@ bool to_f16_multi(int t, const void* const* w, uint16_t* dst, int64_t n, int cou
         srcs.p[k] = w[k];
     }
 #ifdef STRATA_USE_MUSA
+    if (t == kTypeIQ3S_EXP4 && ((uintptr_t) dst & 15u) == 0) {
+        const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
+        deq_exp4_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
+        ck(cudaGetLastError(), "to_f16 multi exp4");
+        return true;
+    }
     if (t == GGML_TYPE_IQ3_S && ((uintptr_t) dst & 15u) == 0) {
         const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
         deq_iq3s_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
@@ -1239,6 +1263,63 @@ __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, h
         *(uint2*) (yy + 32) = b;
     }
 }
+
+__global__ void __launch_bounds__(512) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nb) {
+    const int64_t sb = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 5);
+    if (sb >= nb) return;
+    const int lane = threadIdx.x & 31;
+    const int ib = lane & 7, il = lane >> 3;
+    const block_iq3s_exp4& x = ((const block_iq3s_exp4*) vx)[sb];
+    const float d = __half2float(x.d) * (float) (1 + 2 * ((x.scales[ib >> 1] >> (4 * (ib & 1))) & 0xf));
+    const uint32_t ww = ((const uint32_t*) (x.qs + 16 * ib))[il];
+    uint4 v;
+    uint16_t* p = (uint16_t*) &v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t bj = (ww >> (8 * j)) & 0xFFu;
+        p[j + 0] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj & 0xFu) - 15)));
+        p[j + 4] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj >> 4) - 15)));
+    }
+    *(uint4*) (y + sb * QK_K + 32 * ib + 8 * il) = v;
+}
+
+template <int SBS>
+__global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+    constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq3s_exp4);
+    constexpr size_t WORDS = BYTES / 16;
+    __shared__ __align__(16) uint8_t stg[16 * BYTES];
+    const int k = (int) blockIdx.y;
+    const int w = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
+    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_iq3s_exp4);
+    uint8_t* drun = stg + (size_t) w * BYTES;
+    if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
+        for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
+    } else if (sb0 < nsb) {
+        const size_t rem = (size_t) ((sb0 + SBS <= nsb) ? SBS : (nsb - sb0)) * sizeof(block_iq3s_exp4);
+        for (size_t i = (size_t) lane; i < rem; i += 32) drun[i] = srun[i];
+    }
+    __syncthreads();
+    half* out = dst + (size_t) k * (size_t) nsb * QK_K;
+    const int ib = lane & 7, il = lane >> 3;
+    for (int s = 0; s < SBS; ++s) {
+        const int64_t sb = sb0 + s;
+        if (sb >= nsb) break;
+        const block_iq3s_exp4& x = *(const block_iq3s_exp4*) (drun + (size_t) s * sizeof(block_iq3s_exp4));
+        const float d = __half2float(x.d) * (float) (1 + 2 * ((x.scales[ib >> 1] >> (4 * (ib & 1))) & 0xf));
+        const uint32_t ww = ((const uint32_t*) (x.qs + 16 * ib))[il];
+        uint4 v;
+        uint16_t* p = (uint16_t*) &v;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t bj = (ww >> (8 * j)) & 0xFFu;
+            p[j + 0] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj & 0xFu) - 15)));
+            p[j + 4] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj >> 4) - 15)));
+        }
+        *(uint4*) (out + sb * QK_K + 32 * ib + 8 * il) = v;
+    }
+}
 #endif
 
 // MAYA_GLM_DEQ_CHECK=1 covers the fast IQ2 bodies only; this is the same licence for every format the wide-CTA
@@ -1284,6 +1365,15 @@ bool to_f16(int t, const void* w, uint16_t* dst, int64_t n, void* stream) {
     }
     // chunk-cost: IQ3_S through the wide-CTA body (MAYA_GLM_DEQ_FAST, default off).  The 16-byte store needs
     // dst 16-byte aligned and whole superblocks; anything else falls through to ggml's kernel unchanged.
+#ifdef STRATA_USE_MUSA
+    if (t == kTypeIQ3S_EXP4 && n > 0 && n % QK_K == 0 && ((uintptr_t) dst & 15u) == 0) {
+        const int64_t nb = n / QK_K;
+        deq_exp4_fast_kernel<<<(unsigned) ((nb + 15) / 16), 512, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                             (half*) dst, nb);
+        ck(cudaGetLastError(), "to_f16 exp4 fast");
+        return true;
+    }
+#endif
     if (t == GGML_TYPE_IQ3_S && deq_wide_on() && n > 0 && n % QK_K == 0 &&
         ((uintptr_t) dst & 15u) == 0) {
         const int64_t nb = n / QK_K;

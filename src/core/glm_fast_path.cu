@@ -1064,6 +1064,8 @@ bool Glm5Model::fast_setup(std::string& err) {
                 Ly.dn_bytes = nl.x_part(2);
                 Ly.down_off = 2 * Ly.gu_bytes;
                 Ly.blob = 2 * Ly.gu_bytes + Ly.dn_bytes;
+                Ly.disk_gu_bytes = Ly.gu_bytes;
+                Ly.disk_blob = Ly.blob;
                 Ly.xl.cb = nl.x_cb;
                 for (int r = 0; r < 3; ++r) {
                     const size_t base = r == 0 ? 0 : r == 1 ? Ly.gu_bytes : Ly.down_off;
@@ -1079,6 +1081,8 @@ bool Glm5Model::fast_setup(std::string& err) {
                 Ly.dn_bytes = (size_t) nl.fmt.d_row * (size_t) g.n_embd;
                 Ly.down_off = 2 * Ly.gu_bytes;
                 Ly.blob = 2 * Ly.gu_bytes + Ly.dn_bytes;
+                Ly.disk_gu_bytes = Ly.gu_bytes;
+                Ly.disk_blob = Ly.blob;
                 if (!gf::moe_supported(Ly.gu_type) || !gf::moe_supported(Ly.d_type) ||
                     gf::row_bytes(Ly.gu_type, g.n_embd) != nl.fmt.gu_row ||
                     gf::row_bytes(Ly.d_type, g.n_ff_exp) != nl.fmt.d_row)
@@ -1680,6 +1684,58 @@ bool Glm5Model::fast_setup(std::string& err) {
                 }
             }
         }
+#ifdef STRATA_USE_MUSA
+        if (F->complete && !F->unified_memory && g.n_embd == 4096) {
+            static const bool exp4_on = [] {
+                const char* ev = getenv("MAYA_GLM_IQ3_EXP4");
+                return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+            }();
+            if (exp4_on) {
+                const size_t keep_mib = [] {
+                    const char* ev = getenv("MAYA_GLM_EXP4_RESERVE_MB");
+                    return ev != nullptr && ev[0] ? (size_t) std::max(512LL, std::atoll(ev)) : (size_t) 2800;
+                }();
+                const size_t base_k_extra = pf_ != nullptr ? tail_slots(prefill_borrow_bytes()) : 0;
+                const size_t base_pool = (size_t) (g.n_expert + gf::kSpares + (int) base_k_extra) * stride_sum;
+                const size_t free_after = free_b > base_pool ? (free_b - base_pool) : 0;
+                const size_t budget = free_after > (keep_mib << 20) ? (free_after - (keep_mib << 20)) : 0;
+                size_t extra_used = 0;
+                int n_exp4 = 0, n_moe = 0;
+                const size_t new_gu_bytes = (size_t) g.n_ff_exp * (size_t) (g.n_embd / 256) * 136;
+                for (int il = l0_; il < lt_; ++il) {
+                    auto& Ly = F->L[(size_t) il];
+                    if (!Ly.moe) continue;
+                    ++n_moe;
+                    if (Ly.exl3 || Ly.gu_type != 21) continue;
+                    const size_t old_st = slot_stride(il);
+                    const size_t new_blob = 2 * new_gu_bytes + Ly.dn_bytes;
+                    const size_t new_st = glmfast::expert_stride(new_blob, gf::kTypeIQ3S_EXP4, Ly.d_type);
+                    const size_t delta = (size_t) (g.n_expert + gf::kSpares) * (new_st - old_st);
+                    if (extra_used + delta <= budget) {
+                        Ly.gu_type = gf::kTypeIQ3S_EXP4;
+                        Ly.gu_bytes = new_gu_bytes;
+                        Ly.down_off = 2 * new_gu_bytes;
+                        Ly.blob = new_blob;
+                        extra_used += delta;
+                        ++n_exp4;
+                    }
+                }
+                if (n_exp4 > 0) {
+                    stride_sum = 0;
+                    stride_max = 0;
+                    for (int il = l0_; il < lt_; ++il)
+                        if (F->L[(size_t) il].moe) {
+                            stride_sum += slot_stride(il);
+                            stride_max = std::max(stride_max, slot_stride(il));
+                        }
+                    const int new_k_extra = pf_ != nullptr ? tail_slots(prefill_borrow_bytes()) : 0;
+                    per = g.n_expert + gf::kSpares + new_k_extra;
+                    std::fprintf(stderr, "glm fast: CUDA%d in-place IQ3_S->EXP4 (136 B): %d/%d MoE layers (+%.2f GB, reserve %zu MiB)\n",
+                                 dev_, n_exp4, n_moe, (double) extra_used / 1073741824.0, keep_mib);
+                }
+            }
+        }
+#endif
         if (pf_ != nullptr) {
             k_extra = tail_slots(prefill_borrow_bytes());
             // (the prestage buffer is the part that can shrink: to what the pool can lend, else none)
@@ -1950,7 +2006,7 @@ bool Glm5Model::fast_setup(std::string& err) {
         std::vector<int64_t> cls_required;
         for (int il = l0_; il < lt_; ++il) {
             if (!F->L[(size_t) il].moe) continue;
-            const size_t st = (F->L[(size_t) il].blob + 4095u) & ~(size_t) 4095u;
+            const size_t st = (F->L[(size_t) il].disk_blob + 4095u) & ~(size_t) 4095u;
             int c = -1;
             for (size_t k = 0; k < cls_stride.size(); ++k)
                 if (cls_stride[k] == st) c = (int) k;
@@ -4714,16 +4770,26 @@ bool Glm5Model::fast_warm(std::string& err) {
         const auto& nb = pack_layers_[(size_t) b.il];
         const int shard_a = na.x_cb >= 0 ? na.x_shard[(size_t) a.e * 9] : na.gate_shard;
         const uint64_t off_a = na.x_cb >= 0 ? na.x_off[(size_t) a.e * 9]
-                                            : na.gate_off + (uint64_t) a.e * F->L[(size_t) a.il].gu_bytes;
+                                            : na.gate_off + (uint64_t) a.e * F->L[(size_t) a.il].disk_gu_bytes;
         const int shard_b = nb.x_cb >= 0 ? nb.x_shard[(size_t) b.e * 9] : nb.gate_shard;
         const uint64_t off_b = nb.x_cb >= 0 ? nb.x_off[(size_t) b.e * 9]
-                                            : nb.gate_off + (uint64_t) b.e * F->L[(size_t) b.il].gu_bytes;
+                                            : nb.gate_off + (uint64_t) b.e * F->L[(size_t) b.il].disk_gu_bytes;
         return std::make_pair(shard_a, off_a) < std::make_pair(shard_b, off_b);
     });
     for (size_t i = 0; i < jobs.size(); ++i) n_moved += jobs[i].dst != slot_order[i];
     // stream them: 8 experts per batch, 3 slices each in parallel; VRAM ones through the pinned staging
-    size_t done_bytes = 0, total_bytes = 0;
-    for (const auto& j : jobs) total_bytes += F->L[(size_t) j.il].blob;
+    size_t done_bytes = 0, total_bytes = 0, max_exp4_src = 0;
+    for (const auto& j : jobs) {
+        total_bytes += F->L[(size_t) j.il].disk_blob;
+        if (j.vram && F->L[(size_t) j.il].gu_type == gf::kTypeIQ3S_EXP4)
+            max_exp4_src = std::max(max_exp4_src, 2 * F->L[(size_t) j.il].disk_gu_bytes);
+    }
+    uint8_t* dev_exp4_src = nullptr;
+    if (max_exp4_src > 0 && cudaMalloc((void**) &dev_exp4_src, max_exp4_src) != cudaSuccess) {
+        cudaGetLastError();
+        err = "glm fast: temporary GPU staging for IQ3_S->EXP4 did not allocate";
+        return false;
+    }
     int last_pct = -1;
     std::vector<glmwarm::Piece> pc;   // glm-dsa B8.1: a file-order batch's reads
     for (size_t b = 0; b < jobs.size(); b += 8) {
@@ -4738,12 +4804,12 @@ bool Glm5Model::fast_warm(std::string& err) {
                 return;
             }
             const Shard& sh = pack_shards_[(size_t) (role == 0 ? nl.gate_shard : role == 1 ? nl.up_shard : nl.down_shard)];
-            const uint64_t off = role == 0   ? nl.gate_off + (uint64_t) J.e * Ly.gu_bytes
-                                 : role == 1 ? nl.up_off + (uint64_t) J.e * Ly.gu_bytes
+            const uint64_t off = role == 0   ? nl.gate_off + (uint64_t) J.e * Ly.disk_gu_bytes
+                                 : role == 1 ? nl.up_off + (uint64_t) J.e * Ly.disk_gu_bytes
                                              : nl.down_off + (uint64_t) J.e * Ly.dn_bytes;
-            const size_t len = role == 2 ? Ly.dn_bytes : Ly.gu_bytes;
+            const size_t len = role == 2 ? Ly.dn_bytes : Ly.disk_gu_bytes;
             uint8_t* base = J.vram ? F->stage[(size_t) (job / 3)] : J.dst;
-            uint8_t* d = base + (role == 0 ? 0 : role == 1 ? Ly.gu_bytes : 2 * Ly.gu_bytes);
+            uint8_t* d = base + (role == 0 ? 0 : role == 1 ? Ly.disk_gu_bytes : 2 * Ly.disk_gu_bytes);
             if (!glmtier::read_split(F->tier.get(), J.il, J.vram ? nullptr : J.dst, (size_t) (d - base), len, [&](uint8_t* b) { read_slice(sh, off, len, b); }))   // glm-dsa B8.4
             read_slice(sh, off, len, d);
         };
@@ -4758,8 +4824,8 @@ bool Glm5Model::fast_warm(std::string& err) {
                     continue;
                 }
                 const uint64_t e = (uint64_t) J.e;
-                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k});
-                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * Ly.gu_bytes, Ly.gu_bytes, 3 * k + 1});
+                pc.push_back(glmwarm::Piece{nl.gate_shard, nl.gate_off + e * Ly.disk_gu_bytes, Ly.disk_gu_bytes, 3 * k});
+                pc.push_back(glmwarm::Piece{nl.up_shard, nl.up_off + e * Ly.disk_gu_bytes, Ly.disk_gu_bytes, 3 * k + 1});
                 pc.push_back(glmwarm::Piece{nl.down_shard, nl.down_off + e * Ly.dn_bytes, Ly.dn_bytes, 3 * k + 2});
             }
             glmwarm::read_order(pc);
@@ -4772,9 +4838,19 @@ bool Glm5Model::fast_warm(std::string& err) {
         }
         for (int k = 0; k < nb; ++k) {
             const Job& J = jobs[b + (size_t) k];
-            if (J.vram)
-                cudaMemcpyAsync(J.dst, F->stage[(size_t) k], F->L[(size_t) J.il].blob, cudaMemcpyHostToDevice, F->copy);
-            done_bytes += F->L[(size_t) J.il].blob;
+            const auto& Ly = F->L[(size_t) J.il];
+            if (J.vram) {
+                if (Ly.gu_type == gf::kTypeIQ3S_EXP4) {
+                    const size_t gu2 = 2 * Ly.disk_gu_bytes;
+                    cudaMemcpyAsync(dev_exp4_src, F->stage[(size_t) k], gu2, cudaMemcpyHostToDevice, F->copy);
+                    gf::iq3_expand_136(dev_exp4_src, J.dst, gu2 / 110, F->copy);
+                    cudaMemcpyAsync(J.dst + Ly.down_off, F->stage[(size_t) k] + gu2, Ly.dn_bytes,
+                                    cudaMemcpyHostToDevice, F->copy);
+                } else {
+                    cudaMemcpyAsync(J.dst, F->stage[(size_t) k], Ly.blob, cudaMemcpyHostToDevice, F->copy);
+                }
+            }
+            done_bytes += Ly.disk_blob;
         }
         cudaStreamSynchronize(F->copy);
         const int pct = (int) (100.0 * (double) done_bytes / (double) std::max<size_t>(1, total_bytes));
@@ -4785,6 +4861,7 @@ bool Glm5Model::fast_warm(std::string& err) {
                          (double) done_bytes / 1e9, (double) total_bytes / 1e9, s);
         }
     }
+    if (dev_exp4_src != nullptr) cudaFree(dev_exp4_src);
     if (const cudaError_t ue = upload_staged(F->stage.empty() ? nullptr : F->stage[0], F->stage_bytes, F->tab, th.data(),
                                              th.size() * sizeof(unsigned long long));
         ue != cudaSuccess) {
