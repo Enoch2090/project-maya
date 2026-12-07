@@ -765,13 +765,24 @@ bool to_f16_multi_on() {
 // they can have different types - the packs use IQ2_XXS for gate/up and IQ2_S for down, but some layers carry a
 // third type for down that only ggml's own kernel covers.  Asking first is what keeps the batch from
 // dequantizing one matrix batched and then re-doing BOTH in the fallback loop (measured: 31% slower).
+#ifdef STRATA_USE_MUSA
+bool deq_wide_on();
+template <int SBS> __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
+template <int SBS> __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
+template <int SBS> __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
+void deq_check_wide(int t, const void* w, const uint16_t* got, int64_t n, cudaStream_t s);
+#endif
+
 bool to_f16_multi_ok(int t, int64_t n, int count) {
     if (!to_f16_multi_on()) return false;
-    if (!deq_fast_on() || !deq_smem_on()) return false;
     if (count < 2 || count > 32) return false;
-    if (t != GGML_TYPE_IQ2_XXS && t != GGML_TYPE_IQ2_S) return false;
     const int64_t nsb = n / QK_K;
     if (nsb == 0 || nsb * QK_K != n) return false;
+#ifdef STRATA_USE_MUSA
+    if ((t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_Q5_K) && deq_wide_on()) return true;
+#endif
+    if (!deq_fast_on() || !deq_smem_on()) return false;
+    if (t != GGML_TYPE_IQ2_XXS && t != GGML_TYPE_IQ2_S) return false;
     const int spb = t == GGML_TYPE_IQ2_S ? deq_spb_dn() : 8;
     return nsb % (int64_t) spb == 0;
 }
@@ -786,6 +797,29 @@ bool to_f16_multi(int t, const void* const* w, uint16_t* dst, int64_t n, int cou
         if (w[k] == nullptr) return false;
         srcs.p[k] = w[k];
     }
+#ifdef STRATA_USE_MUSA
+    if (t == GGML_TYPE_IQ3_S && ((uintptr_t) dst & 15u) == 0) {
+        const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
+        deq_iq3s_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
+        ck(cudaGetLastError(), "to_f16 multi iq3s");
+        deq_check_wide(t, w[0], dst, n, s);
+        return true;
+    }
+    if (t == GGML_TYPE_IQ4_XS && ((uintptr_t) dst & 7u) == 0) {
+        const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
+        deq_iq4xs_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
+        ck(cudaGetLastError(), "to_f16 multi iq4xs");
+        deq_check_wide(t, w[0], dst, n, s);
+        return true;
+    }
+    if (t == GGML_TYPE_Q5_K && ((uintptr_t) dst & 7u) == 0) {
+        const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
+        deq_q5k_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
+        ck(cudaGetLastError(), "to_f16 multi q5k");
+        deq_check_wide(t, w[0], dst, n, s);
+        return true;
+    }
+#endif
     // R35(w1): MAYA_GLM_DEQ_SMEM_SRC=0 keeps the global-source body (the A/B arm); default on is the
     // shared-source one, worth 1.337x on the dequant's write bandwidth (see deq_multi_ssrc_kernel).
     static const int ssrc_sbs = [] {
@@ -890,10 +924,38 @@ static __device__ __forceinline__ void deq_iq3s_row(const block_iq3_s& x, half* 
     *(uint4*) (yy + 32 * ib + 8 * il) = v;
 }
 
-__global__ void deq_iq3s_fast_kernel(const void* vx, half* y, int64_t nb) {
+__global__ void __launch_bounds__(512) deq_iq3s_fast_kernel(const void* vx, half* y, int64_t nb) {
+#ifdef STRATA_USE_MUSA
+    __shared__ uint32_t s_grid[512];
+    s_grid[threadIdx.x] = iq3s_grid[threadIdx.x];
+    __syncthreads();
+    const int64_t sb = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 5);
+    if (sb >= nb) return;
+    const int lane = threadIdx.x & 31;
+    const block_iq3_s& x = ((const block_iq3_s*) vx)[sb];
+    half* yy = y + sb * QK_K;
+    const int il = lane >> 3, ib = lane & 7;
+    const uint8_t* qs = x.qs + 8 * ib;
+    const uint32_t qh = x.qh[ib];
+    const uint32_t g1 = s_grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256u)];
+    const uint32_t g2 = s_grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256u)];
+    const float d = __half2float(x.d) * (float) (1 + 2 * ((x.scales[ib >> 1] >> (4 * (ib & 1))) & 0xf));
+    const uint32_t signs = x.signs[4 * ib + il];
+    uint4 v;
+    uint16_t* p = (uint16_t*) &v;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint16_t h0 = __half_as_ushort(__float2half(d * (float) ((g1 >> (8 * j)) & 0xFFu)));
+        const uint16_t h1 = __half_as_ushort(__float2half(d * (float) ((g2 >> (8 * j)) & 0xFFu)));
+        p[j + 0] = h0 ^ (uint16_t) (((signs >> (j + 0)) & 1u) << 15);
+        p[j + 4] = h1 ^ (uint16_t) (((signs >> (j + 4)) & 1u) << 15);
+    }
+    *(uint4*) (yy + 32 * ib + 8 * il) = v;
+#else
     const int64_t sb = (int64_t) blockIdx.x * 4 + threadIdx.x / 32;
     if (sb >= nb) return;
     deq_iq3s_row(((const block_iq3_s*) vx)[sb], y + sb * QK_K, (int) (threadIdx.x % 32));
+#endif
 }
 
 // The same recipe for the down matrix's second format (34 of the 42 MoE layers are IQ4_XS): ggml runs
@@ -917,10 +979,36 @@ static __device__ __forceinline__ void deq_iq4xs_row(const block_iq4_xs& x, half
     *(uint2*) (y + 16) = b;
 }
 
-__global__ void deq_iq4xs_fast_kernel(const void* vx, half* y, int64_t nb) {
+__global__ void __launch_bounds__(512) deq_iq4xs_fast_kernel(const void* vx, half* y, int64_t nb) {
+#ifdef STRATA_USE_MUSA
+    __shared__ float s_kv[16];
+    if (threadIdx.x < 16) s_kv[threadIdx.x] = (float) kvalues_iq4nl[threadIdx.x];
+    __syncthreads();
+    const int64_t sb = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 5);
+    if (sb >= nb) return;
+    const int lane = threadIdx.x & 31;
+    const block_iq4_xs& x = ((const block_iq4_xs*) vx)[sb];
+    const int il = lane >> 3, ib = lane & 7;
+    half* yy = y + sb * QK_K + 32 * ib + 4 * il;
+    const uint32_t w = *(const uint32_t*) (x.qs + 16 * ib + 4 * il);
+    const float d = __half2float(x.d) *
+                    (float) ((((x.scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xf) | (((x.scales_h >> (2 * ib)) & 3) << 4)) - 32);
+    uint2 a, b;
+    uint16_t* pa = (uint16_t*) &a;
+    uint16_t* pb = (uint16_t*) &b;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const uint32_t bj = (w >> (8 * j)) & 0xFFu;
+        pa[j] = __half_as_ushort(__float2half(d * s_kv[bj & 0xfu]));
+        pb[j] = __half_as_ushort(__float2half(d * s_kv[bj >> 4]));
+    }
+    *(uint2*) (yy + 0) = a;
+    *(uint2*) (yy + 16) = b;
+#else
     const int64_t sb = (int64_t) blockIdx.x * 8 + threadIdx.x / 32;
     if (sb >= nb) return;
     deq_iq4xs_row(((const block_iq4_xs*) vx)[sb], y + sb * QK_K, (int) (threadIdx.x % 32));
+#endif
 }
 
 
@@ -960,11 +1048,198 @@ static __device__ __forceinline__ void deq_q5k_row(const block_q5_K& x, half* yy
                                            d2 * ((ql[1] >> 4) + (qh[1] & hm ? 16 : 0)) - m2);
 }
 
-__global__ void deq_q5k_fast_kernel(const void* vx, half* y, int64_t nb) {
+__global__ void __launch_bounds__(512) deq_q5k_fast_kernel(const void* vx, half* y, int64_t nb) {
+#ifdef STRATA_USE_MUSA
+    const int64_t sb = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 5);
+    if (sb >= nb) return;
+    const int lane = threadIdx.x & 31;
+    const block_q5_K& x = ((const block_q5_K*) vx)[sb];
+    const int il = lane >> 3, ir = lane & 7, is = 2 * il;
+    half* yy = y + sb * QK_K + 64 * il + 4 * ir;
+    const float dall = __half2float(__low2half(x.dm)), dmin = __half2float(__high2half(x.dm));
+    const uint32_t ql4 = *(const uint32_t*) (x.qs + 32 * il + 4 * ir);
+    const uint32_t qh4 = *(const uint32_t*) (x.qh + 4 * ir);
+    uint8_t sc, m;
+    deq_q5k_scale_min(is + 0, x.scales, sc, m);
+    const float d1 = dall * sc, m1 = dmin * m;
+    deq_q5k_scale_min(is + 1, x.scales, sc, m);
+    const float d2 = dall * sc, m2 = dmin * m;
+    const uint8_t hm1 = (uint8_t) (1u << (2 * il));
+    const uint8_t hm2 = (uint8_t) (hm1 << 1);
+    uint2 a, b;
+    half2* ha = (half2*) &a;
+    half2* hb = (half2*) &b;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const uint32_t l0 = (ql4 >> (16 * p + 0)) & 0xFFu;
+        const uint32_t l1 = (ql4 >> (16 * p + 8)) & 0xFFu;
+        const uint32_t h0 = (qh4 >> (16 * p + 0)) & 0xFFu;
+        const uint32_t h1 = (qh4 >> (16 * p + 8)) & 0xFFu;
+        ha[p] = __floats2half2_rn(d1 * ((l0 & 0xFu) + ((h0 & hm1) ? 16 : 0)) - m1,
+                                  d1 * ((l1 & 0xFu) + ((h1 & hm1) ? 16 : 0)) - m1);
+        hb[p] = __floats2half2_rn(d2 * ((l0 >> 4) + ((h0 & hm2) ? 16 : 0)) - m2,
+                                  d2 * ((l1 >> 4) + ((h1 & hm2) ? 16 : 0)) - m2);
+    }
+    *(uint2*) (yy + 0) = a;
+    *(uint2*) (yy + 32) = b;
+#else
     const int64_t sb = (int64_t) blockIdx.x * 4 + threadIdx.x / 64;
     if (sb >= nb) return;
     deq_q5k_row(((const block_q5_K*) vx)[sb], y + sb * QK_K, (int) (threadIdx.x % 64));
+#endif
 }
+
+#ifdef STRATA_USE_MUSA
+// Batched multi-expert + shared-memory source staging (SBS=8) for IQ3_S, IQ4_XS, Q5_K.
+// 16 warps x 8 superblocks = 128 superblocks/CTA; 8*110=880B, 8*136=1088B, 8*176=1408B are exact multiples of 16B.
+template <int SBS>
+__global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+    constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq3_s);
+    constexpr size_t WORDS = BYTES / 16;
+    __shared__ __align__(16) uint8_t stg[16 * BYTES];
+    __shared__ uint32_t s_grid[512];
+    s_grid[threadIdx.x] = iq3s_grid[threadIdx.x];
+
+    const int k = (int) blockIdx.y;
+    const int w = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
+    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_iq3_s);
+    uint8_t* drun = stg + (size_t) w * BYTES;
+    if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
+        for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
+    } else if (sb0 < nsb) {
+        const size_t rem = (size_t) ((sb0 + SBS <= nsb) ? SBS : (nsb - sb0)) * sizeof(block_iq3_s);
+        for (size_t i = (size_t) lane; i < rem; i += 32) drun[i] = srun[i];
+    }
+    __syncthreads();
+
+    half* out = dst + (size_t) k * (size_t) nsb * QK_K;
+    const int il = lane >> 3, ib = lane & 7;
+    for (int s = 0; s < SBS; ++s) {
+        const int64_t sb = sb0 + s;
+        if (sb >= nsb) break;
+        const block_iq3_s& x = *(const block_iq3_s*) (drun + (size_t) s * sizeof(block_iq3_s));
+        const uint8_t* qs = x.qs + 8 * ib;
+        const uint32_t qh = x.qh[ib];
+        const uint32_t g1 = s_grid[qs[2 * il + 0] | ((qh << (8 - 2 * il)) & 256u)];
+        const uint32_t g2 = s_grid[qs[2 * il + 1] | ((qh << (7 - 2 * il)) & 256u)];
+        const float d = __half2float(x.d) * (float) (1 + 2 * ((x.scales[ib >> 1] >> (4 * (ib & 1))) & 0xf));
+        const uint32_t signs = x.signs[4 * ib + il];
+        uint4 v;
+        uint16_t* p = (uint16_t*) &v;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t h0 = __half_as_ushort(__float2half(d * (float) ((g1 >> (8 * j)) & 0xFFu)));
+            const uint16_t h1 = __half_as_ushort(__float2half(d * (float) ((g2 >> (8 * j)) & 0xFFu)));
+            p[j + 0] = h0 ^ (uint16_t) (((signs >> (j + 0)) & 1u) << 15);
+            p[j + 4] = h1 ^ (uint16_t) (((signs >> (j + 4)) & 1u) << 15);
+        }
+        *(uint4*) (out + sb * QK_K + 32 * ib + 8 * il) = v;
+    }
+}
+
+template <int SBS>
+__global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+    constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq4_xs);
+    constexpr size_t WORDS = BYTES / 16;
+    __shared__ __align__(16) uint8_t stg[16 * BYTES];
+    __shared__ float s_kv[16];
+    if (threadIdx.x < 16) s_kv[threadIdx.x] = (float) kvalues_iq4nl[threadIdx.x];
+
+    const int k = (int) blockIdx.y;
+    const int w = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
+    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_iq4_xs);
+    uint8_t* drun = stg + (size_t) w * BYTES;
+    if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
+        for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
+    } else if (sb0 < nsb) {
+        const size_t rem = (size_t) ((sb0 + SBS <= nsb) ? SBS : (nsb - sb0)) * sizeof(block_iq4_xs);
+        for (size_t i = (size_t) lane; i < rem; i += 32) drun[i] = srun[i];
+    }
+    __syncthreads();
+
+    half* out = dst + (size_t) k * (size_t) nsb * QK_K;
+    const int il = lane >> 3, ib = lane & 7;
+    for (int s = 0; s < SBS; ++s) {
+        const int64_t sb = sb0 + s;
+        if (sb >= nsb) break;
+        const block_iq4_xs& x = *(const block_iq4_xs*) (drun + (size_t) s * sizeof(block_iq4_xs));
+        half* yy = out + sb * QK_K + 32 * ib + 4 * il;
+        const uint32_t ww = *(const uint32_t*) (x.qs + 16 * ib + 4 * il);
+        const float d = __half2float(x.d) *
+                        (float) ((((x.scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xf) | (((x.scales_h >> (2 * ib)) & 3) << 4)) - 32);
+        uint2 a, b;
+        uint16_t* pa = (uint16_t*) &a;
+        uint16_t* pb = (uint16_t*) &b;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t bj = (ww >> (8 * j)) & 0xFFu;
+            pa[j] = __half_as_ushort(__float2half(d * s_kv[bj & 0xfu]));
+            pb[j] = __half_as_ushort(__float2half(d * s_kv[bj >> 4]));
+        }
+        *(uint2*) (yy + 0) = a;
+        *(uint2*) (yy + 16) = b;
+    }
+}
+
+template <int SBS>
+__global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+    constexpr size_t BYTES = (size_t) SBS * sizeof(block_q5_K);
+    constexpr size_t WORDS = BYTES / 16;
+    __shared__ __align__(16) uint8_t stg[16 * BYTES];
+    const int k = (int) blockIdx.y;
+    const int w = (int) (threadIdx.x >> 5);
+    const int lane = (int) (threadIdx.x & 31);
+    const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
+    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_q5_K);
+    uint8_t* drun = stg + (size_t) w * BYTES;
+    if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
+        for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
+    } else if (sb0 < nsb) {
+        const size_t rem = (size_t) ((sb0 + SBS <= nsb) ? SBS : (nsb - sb0)) * sizeof(block_q5_K);
+        for (size_t i = (size_t) lane; i < rem; i += 32) drun[i] = srun[i];
+    }
+    __syncthreads();
+
+    half* out = dst + (size_t) k * (size_t) nsb * QK_K;
+    const int il = lane >> 3, ir = lane & 7, is = 2 * il;
+    const uint8_t hm1 = (uint8_t) (1u << (2 * il));
+    const uint8_t hm2 = (uint8_t) (hm1 << 1);
+    for (int s = 0; s < SBS; ++s) {
+        const int64_t sb = sb0 + s;
+        if (sb >= nsb) break;
+        const block_q5_K& x = *(const block_q5_K*) (drun + (size_t) s * sizeof(block_q5_K));
+        half* yy = out + sb * QK_K + 64 * il + 4 * ir;
+        const float dall = __half2float(__low2half(x.dm)), dmin = __half2float(__high2half(x.dm));
+        const uint32_t ql4 = *(const uint32_t*) (x.qs + 32 * il + 4 * ir);
+        const uint32_t qh4 = *(const uint32_t*) (x.qh + 4 * ir);
+        uint8_t sc, m;
+        deq_q5k_scale_min(is + 0, x.scales, sc, m);
+        const float d1 = dall * sc, m1 = dmin * m;
+        deq_q5k_scale_min(is + 1, x.scales, sc, m);
+        const float d2 = dall * sc, m2 = dmin * m;
+        uint2 a, b;
+        half2* ha = (half2*) &a;
+        half2* hb = (half2*) &b;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const uint32_t l0 = (ql4 >> (16 * p + 0)) & 0xFFu;
+            const uint32_t l1 = (ql4 >> (16 * p + 8)) & 0xFFu;
+            const uint32_t h0 = (qh4 >> (16 * p + 0)) & 0xFFu;
+            const uint32_t h1 = (qh4 >> (16 * p + 8)) & 0xFFu;
+            ha[p] = __floats2half2_rn(d1 * ((l0 & 0xFu) + ((h0 & hm1) ? 16 : 0)) - m1,
+                                      d1 * ((l1 & 0xFu) + ((h1 & hm1) ? 16 : 0)) - m1);
+            hb[p] = __floats2half2_rn(d2 * ((l0 >> 4) + ((h0 & hm2) ? 16 : 0)) - m2,
+                                      d2 * ((l1 >> 4) + ((h1 & hm2) ? 16 : 0)) - m2);
+        }
+        *(uint2*) (yy + 0) = a;
+        *(uint2*) (yy + 32) = b;
+    }
+}
+#endif
 
 // MAYA_GLM_DEQ_CHECK=1 covers the fast IQ2 bodies only; this is the same licence for every format the wide-CTA
 // bodies take (IQ3_S, IQ4_XS): run ggml's kernel over the same blob into a scratch, compare element for element,
@@ -1012,25 +1287,40 @@ bool to_f16(int t, const void* w, uint16_t* dst, int64_t n, void* stream) {
     if (t == GGML_TYPE_IQ3_S && deq_wide_on() && n > 0 && n % QK_K == 0 &&
         ((uintptr_t) dst & 15u) == 0) {
         const int64_t nb = n / QK_K;
+#ifdef STRATA_USE_MUSA
+        deq_iq3s_fast_kernel<<<(unsigned) ((nb + 15) / 16), 512, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                             (half*) dst, nb);
+#else
         deq_iq3s_fast_kernel<<<(unsigned) ((nb + 3) / 4), 128, 0, (cudaStream_t) stream>>>((const void*) w,
                                                                                            (half*) dst, nb);
+#endif
         ck(cudaGetLastError(), "to_f16 iq3s fast");
         deq_check_wide(t, w, dst, n, (cudaStream_t) stream);
         return true;
     }
     if (t == GGML_TYPE_IQ4_XS && deq_wide_on() && n > 0 && n % QK_K == 0 && ((uintptr_t) dst & 7u) == 0) {
         const int64_t nb = n / QK_K;
+#ifdef STRATA_USE_MUSA
+        deq_iq4xs_fast_kernel<<<(unsigned) ((nb + 15) / 16), 512, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                              (half*) dst, nb);
+#else
         deq_iq4xs_fast_kernel<<<(unsigned) ((nb + 7) / 8), 256, 0, (cudaStream_t) stream>>>((const void*) w,
                                                                                             (half*) dst, nb);
+#endif
         ck(cudaGetLastError(), "to_f16 iq4xs fast");
         deq_check_wide(t, w, dst, n, (cudaStream_t) stream);
         return true;
     }
-    // Q5_K through the same wide-CTA body; the half2 stores need dst 4-byte aligned, whole superblocks otherwise.
-    if (t == GGML_TYPE_Q5_K && deq_wide_on() && n > 0 && n % QK_K == 0 && ((uintptr_t) dst & 3u) == 0) {
+    // Q5_K through the same wide-CTA body; MUSA uses 32-thread/sb uint2 stores (8-byte aligned).
+    if (t == GGML_TYPE_Q5_K && deq_wide_on() && n > 0 && n % QK_K == 0 && ((uintptr_t) dst & 7u) == 0) {
         const int64_t nb = n / QK_K;
+#ifdef STRATA_USE_MUSA
+        deq_q5k_fast_kernel<<<(unsigned) ((nb + 15) / 16), 512, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                            (half*) dst, nb);
+#else
         deq_q5k_fast_kernel<<<(unsigned) ((nb + 4 - 1) / 4), 256, 0, (cudaStream_t) stream>>>((const void*) w,
                                                                                                  (half*) dst, nb);
+#endif
         ck(cudaGetLastError(), "to_f16 q5k fast");
         deq_check_wide(t, w, dst, n, (cudaStream_t) stream);
         return true;

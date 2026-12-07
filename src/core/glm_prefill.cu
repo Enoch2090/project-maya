@@ -281,6 +281,135 @@ __global__ void bf16_to_f16(const uint16_t* __restrict__ src, uint16_t* __restri
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = __half_as_ushort(__float2half(__uint_as_float((uint32_t) src[i] << 16)));
 }
+#ifdef STRATA_USE_MUSA
+__device__ __forceinline__ float pf_warp_max(float v) {
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ float pf_warp_sum(float v) {
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__global__ void pf_f32_to_f16_vec4(const float* __restrict__ src, __half* __restrict__ dst, size_t n4) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = ((const float4*) src)[i];
+    uint2 h;
+    ((__half2*) &h.x)[0] = __floats2half2_rn(v.x, v.y);
+    ((__half2*) &h.y)[0] = __floats2half2_rn(v.z, v.w);
+    ((uint2*) dst)[i] = h;
+}
+// Coalesced 16B gather of latent rows [bn, ns_pad, 512] FP16 for muBLAS sparse MLA attention.
+__global__ void pf_gather_lat_batch(const uint16_t* __restrict__ lat, const int* __restrict__ cells_all,
+                                    const int* __restrict__ n_sel_arr, int t0, int n_sel_max, int ns_pad,
+                                    uint16_t* __restrict__ out) {
+    const int s = (int) blockIdx.x * 4 + (int) (threadIdx.x >> 6);
+    const int c8 = (int) (threadIdx.x & 63);
+    const int b = (int) blockIdx.y;
+    if (s >= ns_pad) return;
+    const int t = t0 + b;
+    const int ns = n_sel_arr[t];
+    int cell = -1;
+    if (s < ns) cell = cells_all[(size_t) t * n_sel_max + s];
+    const uint4 v = (cell >= 0) ? ((const uint4*) (lat + (size_t) 512 * cell))[c8] : make_uint4(0u, 0u, 0u, 0u);
+    ((uint4*) (out + ((size_t) b * ns_pad + s) * 512))[c8] = v;
+}
+// Single-pass register-cached softmax (ns_pad <= 2304) with general fallback for larger ns_pad.
+// Scores S are already pre-scaled by alpha=scale in the Q*L^T GEMM.
+__global__ void __launch_bounds__(256) pf_softmax_s_to_p16(const float* __restrict__ S, const int* __restrict__ cells_all,
+                                                           const int* __restrict__ n_sel_arr, int t0, int n_sel_max,
+                                                           int n_head, int ns_pad, __half* __restrict__ P16) {
+    const int h = (int) blockIdx.x, b = (int) blockIdx.y, tid = (int) threadIdx.x;
+    const int t = t0 + b;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    const size_t off = ((size_t) b * n_head + h) * ns_pad;
+    const float* srow = S + off;
+    __half* prow = P16 + off;
+    __shared__ float smem[8];
+
+    if (ns_pad <= 2304) {
+        float v[9];
+        float mx = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int i = k * 256 + tid;
+            if (i < ns && cl[i] >= 0) {
+                v[k] = srow[i];
+                mx = fmaxf(mx, v[k]);
+            } else {
+                v[k] = -INFINITY;
+            }
+        }
+        mx = pf_warp_max(mx);
+        if ((tid & 31) == 0) smem[tid >> 5] = mx;
+        __syncthreads();
+        if (tid < 32) {
+            float m = tid < 8 ? smem[tid] : -INFINITY;
+            m = pf_warp_max(m);
+            if (tid == 0) smem[0] = m;
+        }
+        __syncthreads();
+        const float m = smem[0];
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            if (v[k] > -INFINITY) {
+                v[k] = __expf(v[k] - m);
+                sum += v[k];
+            } else {
+                v[k] = 0.0f;
+            }
+        }
+        sum = pf_warp_sum(sum);
+        if ((tid & 31) == 0) smem[tid >> 5] = sum;
+        __syncthreads();
+        if (tid < 32) {
+            float su = tid < 8 ? smem[tid] : 0.0f;
+            su = pf_warp_sum(su);
+            if (tid == 0) smem[0] = su > 0.0f ? 1.0f / su : 0.0f;
+        }
+        __syncthreads();
+        const float inv = smem[0];
+#pragma unroll
+        for (int k = 0; k < 9; ++k) {
+            const int i = k * 256 + tid;
+            if (i < ns_pad) prow[i] = __float2half_rn(v[k] * inv);
+        }
+    } else {
+        float mx = -INFINITY;
+        for (int i = tid; i < ns; i += 256)
+            if (cl[i] >= 0) mx = fmaxf(mx, srow[i]);
+        mx = pf_warp_max(mx);
+        if ((tid & 31) == 0) smem[tid >> 5] = mx;
+        __syncthreads();
+        if (tid < 32) {
+            float m = tid < 8 ? smem[tid] : -INFINITY;
+            m = pf_warp_max(m);
+            if (tid == 0) smem[0] = m;
+        }
+        __syncthreads();
+        const float m = smem[0];
+        float sum = 0.0f;
+        for (int i = tid; i < ns; i += 256)
+            if (cl[i] >= 0) sum += __expf(srow[i] - m);
+        sum = pf_warp_sum(sum);
+        if ((tid & 31) == 0) smem[tid >> 5] = sum;
+        __syncthreads();
+        if (tid < 32) {
+            float su = tid < 8 ? smem[tid] : 0.0f;
+            su = pf_warp_sum(su);
+            if (tid == 0) smem[0] = su > 0.0f ? 1.0f / su : 0.0f;
+        }
+        __syncthreads();
+        const float inv = smem[0];
+        for (int i = tid; i < ns_pad; i += 256) {
+            const float e = (i < ns && cl[i] >= 0) ? __expf(srow[i] - m) * inv : 0.0f;
+            prow[i] = __float2half_rn(e);
+        }
+    }
+}
+#endif
 bool env_on(const char* name) {
     const char* v = getenv(name);
     return !(v && v[0] == '0');
@@ -3227,6 +3356,71 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         "q_abs");
                 }
                 S->mark("dsa_qabs", s);
+#ifdef STRATA_USE_MUSA
+                static const bool use_mublas_attn = env_on("MAYA_GLM_MLA_MUBLAS");
+                bool ran_mublas_attn = false;
+                if (use_mublas_attn && !use_f16q && !use_wmma2 && !lat_q8_ && g.kv_lora == 512 && tn >= 4) {
+                    const size_t dead_dsa = (cb_dir == nullptr || !cb_dir[0])
+                                                ? (size_t) ((const uint8_t*) B.cells - (const uint8_t*) B.qr_raw)
+                                                : 0;
+                    const size_t dead_w16 = (size_t) S->w16_elems * 2;
+                    uint8_t* const scr = dead_dsa >= dead_w16 ? (uint8_t*) B.qr_raw : (uint8_t*) S->w16;
+                    const size_t scr_bytes = std::max(dead_dsa, dead_w16);
+                    const int nsm = g.n_sel_max();
+                    const float sc_mla = 1.0f / std::sqrt((float) g.qk_nope);
+                    const auto al256 = [](size_t v) { return (v + 255u) & ~(size_t) 255u; };
+                    // Verify at least 1 token fits even at max ns_pad
+                    const int ns_max_pad = std::max(16, (nsm + 15) & ~15);
+                    const size_t per_tok_max = al256((size_t) g.n_head * 512 * 2) +
+                                               al256((size_t) ns_max_pad * 512 * 2) +
+                                               al256((size_t) g.n_head * ns_max_pad * 4) +
+                                               al256((size_t) g.n_head * ns_max_pad * 2);
+                    if (scr_bytes >= per_tok_max) {
+                        for (int bt = 0; bt < tn; ) {
+                            // Tight upper bound on n_sel for [bt, bt + bn): <= min(nsm, pt + bt + bn)
+                            const int rem = tn - bt;
+                            const int ns_ub = std::min(nsm, pt + bt + std::min(rem, 128));
+                            const int ns_pad = std::max(16, (ns_ub + 15) & ~15);
+                            const size_t q16_1 = (size_t) g.n_head * 512 * 2;
+                            const size_t l_1 = (size_t) ns_pad * 512 * 2;
+                            const size_t s_1 = (size_t) g.n_head * ns_pad * 4;
+                            const size_t p16_1 = (size_t) g.n_head * ns_pad * 2;
+                            const size_t per_tok = q16_1 + l_1 + s_1 + p16_1;
+                            const int max_bn = std::max(1, std::min(128, (int) ((scr_bytes - 1024) / per_tok)));
+                            const int bn = std::min(rem, max_bn);
+                            uint8_t* p = scr;
+                            uint16_t* const dQ16 = (uint16_t*) p; p += al256((size_t) bn * q16_1);
+                            uint16_t* const dL   = (uint16_t*) p; p += al256((size_t) bn * l_1);
+                            float*    const dS   = (float*) p;    p += al256((size_t) bn * s_1);
+                            uint16_t* const dP16 = (uint16_t*) p;
+                            const size_t qn4 = (size_t) bn * g.n_head * 512 / 4;
+                            pf_f32_to_f16_vec4<<<(unsigned) ((qn4 + 255) / 256), 256, 0, s>>>(
+                                B.q_abs + (size_t) bt * g.n_head * 512, (__half*) dQ16, qn4);
+                            pf_gather_lat_batch<<<dim3((unsigned) ((ns_pad + 3) / 4), (unsigned) bn), 256, 0, s>>>(
+                                lat, B.cells, B.n_sel, bt, nsm, ns_pad, dL);
+                            blas_ck(cublasGemmStridedBatchedEx(
+                                        S->blas, CUBLAS_OP_T, CUBLAS_OP_N, ns_pad, g.n_head, 512, &sc_mla,
+                                        dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
+                                        dQ16, CUDA_R_16F, 512, (long long) g.n_head * 512, &zero,
+                                        dS, CUDA_R_32F, ns_pad, (long long) g.n_head * ns_pad,
+                                        bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                    "mla mublas QK");
+                            pf_softmax_s_to_p16<<<dim3((unsigned) g.n_head, (unsigned) bn), 256, 0, s>>>(
+                                dS, B.cells, B.n_sel, bt, nsm, g.n_head, ns_pad, (__half*) dP16);
+                            blas_ck(cublasGemmStridedBatchedEx(
+                                        S->blas, CUBLAS_OP_N, CUBLAS_OP_N, 512, g.n_head, ns_pad, &one,
+                                        dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
+                                        dP16, CUDA_R_16F, ns_pad, (long long) g.n_head * ns_pad, &zero,
+                                        B.ctx + (size_t) bt * g.n_head * 512, CUDA_R_32F, 512,
+                                        (long long) g.n_head * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                    "mla mublas PV");
+                            bt += bn;
+                        }
+                        ran_mublas_attn = true;
+                    }
+                }
+                if (!ran_mublas_attn) {
+#endif
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
                 if (use_f16q)
                     gb::mla_attn_f16q((const uint16_t*) B.q_abs, lat, B.cells,
@@ -3240,6 +3434,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #endif
                 gb::mla_attn(B.q_abs, lat, B.cells, B.n_sel, g.n_sel_max(), g.n_head,
                              g.kv_lora, 1.0f / std::sqrt((float) g.qk_nope), tn, B.ctx, s, lat_q8_);
+#ifdef STRATA_USE_MUSA
+                }
+#endif
                 S->mark("dsa_attn", s);
                 // out[t][h] = wv_b[h] (v_head x kv_lora) . ctx[t][h]
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
