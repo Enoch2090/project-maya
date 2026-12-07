@@ -254,6 +254,63 @@ static bool exl3_table(const std::string& pack_dir, Exl3Table& t, std::string& e
 // a dense row's VRAM bytes as load_pack uploads it (0: not uploaded), and how: the fast path keeps the pack's big BF16
 // rows (kind 4) BF16 and the natively served rows (kind 0) quantized, dequantizes the rest to F32, and leaves
 // token_embd on the host (the embedding row is dequantized there from the shard mapping)
+
+static bool q6_u8_enabled() {
+#ifdef STRATA_USE_MUSA
+    static const bool on = [] {
+        const char* v = getenv("MAYA_GLM_Q6_U8");
+        return v == nullptr || v[0] == 0 || std::atoi(v) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
+static bool q6_u8_skip_head() {
+    static const bool sk = [] {
+        const char* v = getenv("MAYA_GLM_Q6_U8_SKIP_HEAD");
+        return v != nullptr && v[0] != 0 && std::atoi(v) != 0;
+    }();
+    return sk;
+}
+static bool q6_u8_tensor(const std::string& name, const strata::TensorInfo* t) {
+    if (!q6_u8_enabled() || t == nullptr || (int) t->type != 14 || t->shape[0] % 256 != 0) return false;
+    if (name == "token_embd.weight") return false;
+    if (q6_u8_skip_head() && name == "output.weight") return false;
+    return true;
+}
+static size_t q6_u8_bytes(const strata::TensorInfo* t) {
+    return (size_t) (t->elements() / 256) * 288u;
+}
+static bool upload_q6_u8_stream(const uint8_t* src, void* dst_dev, size_t n_blocks, void*& stage, size_t& stage_b,
+                                std::string& err) {
+    constexpr size_t kChunkBlks = (16u << 20) / 210u;   // ~16 MB peak temporary VRAM
+    const size_t need = std::min(n_blocks, kChunkBlks) * 210u;
+    if (stage_b < need) {
+        if (stage) cudaFree(stage);
+        stage = nullptr;
+        stage_b = 0;
+        if (cudaMalloc(&stage, need) != cudaSuccess) {
+            cudaGetLastError();
+            err = "pack: q6_u8 staging malloc failed";
+            return false;
+        }
+        stage_b = need;
+    }
+    for (size_t off = 0; off < n_blocks; off += kChunkBlks) {
+        const size_t nb = std::min(kChunkBlks, n_blocks - off);
+        if (cudaMemcpy(stage, src + off * 210u, nb * 210u, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "pack: q6_u8 staging copy failed";
+            return false;
+        }
+        if (!strata::kernels::glmf::q6k_to_u8_288(stage, (uint8_t*) dst_dev + off * 288u, nb, nullptr)) {
+            err = "pack: q6k_to_u8_288 kernel failed";
+            return false;
+        }
+    }
+    return cudaDeviceSynchronize() == cudaSuccess;
+}
+
 static uint64_t pack_row_vram(const std::string& name, const std::string& kind, const strata::TensorInfo* t, bool fast,
                               std::string* how = nullptr, bool keep_bf16 = false) {
     if (fast && name == "token_embd.weight") return 0;
@@ -264,6 +321,10 @@ static uint64_t pack_row_vram(const std::string& name, const std::string& kind, 
     if (kind != "0" || name == "attn_k_b.weight" || name == "attn_v_b.weight") {
         if (how) *how = " f32";
         return ((uint64_t) t->elements() * 4 + 255u) & ~(uint64_t) 255u;
+    }
+    if (fast && q6_u8_tensor(name, t)) {
+        if (how) *how = " q6u8";
+        return ((uint64_t) q6_u8_bytes(t) + 255u) & ~(uint64_t) 255u;
     }
     if (how) *how = " q" + std::to_string((int) t->type);
     return (strata::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) (t->elements() / t->shape[0])) + 255u) &   // glm-dsa B10.7: every row of a 3-D tensor
@@ -294,8 +355,9 @@ static bool mtp_dense_vram(const std::function<const strata::TensorInfo*(const s
     for (const auto& n : kRaw) {
         const strata::TensorInfo* t = find(P + n);
         if (t == nullptr) { err = "mtp: " + P + n + " missing"; return false; }
-        bytes += (strata::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]) + 255u) &
-                 ~(uint64_t) 255u;
+        const size_t rnb = q6_u8_tensor(P + n, t) ? q6_u8_bytes(t)
+                                                  : strata::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]);
+        bytes += ((uint64_t) rnb + 255u) & ~(uint64_t) 255u;
     }
     for (const auto& n : kB16) {
         const strata::TensorInfo* t = find(P + n);
@@ -3272,6 +3334,10 @@ bool strata::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max
     uint64_t at = 0;
     std::vector<float> host;
     std::vector<uint8_t> raw;
+    void* q6u8_stage = nullptr;
+    size_t q6u8_stage_b = 0;
+    int q6u8_cnt = 0;
+    size_t q6u8_extra = 0;
     for (const auto& r : rows) {
         if (!row_in_range(r.name)) continue;   // the other half's rows live on the other device
         if (r.kind == "x") {
@@ -3358,7 +3424,22 @@ bool strata::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max
             const size_t nbytes = strata::kernels::native_mmvq_weight_bytes(ti->type, (int) ti->shape[0],
                                                                             (int) (ti->elements() / ti->shape[0]));   // glm-dsa B10.7: 3-D native rows
             const uint8_t* src = pack_shards_[(size_t) si].base + gfs[(size_t) si]->data_start() + ti->offset;
-            { cudaError_t e_ = cudaMemcpy((uint8_t*) w_arena_ + at, src, nbytes, cudaMemcpyHostToDevice); if (e_ != cudaSuccess) { err = std::string("pack: ") + cudaGetErrorString(e_); return false; } }
+            if (fast_mode_ && q6_u8_tensor(r.name, ti)) {
+                const size_t nblks = (size_t) (ti->elements() / 256);
+                const size_t u8b = nblks * 288u;
+                if (!upload_q6_u8_stream(src, (uint8_t*) w_arena_ + at, nblks, q6u8_stage, q6u8_stage_b, err)) {
+                    if (q6u8_stage) cudaFree(q6u8_stage);
+                    return false;
+                }
+                ws_map_[r.name] = strata::core::WSlot{nullptr, strata::kernels::glmf::kTypeQ6_U8,
+                                        (const void*) ((uint8_t*) w_arena_ + at),
+                                        (int64_t) ti->shape[0], (int64_t) ti->shape[1]};
+                ++q6u8_cnt;
+                q6u8_extra += u8b - nbytes;
+                at += (u8b + 255u) & ~(uint64_t) 255u;
+                continue;
+            }
+            { cudaError_t e_ = cudaMemcpy((uint8_t*) w_arena_ + at, src, nbytes, cudaMemcpyHostToDevice); if (e_ != cudaSuccess) { if (q6u8_stage) cudaFree(q6u8_stage); err = std::string("pack: ") + cudaGetErrorString(e_); return false; } }
             ws_map_[r.name] = strata::core::WSlot{nullptr, (int) ti->type, (const void*) ((uint8_t*) w_arena_ + at),
                                     (int64_t) ti->shape[0], (int64_t) ti->shape[1]};
             if (r.name == "token_embd.weight") {
@@ -3421,6 +3502,8 @@ bool strata::core::Glm5Model::load_pack(const std::string& pack_dir, int64_t max
         ws_map_[r.name] = strata::core::WSlot{(const float*) ((uint8_t*) w_arena_ + at), 0, nullptr, 0, 0};
         at += (n_f32 * 4 + 255u) & ~(uint64_t) 255u;
     }
+    if (q6u8_stage) cudaFree(q6u8_stage);
+    if (q6u8_cnt > 0) std::fprintf(stderr, "glm fast: CUDA%d Q6_K->Q6_U8_288 dense: %d tensors (+%.2f GB)\n", dev_, q6u8_cnt, (double) q6u8_extra / 1073741824.0);
     if (head_half_) {
         // the helper's half of the head: per 16-row slice the tiles of columns [c0, n) (a 2-D copy out of the
         // safetensors mapping), the input scales whole, the output scales from c0; then its rows
@@ -3880,17 +3963,34 @@ bool strata::core::Glm5Model::load_mtp(const std::vector<std::unique_ptr<strata:
         ws_map_[n] = strata::core::WSlot{nullptr, strata::kernels::exl3::kTypeEXL3, &slot, m.k, m.n};
         return true;
     };
+    {
+    void* mtp_q6_stage = nullptr;
+    size_t mtp_q6_stage_b = 0;
     for (const auto& n : raw_names) {
         if (exl3_) {
             if (!up_x3(P + n)) return false;
             continue;
         }
         const strata::TensorInfo* t = find(P + n, si);
+        if (q6_u8_tensor(P + n, t)) {
+            const size_t nblks = (size_t) (t->elements() / 256);
+            const size_t u8b = nblks * 288u;
+            if (!upload_q6_u8_stream(src_of(t, si), base + at, nblks, mtp_q6_stage, mtp_q6_stage_b, err)) {
+                if (mtp_q6_stage) cudaFree(mtp_q6_stage);
+                return false;
+            }
+            ws_map_[P + n] = strata::core::WSlot{nullptr, strata::kernels::glmf::kTypeQ6_U8, (const void*) (base + at),
+                                                 (int64_t) t->shape[0], (int64_t) t->shape[1]};
+            at += (u8b + 255u) & ~(uint64_t) 255u;
+            continue;
+        }
         const size_t nb = strata::kernels::native_mmvq_weight_bytes(t->type, (int) t->shape[0], (int) t->shape[1]);
-        if (cudaMemcpy(base + at, src_of(t, si), nb, cudaMemcpyHostToDevice) != cudaSuccess) { err = "mtp: upload"; return false; }
+        if (cudaMemcpy(base + at, src_of(t, si), nb, cudaMemcpyHostToDevice) != cudaSuccess) { if (mtp_q6_stage) cudaFree(mtp_q6_stage); err = "mtp: upload"; return false; }
         ws_map_[P + n] = strata::core::WSlot{nullptr, (int) t->type, (const void*) (base + at), (int64_t) t->shape[0],
                                              (int64_t) t->shape[1]};
         at += (nb + 255u) & ~(uint64_t) 255u;
+    }
+    if (mtp_q6_stage) cudaFree(mtp_q6_stage);
     }
     std::vector<uint16_t> b16;
     for (const auto& n : b16_names) {

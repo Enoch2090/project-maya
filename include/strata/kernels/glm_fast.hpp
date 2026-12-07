@@ -21,6 +21,7 @@ namespace strata::kernels::glmf {
 constexpr int kTypeF32 = 0;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeIQ3S_EXP4 = 101;   // in-place 136-byte lossless 4-bit expanded IQ3_S
+constexpr int kTypeQ6_U8 = 102;       // in-place 288-byte 16B-aligned lossless unpacked Q6_K
 
 /// y[r] = alpha * (W_r . x) + (bias ? bias[r] : 0) for r in [0, n_out).  Quantized types read
 /// `xq` (q8_1, n_in / 32 blocks); F32 / BF16 weights read `xf`.
@@ -505,6 +506,9 @@ void moe_route(const float* logits, const float* bias, int n_expert, int k, floa
                unsigned long long cpu_plan = 0, int promote_min = 0, int pf_rank = 0, int near_n = 0, int win = 0,
                unsigned int* scr_used = nullptr, int win_n = 0, int disk_skip_from = 8, float disk_skip_w = 0.0f,
                float miss_skip_w = 0.0f, int win_rows = 0, bool resident_ok = true, int norm_mode = kRouteNormClamp);
+void moe_route_resident(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
+                        int layer, const MoeDev& d, const float* sh_gate, const float* sh_up, float sh_limit,
+                        int n_ff_sh, void* sh_hq, int norm_mode, const int* skip, cudaStream_t s);
 /// A verify window's MoE layer with each distinct expert computed ONCE: the T tokens were routed one after another into
 /// their own plan arrays (moe_route with win = t and a scr_used word, so no two of them land in one scratch slot - the
 /// word's bit 31 says one did), then moe_win_experts groups the entries by expert slot, reads each expert's gate/up and
@@ -571,6 +575,7 @@ void moe_cpu_wait_rows(const CpuWaitRows& w, int n, int n_embd, cudaStream_t s);
 /// Lossless: the values are the codebook's with the block's own signs, d and the scales copied unchanged.
 bool iq3_expand(const void* src, void* dst, size_t n_blocks, cudaStream_t s);
 bool iq3_expand_136(const void* src, void* dst, size_t n_blocks, cudaStream_t s);
+bool q6k_to_u8_288(const void* src, void* dst, size_t n_blocks, cudaStream_t s);
 void moe_gate_up(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit, const void* xq, void* hq,
                  const void* sh_down, int sh_type, const void* sh_hq, int n_ff_sh, float* sh_out, cudaStream_t s);
 /// out[r] = (sum_i w_i * down_i(r) . h_i over the resident experts) [+ cpu_part[r]] + sh_out[r] (when given).

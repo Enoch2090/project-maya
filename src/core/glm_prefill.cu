@@ -307,10 +307,10 @@ __global__ void __launch_bounds__(256) pf_reduce_dsa_score(const float* __restri
     const int b = (int) blockIdx.y;
     const int t = t0 + b;
     const int n_vis = (pt + t + 1) / kp;
-    if (p >= n_vis || p >= max_vis) return;
     __shared__ float s_iw[64];
     if ((int) threadIdx.x < idx_heads) s_iw[threadIdx.x] = iw[(size_t) t * idx_heads + threadIdx.x];
     __syncthreads();
+    if (p >= n_vis || p >= max_vis) return;
     const float* base = dot + (size_t) b * idx_heads * max_vis + p;
     float acc = 0.0f;
     for (int h = 0; h < idx_heads; ++h) acc += fmaxf(base[(size_t) h * max_vis], 0.0f) * s_iw[h];
@@ -634,8 +634,10 @@ struct MoeBufs {
     int* tiles;
 #endif
     uint8_t *Xq, *Hq;
+    size_t outpc_rows = 0;
 };
-MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
+MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g,
+                  bool need_xq = true, bool compact_outpc = false) {
     MoeBufs b{};
     const size_t rows = T * (size_t) g.n_exp_used;
     const size_t FF = (size_t) g.n_ff_exp * g.n_shared;
@@ -654,8 +656,8 @@ MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
                        strata::prefill::rdna4::available();
     if (fused) b.tiles = c.take<int>(2 * ((W + 63) / 64 + g.n_expert));
 #endif
-    size_t x_bytes = mmq::q8_bytes((int64_t) W, g.n_embd);
-    size_t h_bytes = mmq::q8_bytes((int64_t) W, g.n_ff_exp);
+    size_t x_bytes = need_xq ? mmq::q8_bytes((int64_t) W, g.n_embd) : 0;
+    size_t h_bytes = need_xq ? mmq::q8_bytes((int64_t) W, g.n_ff_exp) : 0;
 #if defined(STRATA_HIP_PREFILL_FUSED)
     if (fused) {
         x_bytes = std::max(x_bytes, strata::prefill::rdna4::act_bytes(T, g.n_embd));
@@ -667,11 +669,12 @@ MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g) {
         x_bytes = std::max(x_bytes, (size_t) W * (size_t) g.n_embd * 2);
         h_bytes = std::max(h_bytes, (size_t) W * (size_t) g.n_ff_exp * 2);
     }
-    b.Xq = c.take<uint8_t>(x_bytes);
-    b.Hq = c.take<uint8_t>(h_bytes);
+    b.Xq = x_bytes ? c.take<uint8_t>(x_bytes) : nullptr;
+    b.Hq = h_bytes ? c.take<uint8_t>(h_bytes) : nullptr;
     // each set's gate/up rows live in its own OUTP rows until the down product, the swiglu over their gate halves
     b.OUTP = c.take<float>(W * g.n_embd);
-    b.OUTPc = c.take<float>(W * g.n_embd);
+    b.outpc_rows = compact_outpc ? T : W;
+    b.OUTPc = c.take<float>(b.outpc_rows * g.n_embd);
     const size_t ts = std::min(T, sub);   // the shared expert's sub-batch
     b.sh_g = c.take<float>(ts * FF);
     b.sh_u = c.take<float>(ts * FF);
@@ -743,6 +746,24 @@ int mixer_sub(size_t T, const Glm5Geometry& g, bool kda, bool dsa, bool dense, b
     }
     return ts;
 #endif
+}
+
+int dsa_sub(size_t T, int msub) {
+    static const int v = [] {
+        const char* e = getenv("MAYA_GLM_PREFILL_DSA_SUB");
+        if (e != nullptr && e[0] != 0) {
+            const int x = std::atoi(e);
+            return x <= 0 ? 0 : std::clamp(x, 16, 8192);
+        }
+#if defined(STRATA_USE_MUSA)
+        return 2048;
+#else
+        return 0;
+#endif
+    }();
+    int cap = std::min<int>((int) T, msub);
+    if (v > 0) cap = std::min(cap, v);
+    return cap;
 }
 
 void blas_ck(cublasStatus_t st, const char* what) {
@@ -988,6 +1009,7 @@ struct Glm5Model::PrefillState {
     size_t borrow_bytes = 0, ws_bytes = 0, gbuf_bytes = 0;
     bool lent = false;
     bool has_kda = false, has_dsa = false, has_dense = false, has_moe = false;
+    bool need_moe_xq = true, compact_outpc = false;
     uint8_t* region = nullptr;       // the pool's lendable tail
     size_t region_bytes = 0;
     int T_bound = 0;                 // the chunk the pointers are carved for (<= T)
@@ -1473,13 +1495,13 @@ bool Glm5Model::prefill_setup(std::string& err) {
     }
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
-    bool has_kda = false, has_dsa = false, has_moe = false, has_dense = false;
+    bool has_kda = false, has_dsa = false, has_moe = false, has_dense = false, need_moe_xq = false;
     size_t gstride = 0;
     std::string why;
     std::string f16_why;                      // the layers whose expert matrices take the FP16 products (expert_f16)
     bool f16_gu = false, f16_dn = false;      // ... for a gate/up, for a down
     const auto deq_ok = [&](const WSlot& w, const char* nm, int il) {
-        if (w.q == nullptr || (w.type != gf::kTypeBF16 && w.type != strata::kernels::exl3::kTypeEXL3 &&
+        if (w.q == nullptr || (w.type != gf::kTypeBF16 && w.type != gf::kTypeQ6_U8 && w.type != strata::kernels::exl3::kTypeEXL3 &&
                                !glmpf::f16_covers(w.type, g.arch == GlmArch::GlmDsa)))   // glm-dsa B9.1: Maya's set (+ glm-dsa's i-quants, extra types)
             why += "blk." + std::to_string(il) + "." + nm + " (type " + std::to_string(w.type) + ") ";
     };
@@ -1506,8 +1528,13 @@ bool Glm5Model::prefill_setup(std::string& err) {
             deq_ok(Ly.sh_down, "ffn_down_shexp", il);
             // glm-dsa B14.2 (EXL3: run_set_x3).  A matrix MMQ cannot multiply takes the FP16 products (expert_f16);
             // only a type with neither keeps the whole prompt on the token path
+            const auto lt_ok = [](int t) { return t == 16 || t == 18 || t == 19; };
+            if (experts_fused(g, Ly.gu_type, Ly.d_type) || wmma_env_on() ||
+                (lt_ok(Ly.gu_type) && lt_ok(Ly.d_type)))
+                need_moe_xq = true;
             if (!Ly.exl3 && !experts_fused(g, Ly.gu_type, Ly.d_type)) {
                 const bool gu_mmq = expert_mmq(g, Ly.gu_type), d_mmq = expert_mmq(g, Ly.d_type);
+                if (gu_mmq || d_mmq) need_moe_xq = true;
                 if ((!gu_mmq && !expert_f16(g, Ly.gu_type)) || (!d_mmq && !expert_f16(g, Ly.d_type))) {
                     why += "blk." + std::to_string(il) + " experts (types " + std::to_string(Ly.gu_type) + "/" +
                            std::to_string(Ly.d_type) + ") ";
@@ -1541,6 +1568,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
     S->has_dsa = has_dsa;
     S->has_dense = has_dense;
     S->has_moe = has_moe;
+    S->need_moe_xq = need_moe_xq;
     S->max_pools = (int) std::max<int64_t>(1, max_ctx_ / g.idx_kpool);
     if (const char* v = getenv("MAYA_GLM_PREFILL_SUB"))
         S->sub_env = std::clamp(std::atoi(v), 16, 8192);
@@ -1633,6 +1661,7 @@ bool Glm5Model::prefill_setup(std::string& err) {
                                  "smallest disk landing ring\n", dev_);
             ring_max = 0;
         }
+        if (complete) S->compact_outpc = true;
     }
     // the chunk and its prestage slots for a lend cap of `pct`% of the pool's slots ({0, 0}: no chunk fits)
     S->choose = [=, this](int64_t pct) -> std::pair<int64_t, int> {
@@ -1920,7 +1949,7 @@ bool Glm5Model::prefill_bind(uint8_t* region, size_t bytes, std::string& err) {
 // the largest of the mixers' / FFN's / NextN cache fill's scratch} - the layout prefill_carve lays out
 static std::pair<size_t, size_t> chunk_bytes(const Glm5Geometry& g, size_t T, bool has_kda, bool has_dsa,
                                              bool has_dense, bool has_moe, int max_pools, int sub_env, bool mtp,
-                                             size_t kv_stage) {
+                                             size_t kv_stage, bool need_moe_xq = true, bool compact_outpc = false) {
     const size_t E = (size_t) g.n_embd;
     Carve a;
     a.take<float>(T * 4 * E);                    // R
@@ -1938,10 +1967,11 @@ static std::pair<size_t, size_t> chunk_bytes(const Glm5Geometry& g, size_t T, bo
     a.take<uint8_t>(kv_stage);
     size_t uni = 0;
     const size_t ts = std::min<size_t>(T, mixer_sub(T, g, has_kda, has_dsa, has_dense, has_moe, max_pools, sub_env));
+    const size_t ts_dsa = (size_t) dsa_sub(T, (int) ts);
     if (has_kda) { Carve k; carve_kda(k, ts, g); uni = std::max(uni, k.off); }
-    if (has_dsa) { Carve d; carve_dsa(d, ts, g, max_pools); uni = std::max(uni, d.off); }
+    if (has_dsa) { Carve d; carve_dsa(d, ts_dsa, g, max_pools); uni = std::max(uni, d.off); }
     if (has_dense) { Carve d; carve_dense(d, ts, g); uni = std::max(uni, d.off); }
-    if (has_moe) { Carve m; carve_moe(m, T, (size_t) shexp_sub(sub_env), g); uni = std::max(uni, m.off); }
+    if (has_moe) { Carve m; carve_moe(m, T, (size_t) shexp_sub(sub_env), g, need_moe_xq, compact_outpc); uni = std::max(uni, m.off); }
     // the NextN block's cache fill (the last half) carves 4 n_embd + 1.5 n_embd rows of its own
     if (mtp) uni = std::max(uni, T * (size_t) (6 * g.n_embd + g.kv_lora + 2 * g.idx_key) * 4 + 8 * 256);
     return {a.off, uni};
@@ -1962,7 +1992,7 @@ std::pair<size_t, size_t> Glm5Model::prefill_bytes_for(size_t T, size_t kv_stage
     // (the whole stage: the first sequence's, the longest context, fixed at load - what the chunk is sized with)
     if (kv_stage == SIZE_MAX) kv_stage = (size_t) kv_stage_bytes_;
     return chunk_bytes(g_, T, S->has_kda, S->has_dsa, S->has_dense, S->has_moe, S->max_pools, S->sub_env, mtp_il_ >= 0,
-                       kv_stage);
+                       kv_stage, S->need_moe_xq, S->compact_outpc);
 }
 
 
@@ -3217,8 +3247,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 
         // ---- the mixer, in sub-batches of S->sub tokens (the recurrences carry their state across)
         if (g.arch == GlmArch::GlmDsa && !Ly.recr) { pio.skip_output = skip_output; if (!glmpf::dsa_layer(pio, il, err)) return false; if (glmfast::prefill_submit()) glmfast::submit_queued(s); } else   // glm-dsa B9.6 (+ Windows HIP's MAYA_GLM_PREFILL_FLUSH kick, as below)
-        for (int t0 = 0; t0 < T; t0 += S->sub) {
-            const int tn = std::min(S->sub, T - t0);
+        for (int t0 = 0, msub = Ly.recr ? S->sub : dsa_sub((size_t) T, S->sub); t0 < T; t0 += msub) {
+            const int tn = std::min(msub, T - t0);
             const float* xs = S->x + (size_t) t0 * E;
             const uint16_t* x16 = S->x16 + (size_t) t0 * E;
             float* mixer = S->mixer + (size_t) t0 * E;
@@ -3436,7 +3466,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                                         S->w16, CUDA_R_16F, g.qk_nope, (long long) g.kv_lora * g.qk_nope,
                                                         hp_q, CUDA_R_16F, g.qk_nope, (long long) tn * g.qk_nope, &zero,
                                                         B.q_abs, use_f16q ? CUDA_R_16F : CUDA_R_32F, g.n_head * g.kv_lora,
-                                                        g.kv_lora, g.n_head, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                                        g.kv_lora, g.n_head, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                             "q_abs f16");
                 } else
 #endif
@@ -3496,7 +3526,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                         dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
                                         dQ16, CUDA_R_16F, 512, (long long) g.n_head * 512, &zero,
                                         dS, CUDA_R_32F, ns_pad, (long long) g.n_head * ns_pad,
-                                        bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                        bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                     "mla mublas QK");
                             pf_softmax_s_to_p16<<<dim3((unsigned) g.n_head, (unsigned) bn), 256, 0, s>>>(
                                 dS, B.cells, B.n_sel, bt, nsm, g.n_head, ns_pad, (__half*) dP16);
@@ -3505,7 +3535,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                         dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
                                         dP16, CUDA_R_16F, ns_pad, (long long) g.n_head * ns_pad, &zero,
                                         B.ctx + (size_t) bt * g.n_head * 512, CUDA_R_32F, 512,
-                                        (long long) g.n_head * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                        (long long) g.n_head * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                     "mla mublas PV");
                             bt += bn;
                         }
@@ -3540,7 +3570,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                                         S->w16, CUDA_R_16F, g.kv_lora, (long long) g.v_head * g.kv_lora,
                                                         hp_c, CUDA_R_16F, g.kv_lora, (long long) tn * g.kv_lora, &zero,
                                                         B.attn, CUDA_R_32F, g.n_head * g.v_head, g.v_head, g.n_head,
-                                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT),
+                                                        CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                             "mla out f16");
                 } else
 #endif
@@ -3638,7 +3668,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 
         // ---- MoE: the shared expert (sub-batches, straight into ffn), the routes, the expert groups
         Carve c{S->uni};
-        MoeBufs M = carve_moe(c, (size_t) T, (size_t) S->sh_sub(), g);
+        MoeBufs M = carve_moe(c, (size_t) T, (size_t) S->sh_sub(), g, S->need_moe_xq, S->compact_outpc);
         const int FF = g.n_ff_exp * g.n_shared, NE = g.n_expert, nff = g.n_ff_exp;
         for (int t0 = 0, shs = S->sh_sub(); t0 < T; t0 += shs) {
             const int tn = std::min(shs, T - t0);
@@ -4028,6 +4058,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (n_light > 0)
             cudaMemcpyAsync(M.bounds + kLightOff, h_light, (size_t) 3 * n_light * sizeof(int), cudaMemcpyHostToDevice, s);
         gb::expert_scatter(M.ids, M.rank, M.base, T * K, K, M.row_tok, M.pos, s);
+        if (cpu_nrows > (int) M.outpc_rows) {
+            err = "glm prefill: compact OUTPc exceeded by CPU experts";
+            return false;
+        }
         if (cpu_nrows > 0) {
             if (!cpu_bufs(cpu_nrows)) {
                 err = "glm prefill: the CPU experts' host buffers did not allocate";
@@ -5443,7 +5477,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         // the other part's sum: its pieces up into the last T rows of OUTPc as each lands (after the CPU rows' upload on
         // this copy stream), added below after the combine
-        float* const calc_sum = M.OUTPc + (size_t) (W - T) * E;
+        float* const calc_sum = M.OUTPc + (size_t) (M.outpc_rows - T) * E;
         if (calc_run) {
             calc_th.join();
             if (!calc_ok) {

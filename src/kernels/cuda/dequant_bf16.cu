@@ -4,6 +4,7 @@
 // The ggml authors): dequantize_row_q2_0/q4_0/q5_0/q8_0/q3_K/q4_K/q5_K/q6_K/iq4_nl/iq4_xs.
 #include "strata/kernels/dequant_bf16.hpp"
 #include "strata/kernels/iq_kernels.hpp"
+#include "strata/kernels/glm_fast.hpp"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -311,8 +312,56 @@ void dequant_bf16(int ggml_type, const void* blocks, int64_t row0, int64_t rows,
     launch<uint16_t>(ggml_type, blocks, row0, rows, cols, out, stream);
 }
 
+
+__global__ void dequant_q6_u8_288_f16_kernel(const uint8_t* __restrict__ blocks, int64_t rb, int64_t row0,
+                                             int64_t rows, int64_t runs, uint4* __restrict__ out) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = rows * runs;
+    if (idx >= total) return;
+    const int64_t r = idx / runs, run = idx % runs;
+    const int64_t bi = run >> 4;
+    const int g = (int) (run & 15);
+    const uint8_t* blk = blocks + (size_t) (row0 + r) * (size_t) rb + (size_t) bi * 288u;
+    const float ds = __half2float(*(const __half*) blk) * (float) ((const int8_t*) (blk + 16))[g];
+    const uint4 qw = *(const uint4*) (blk + 32 + 16 * g);
+    auto pack4 = [&](uint32_t w) -> uint2 {
+        __half2 h0 = __floats2half2_rn(((int) ((w >> 0) & 0xFFu) - 32) * ds, ((int) ((w >> 8) & 0xFFu) - 32) * ds);
+        __half2 h1 = __floats2half2_rn(((int) ((w >> 16) & 0xFFu) - 32) * ds, ((int) ((w >> 24) & 0xFFu) - 32) * ds);
+        uint2 u; u.x = *(const uint32_t*) &h0; u.y = *(const uint32_t*) &h1; return u;
+    };
+    const uint2 a = pack4(qw.x), b = pack4(qw.y), c = pack4(qw.z), d = pack4(qw.w);
+    out[idx * 2 + 0] = make_uint4(a.x, a.y, b.x, b.y);
+    out[idx * 2 + 1] = make_uint4(c.x, c.y, d.x, d.y);
+}
+__global__ void dequant_q6_u8_288_f32_kernel(const uint8_t* __restrict__ blocks, int64_t rb, int64_t row0,
+                                             int64_t rows, int64_t runs, float4* __restrict__ out) {
+    const int64_t idx = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int64_t total = rows * runs;
+    if (idx >= total) return;
+    const int64_t r = idx / runs, run = idx % runs;
+    const int64_t bi = run >> 4;
+    const int g = (int) (run & 15);
+    const uint8_t* blk = blocks + (size_t) (row0 + r) * (size_t) rb + (size_t) bi * 288u;
+    const float ds = __half2float(*(const __half*) blk) * (float) ((const int8_t*) (blk + 16))[g];
+    const uint4 qw = *(const uint4*) (blk + 32 + 16 * g);
+    auto mk = [&](uint32_t w) -> float4 {
+        return make_float4(((int) ((w >> 0) & 0xFFu) - 32) * ds, ((int) ((w >> 8) & 0xFFu) - 32) * ds,
+                           ((int) ((w >> 16) & 0xFFu) - 32) * ds, ((int) ((w >> 24) & 0xFFu) - 32) * ds);
+    };
+    out[idx * 4 + 0] = mk(qw.x); out[idx * 4 + 1] = mk(qw.y);
+    out[idx * 4 + 2] = mk(qw.z); out[idx * 4 + 3] = mk(qw.w);
+}
+
 void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, uint16_t* out,
                  void* stream) {
+    if (ggml_type == 102 && cols % 256 == 0 && rows > 0 && ((uintptr_t) out & 15u) == 0) {
+        const int64_t runs = cols / 16, total = rows * runs, rb = cols / 256 * 288;
+        dequant_q6_u8_288_f16_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint8_t*) blocks, rb, row0, rows, runs, reinterpret_cast<uint4*>(out));
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) { std::fprintf(stderr, "dequant q6_u8 launch: %s\n", cudaGetErrorString(e)); std::exit(1); }
+        return;
+    }
     if (iq_only(ggml_type)) {
         iq_dequant_f16(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
@@ -348,6 +397,12 @@ void dequant_f16(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 }
 
 void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, int64_t cols, float* out, void* stream) {
+    if (ggml_type == 102 && cols % 256 == 0 && rows > 0 && ((uintptr_t) out & 15u) == 0) {
+        const int64_t runs = cols / 16, total = rows * runs, rb = cols / 256 * 288;
+        dequant_q6_u8_288_f32_kernel<<<(unsigned) ((total + 255) / 256), 256, 0, (cudaStream_t) stream>>>(
+            (const uint8_t*) blocks, rb, row0, rows, runs, reinterpret_cast<float4*>(out));
+        return;
+    }
     if (iq_only(ggml_type)) {
         iq_dequant_f32(ggml_type, (const uint8_t*) blocks + (size_t) row0 * iq_row_bytes(ggml_type, cols), rows * cols,
                        out, stream);
@@ -357,3 +412,184 @@ void dequant_f32(int ggml_type, const void* blocks, int64_t row0, int64_t rows, 
 }
 
 }  // namespace strata::kernels
+
+namespace strata::kernels::glmf {
+namespace {
+
+struct block_q8_1_res {
+    half2 ds;
+    int8_t qs[32];
+};
+static_assert(sizeof(block_q8_1_res) == 36, "q8_1 size");
+
+__device__ __forceinline__ float res_warp_sum(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    return v;
+}
+__device__ __forceinline__ float res_warp_max(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o));
+    return v;
+}
+__device__ __forceinline__ void res_q8_1_store_warp(float v, block_q8_1_res* dst, int lane) {
+    const float amax = res_warp_max(fabsf(v));
+    const float sum = res_warp_sum(v);
+    const float d = fminf(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f ? 0 : (int8_t) fmaxf(-127.0f, fminf(127.0f, roundf(v / d)));
+    dst->qs[lane] = q;
+    if (lane == 0) dst->ds = __floats2half2_rn(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
+struct ResidentRouteArgs {
+    const float* logits;
+    const float* bias;
+    int n_expert;
+    int k;
+    float w_scale;
+    int norm_w;
+    int layer;
+    MoeDev d;
+    const float* sh_gate;
+    const float* sh_up;
+    float sh_limit;
+    int n_ff_sh;
+    block_q8_1_res* sh_hq;
+    int norm_mode;
+    const int* skip;
+};
+
+constexpr int kResRouteThreads = 384;
+
+__global__ void __launch_bounds__(kResRouteThreads)
+moe_route_resident_kernel(const ResidentRouteArgs a) {
+    if (a.skip != nullptr && *a.skip) return;
+    const int tid = threadIdx.x, lane = tid & 31;
+    if (blockIdx.x > 0) {
+        const int i = (blockIdx.x - 1) * kResRouteThreads + tid;
+        if (i >= a.n_ff_sh) return;
+        const float g = fminf(a.sh_gate[i], a.sh_limit);
+        const float u = fminf(fmaxf(a.sh_up[i], -a.sh_limit), a.sh_limit);
+        res_q8_1_store_warp((g / (1.0f + expf(-g))) * u, a.sh_hq + i / 32, lane);
+        return;
+    }
+    const int E = a.n_expert;
+    __shared__ float s_p[512];
+    __shared__ __align__(16) float s_sel[512];
+    __shared__ int s_ids[8];
+    __shared__ int bad;
+    if (tid == 0) {
+        bad = (a.d.route_err_d != nullptr && *a.d.route_err_d != 0) ? 1 : 0;
+        if (a.d.cpu_flag != nullptr) *a.d.cpu_flag = 0;
+    }
+    if (tid < a.k) s_ids[tid] = -1;
+    __syncthreads();
+    for (int e = tid; e < E; e += kResRouteThreads) {
+        const float lg = a.logits[e];
+        const float p = 1.0f / (1.0f + expf(-lg));
+        const float sel = a.bias ? p + a.bias[e] : p;
+        s_p[e] = p;
+        s_sel[e] = sel;
+        if (!isfinite(lg) || !isfinite(sel)) atomicMax(&bad, 1);
+    }
+    __syncthreads();
+    if (bad == 0) {
+        if ((E & 31) == 0 && E <= kResRouteThreads) {
+            if (tid < E) {
+                const float v = s_sel[tid];
+                const int wb = tid & ~31;
+                int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+                const float4* s4 = (const float4*) s_sel;
+#pragma unroll 4
+                for (int q = 0; q < wb / 4; ++q) {
+                    const float4 f = s4[q];
+                    r0 += (f.x >= v); r1 += (f.y >= v); r2 += (f.z >= v); r3 += (f.w >= v);
+                }
+#pragma unroll 4
+                for (int j = wb; j < wb + 32; ++j) {
+                    const float o = s_sel[j];
+                    r0 += (o > v) || (o == v && j < tid);
+                }
+#pragma unroll 4
+                for (int q = (wb + 32) / 4; q < E / 4; ++q) {
+                    const float4 f = s4[q];
+                    r0 += (f.x > v); r1 += (f.y > v); r2 += (f.z > v); r3 += (f.w > v);
+                }
+                const int r = r0 + r1 + r2 + r3;
+                if (r < a.k) s_ids[r] = tid;
+            }
+        } else if (tid < 32) {
+            float v[16];
+#pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                const int e = lane + 32 * j;
+                v[j] = e < E ? s_sel[e] : -INFINITY;
+            }
+            for (int r = 0; r < a.k; ++r) {
+                float bv = -INFINITY;
+                int bi = 0x7fffffff;
+#pragma unroll
+                for (int j = 0; j < 16; ++j) {
+                    const int e = lane + 32 * j;
+                    if (e < E && (v[j] > bv || (v[j] == bv && e < bi))) { bv = v[j]; bi = e; }
+                }
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) {
+                    const float ov = __shfl_xor_sync(0xffffffffu, bv, o);
+                    const int oi = __shfl_xor_sync(0xffffffffu, bi, o);
+                    if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+                }
+                const bool ok = bi >= 0 && bi < E && isfinite(bv);
+                if (ok) {
+#pragma unroll
+                    for (int j = 0; j < 16; ++j) if (lane + 32 * j == bi) v[j] = -INFINITY;
+                }
+                if (lane == 0) s_ids[r] = ok ? bi : -1;
+            }
+        }
+    }
+    __syncthreads();
+    if (tid >= 32) return;
+    const int my_id = (lane < a.k) ? s_ids[lane] : 0;
+    const unsigned int bad_id = __ballot_sync(0xffffffffu, lane < a.k && (my_id < 0 || my_id >= E));
+    if (bad != 0 || bad_id != 0u) {
+        if (lane == 0) {
+            if (a.d.route_error != nullptr && *a.d.route_error == 0) *a.d.route_error = 4 * a.layer + 1;
+            if (a.d.route_err_d != nullptr && *a.d.route_err_d == 0) *a.d.route_err_d = 4 * a.layer + 1;
+            __threadfence_system();
+        }
+        if (lane < a.k) {
+            a.d.plan_ptr[lane] = 0ull;
+            a.d.plan_w[lane] = 0.0f;
+            a.d.plan_id[lane] = -1;
+            if (a.d.exp_ptr != nullptr) a.d.exp_ptr[lane] = 0ull;
+        }
+        return;
+    }
+    if (lane < a.k) {
+        double sum = 0.0;
+        for (int i = 0; i < a.k; ++i) sum += (double) s_p[s_ids[i]];
+        const float inv_w = (float) (!a.norm_w ? 1.0
+                                               : a.norm_mode == kRouteNormHf ? 1.0 / (sum + 1e-20)
+                                               : 1.0 / (sum > 6.103515625e-5 ? sum : 6.103515625e-5));
+        const size_t key = (size_t) a.layer * (size_t) E + (size_t) my_id;
+        a.d.plan_ptr[lane] = a.d.tab[key];
+        a.d.plan_w[lane] = (float) ((double) s_p[my_id] * inv_w * a.w_scale);
+        a.d.plan_id[lane] = my_id;
+        if (a.d.exp_ptr != nullptr)
+            a.d.exp_ptr[lane] = a.d.exp_table != nullptr ? a.d.exp_table[key] : 0ull;
+    }
+}
+
+}  // namespace
+
+void moe_route_resident(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
+                        int layer, const MoeDev& d, const float* sh_gate, const float* sh_up, float sh_limit,
+                        int n_ff_sh, void* sh_hq, int norm_mode, const int* skip, cudaStream_t s) {
+    ResidentRouteArgs a{logits, bias, n_expert, k, w_scale, norm_w ? 1 : 0, layer, d,
+                        sh_gate, sh_up, sh_limit, n_ff_sh, (block_q8_1_res*) sh_hq, norm_mode, skip};
+    const int nb = 1 + (n_ff_sh > 0 && sh_hq != nullptr ? (n_ff_sh + kResRouteThreads - 1) / kResRouteThreads : 0);
+    moe_route_resident_kernel<<<nb, kResRouteThreads, 0, s>>>(a);
+}
+
+}  // namespace strata::kernels::glmf

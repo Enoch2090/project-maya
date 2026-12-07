@@ -1386,14 +1386,14 @@ bool Glm5Model::fast_setup(std::string& err) {
         if (mtp_il_ >= 0 && !mtp_dec_) {
             if (!mtp_cache_setup(err)) return false;
             // the draft vocabulary's rows are gathered from a GGUF-typed head; an EXL3 head drafts over all of it
-            if (ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT) mtp_draft_setup(false);
+            if (ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT || ws_map_.at("output.weight").type == gf::kTypeQ6_U8) mtp_draft_setup(false);
         }
     }
     // (the draft vocabulary's rows for the speculative decode on a split of 3+ GPUs; a two-GPU split drafts over the
     // whole head, as up to v1.1.51 - #860)
     if (mtp_il_ >= 0 && F->mtp_dv == 0 && F->mtp_emb_h == nullptr && n_parts_ != 2 &&
         ws_map_.find("output.weight") != ws_map_.end() &&
-        ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT) {
+        (ws_map_.at("output.weight").type < (int) GGML_TYPE_COUNT || ws_map_.at("output.weight").type == gf::kTypeQ6_U8)) {
         mtp_draft_setup(false);
     }
     {
@@ -7063,7 +7063,7 @@ struct ExpertTraceWriter {
 ExpertTraceWriter& expert_trace_writer() { static ExpertTraceWriter writer; return writer; }
 }  // namespace
 
-void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, void* sh_hq, bool pred, int n_ah,
+bool Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, void* sh_hq, bool pred, int n_ah,
                                const float* const* ah_bias, bool lane, int win, int win_n, int win_rows) {
     FastState* F = fast_;
     const Glm5Geometry& g = g_;
@@ -7091,18 +7091,45 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
     std::unique_lock<std::mutex> trace_lock(trace.mutex, std::defer_lock);
     uint64_t trace_seq = 0;
     if (trace.file) { trace_lock.lock(); trace_seq = trace.next++; }
-    gf::moe_route(io.rlog, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale, g.norm_w != 0, il, io.x,
-                  g.n_embd, md, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, F->cs,
-                  pred ? F->plog : nullptr, pred ? F->L[(size_t) il + 1].router_bias : nullptr,
-                  pred ? F->max_pf : 0, n_ah > 0 ? F->alog : nullptr, ah_bias, n_ah,
-                  il == mtp_il_ ? mtp_skip_from() : glmfast::trunk_skip_from(il), lane ? F->cpu_plan : 0ull, promote_min,
-                  pf_rank, near_n, win, nullptr, win_n, il == mtp_il_ ? 8 : F->disk_skip_from,
-                  il == mtp_il_ ? 0.0f : F->disk_skip_w, il == mtp_il_ ? 0.0f : [&] {
-                      const float w = F->miss_w_req >= 0.0f ? F->miss_w_req : F->miss_w;
-                      const int from = F->miss_from_req >= 0 ? F->miss_from_req : F->miss_from;
-                      return il >= from ? w : 0.0f;
-                  }(), win_rows, il != mtp_il_,
-                  g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp);   // glm-dsa B5.1
+    static const bool res_route_env = [] {
+        const char* v = getenv("MAYA_GLM_ROUTE_RESIDENT");
+        if (v != nullptr && v[0] != 0) return std::atoi(v) != 0;
+#if defined(STRATA_USE_MUSA)
+        return true;
+#else
+        return false;
+#endif
+    }();
+    static const bool has_rlog = getenv("MAYA_GLM_ROUTE_LOG") != nullptr;
+    static const bool has_route_opts =
+        getenv("MAYA_GLM_ROUTE_LOG") != nullptr || getenv("MAYA_GLM_ROUTE_PROF") != nullptr ||
+        getenv("MAYA_GLM_ROUTE_AFFINITY") != nullptr || getenv("MAYA_GLM_RESIDENT_SKIP_W") != nullptr ||
+        getenv("MAYA_GLM_RESIDENT_TOPK") != nullptr || getenv("MAYA_GLM_RANDOM_ROUTING") != nullptr;
+    const bool res_only = res_route_env && F->all_resident && !pred && n_ah == 0 && !lane &&
+                          win == 0 && win_n == 0 && win_rows == 0 && !trace.file && !glmfast::route_dumping() &&
+                          !has_route_opts && glmheat::route(this, F->cnt.size(), il) == nullptr &&
+                          g.n_expert <= 512 && g.n_exp_used <= 8;
+    const int norm_mode = g.arch == GlmArch::GlmDsa ? gf::kRouteNormHf : gf::kRouteNormClamp;
+    bool posted = true;
+    if (res_only) {
+        const int* cur_skip = F->spec_gate ? F->spec_skip_d
+                                           : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+        gf::moe_route_resident(io.rlog, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale, g.norm_w != 0, il,
+                               md, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, norm_mode, cur_skip, F->cs);
+        posted = false;
+    } else {
+        gf::moe_route(io.rlog, Ly.router_bias, g.n_expert, g.n_exp_used, g.w_scale, g.norm_w != 0, il, io.x,
+                      g.n_embd, md, io.sh_g, io.sh_u, g.swiglu_shexp, FFs, sh_hq, F->cs,
+                      pred ? F->plog : nullptr, pred ? F->L[(size_t) il + 1].router_bias : nullptr,
+                      pred ? F->max_pf : 0, n_ah > 0 ? F->alog : nullptr, ah_bias, n_ah,
+                      il == mtp_il_ ? mtp_skip_from() : glmfast::trunk_skip_from(il), lane ? F->cpu_plan : 0ull, promote_min,
+                      pf_rank, near_n, win, nullptr, win_n, il == mtp_il_ ? 8 : F->disk_skip_from,
+                      il == mtp_il_ ? 0.0f : F->disk_skip_w, il == mtp_il_ ? 0.0f : [&] {
+                          const float w = F->miss_w_req >= 0.0f ? F->miss_w_req : F->miss_w;
+                          const int from = F->miss_from_req >= 0 ? F->miss_from_req : F->miss_from;
+                          return il >= from ? w : 0.0f;
+                      }(), win_rows, il != mtp_il_, norm_mode);   // glm-dsa B5.1
+    }
     if (trace.file && !trace.failed) {
         int ids[8] = {}; float weights[8] = {};
         const int k = (int) g.n_exp_used;
@@ -7137,6 +7164,7 @@ void Glm5Model::fast_moe_route(int il, const MoeIo& io, const gf::MoeDev& md, vo
             }
         }
     }
+    return posted;
 }
 
 bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, const float* const* ah_bias,
@@ -7162,9 +7190,10 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
     md.pf_n = F->pf_n_buf[il & 1];
     // the CPU lane splits this layer's RAM-tier experts when the CPU has a dot product for its types
     const bool lane = (F->cpu_plan != 0ull || F->helper.device() >= 0) && F->cpu_fmt[(size_t) il].n_ff > 0;
-    fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane);
+    const bool posted = fast_moe_route(il, io, md, F->sh_hq, pred, n_ah, ah_bias, lane);
     if (F->prof_on) F->mark("moe_route");
-    ++F->expected;
+    if (posted) ++F->expected;
+    else F->hits.fetch_add((uint64_t) g.n_exp_used, std::memory_order_relaxed);
     // the side stream copies the next layer's predicted experts while this layer computes.  MAYA_GLM_PREFETCH_AT:
     // when that copy starts - "route" (the default: at once, beside this layer's own PCIe fetch and CPU lane),
     // "fetch" (after this layer's own fetch: the link is free) or "cpu" (after this layer's CPU-lane answer: RAM is
@@ -8211,12 +8240,6 @@ bool Glm5Model::spec_kda_reserve(std::string& err) {
     const size_t bytes = spec_kda_bytes();
     if (bytes == 0 || kda_bak_ != nullptr) return true;
     cudaSetDevice(dev_);
-    {
-        size_t fr = 0, tt = 0;
-        cudaMemGetInfo(&fr, &tt);
-        std::fprintf(stderr, "Q6DBG spec_kda_reserve dev=%d bytes=%.0fMB free=%.0fMB\n",
-                     (int) dev_, (double) bytes / 1048576.0, (double) fr / 1048576.0);
-    }
     if (cudaMalloc(&kda_bak_, bytes) != cudaSuccess) {
         cudaGetLastError();
         kda_bak_ = nullptr;

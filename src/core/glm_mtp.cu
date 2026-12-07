@@ -220,8 +220,9 @@ void Glm5Model::mtp_draft_setup(bool chain) {
     const WSlot& ow = ws_map_.at("output.weight");
     // an EXL3 head (a type past ggml's table) has no rows to gather: it drafts over the whole vocabulary (#857: its
     // ggml_row_size divided by zero)
-    const bool gguf_head = ow.type < (int) GGML_TYPE_COUNT;
-    const size_t hb = !gguf_head ? 0 : ow.type == 0 ? (size_t) g.n_embd * sizeof(float) : ggml_row_size((ggml_type) ow.type, g.n_embd);
+    const bool gguf_head = ow.type < (int) GGML_TYPE_COUNT || ow.type == gf::kTypeQ6_U8;
+    const size_t hb = !gguf_head ? 0 : ow.type == gf::kTypeQ6_U8 ? (size_t) (g.n_embd / 256) * 288u
+                                     : ow.type == 0 ? (size_t) g.n_embd * sizeof(float) : ggml_row_size((ggml_type) ow.type, g.n_embd);
     const void* head = !gguf_head ? nullptr : ow.type == 0 ? (const void*) ow.f32 : ow.q;
     if (mtp_vlead_ > 0 && head != nullptr) {
         const int dx = (int) mtp_vextra_.size();

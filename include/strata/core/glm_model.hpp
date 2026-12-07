@@ -630,7 +630,7 @@ public:
     bool prefill_tokens_dsa(const std::vector<int32_t>& tokens, int32_t next_token, std::string& err);
     // ... its route (moe_route with the token path's settings) into md's plan, the shared expert's h to sh_hq; win /
     // win_n / win_rows: a grouped batched step's row and rows (glm_rows.cu)
-    void fast_moe_route(int il, const MoeIo& io, const strata::kernels::glmf::MoeDev& md, void* sh_hq, bool pred,
+    bool fast_moe_route(int il, const MoeIo& io, const strata::kernels::glmf::MoeDev& md, void* sh_hq, bool pred,
                         int n_ah, const float* const* ah_bias, bool lane, int win = 0, int win_n = 0, int win_rows = 0);
     // MAYA_GLM_GROUP_EXPERTS: the routed experts of a batched step's n rows, each distinct one once for its rows
     // (glm_rows.cu); false with err empty: not here (the rows go one by one)

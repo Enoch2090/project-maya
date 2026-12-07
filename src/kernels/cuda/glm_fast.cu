@@ -6337,7 +6337,7 @@ __global__ void __launch_bounds__(1024) argmax_kernel(const float* __restrict__ 
 int mv_type_ok(int t) {
     switch (t) {
         case kTypeF32: case kTypeBF16: case 12: case 13: case 14: case 8: case 16: case 18: case 19: case 23: case 10: case 11:
-        case 17: case 22: case 21: case 29: return 1;
+        case 17: case 22: case 21: case 29: case kTypeQ6_U8: return 1;
         case exl3::kTypeEXL3: return 1;   // forwarded to the EXL3 kernels (mv below)
         default: return ext_mv_type_ok(t);   // glm-dsa B10.7
     }
@@ -6375,6 +6375,14 @@ struct block_iq3s_exp4 {
 };
 static_assert(sizeof(block_iq3s_exp4) == 136, "block_iq3s_exp4 must be 136 bytes");
 
+struct __align__(16) block_q6_u8_288 {
+    half d;
+    uint16_t pad[7];
+    int8_t scales[16];
+    uint8_t qs[256];
+};
+static_assert(sizeof(block_q6_u8_288) == 288, "block_q6_u8_288 must be 288 bytes");
+
 bool moe_supported(int type) {   // moe_gate_up's and moe_down's instantiations
     return type == 8 || type == 10 || type == 11 || type == 12 || type == 13 || type == 14 || type == 16 || type == 17 ||
            type == 18 || type == 19 || type == 21 || type == 22 || type == 23 || type == 29 || type == kTypeIQ3S_EXP4;
@@ -6400,6 +6408,7 @@ size_t row_bytes(int type, int64_t n_in) {
         case 22: return (size_t) (n_in / 256) * sizeof(block_iq2_s);
         case 21: return (size_t) (n_in / 256) * sizeof(block_iq3_s);
         case kTypeIQ3S_EXP4: return (size_t) (n_in / 256) * sizeof(block_iq3s_exp4);
+        case kTypeQ6_U8: return (size_t) (n_in / 256) * sizeof(block_q6_u8_288);
         case 29: return (size_t) (n_in / 256) * sizeof(block_iq1_m);
         default: return ext_row_bytes(type, n_in);   // glm-dsa B10.7
     }
@@ -6845,6 +6854,104 @@ bool mv_rdna_device() {
     }
     return on;
 }
+
+#ifdef STRATA_USE_MUSA
+__global__ void q6k_to_u8_288_kernel(const block_q6_K* __restrict__ src, block_q6_u8_288* __restrict__ dst,
+                                     int64_t nblocks) {
+    const int64_t bi = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    if (bi >= nblocks) return;
+    const int l = threadIdx.x & 31;
+    const block_q6_K* s = src + bi;
+    block_q6_u8_288* o = dst + bi;
+    if (l == 0) o->d = s->d;
+    if (l < 16) o->scales[l] = s->scales[l];
+#pragma unroll
+    for (int half_i = 0; half_i < 2; ++half_i) {
+        const uint8_t* ql = s->ql + 64 * half_i;
+        const uint8_t* qh = s->qh + 32 * half_i;
+        uint8_t* out = o->qs + 128 * half_i;
+        const uint8_t ql0 = ql[l], ql1 = ql[l + 32], qhv = qh[l];
+        out[l +  0] = (ql0 & 0x0Fu) | (((qhv >> 0) & 3u) << 4);
+        out[l + 32] = (ql1 & 0x0Fu) | (((qhv >> 2) & 3u) << 4);
+        out[l + 64] = (ql0 >> 4)    | (((qhv >> 4) & 3u) << 4);
+        out[l + 96] = (ql1 >> 4)    | (((qhv >> 6) & 3u) << 4);
+    }
+}
+
+template<int WPB>
+__global__ void __launch_bounds__(WPB * 32) mv_q6u8_kernel(const STRATA_GRID_CONSTANT MvBatch b, int nt,
+                                                           const uint8_t* __restrict__ gbase) {
+    const int bid = blockIdx.x;
+    int ji = 0;
+    while (ji < b.n - 1 && bid >= b.blk_end[ji]) ++ji;
+    const MvJob& J = b.j[ji];
+    const int blk0 = ji ? b.blk_end[ji - 1] : 0;
+    const int tid = threadIdx.x, lane = tid & 31, wave = tid >> 5;
+    const int row = (bid - blk0) * WPB + wave;
+    if (J.type == kTypeQ6_U8) {
+        extern __shared__ uint8_t q6u8_smem[];
+        const int nq8 = J.n_in >> 5;
+        const int ng = J.n_in >> 4;
+        const int nb = J.n_in >> 8;
+        unsigned* s_wu = (unsigned*) q6u8_smem;
+        int* s_sw16 = (int*) (s_wu + ng * 4);
+        float* s_xd = (float*) (s_sw16 + ng);
+        const block_q6_u8_288* __restrict__ wrow =
+            (const block_q6_u8_288*) (gbase + (size_t) J.w) + (size_t) row * nb;
+        const float bias = (row < J.n_out && J.bias) ? J.bias[row] : 0.0f;
+        for (int t = 0; t < nt; ++t) {
+            const block_q8_1* xq = (const block_q8_1*) J.xq + (size_t) t * nq8;
+            for (int i = tid; i < nq8; i += WPB * 32) {
+                const block_q8_1* xb = xq + i;
+                const int* q = (const int*) xb->qs;
+                unsigned sw0 = 0u, sw1 = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    unsigned w0 = (unsigned) q[j] ^ 0x80808080u;
+                    unsigned w1 = (unsigned) q[j + 4] ^ 0x80808080u;
+                    s_wu[(2 * i + 0) * 4 + j] = w0;
+                    s_wu[(2 * i + 1) * 4 + j] = w1;
+                    sw0 = __dp4a(w0, 0x01010101u, sw0);
+                    sw1 = __dp4a(w1, 0x01010101u, sw1);
+                }
+                s_sw16[2 * i + 0] = 32 * (int) sw0 - 65536;
+                s_sw16[2 * i + 1] = 32 * (int) sw1 - 65536;
+                s_xd[i] = __low2float(xb->ds);
+            }
+            __syncthreads();
+            if (row < J.n_out) {
+                float acc = 0.0f;
+                for (int gg = lane; gg < ng; gg += 32) {
+                    const int bi = gg >> 4, g = gg & 15;
+                    const block_q6_u8_288* blk = wrow + bi;
+                    const uint4 qw = *(const uint4*) (blk->qs + 16 * g);
+                    const unsigned* wu = s_wu + gg * 4;
+                    unsigned dot = __dp4a(qw.x, wu[0], 0u);
+                    dot = __dp4a(qw.y, wu[1], dot);
+                    dot = __dp4a(qw.z, wu[2], dot);
+                    dot = __dp4a(qw.w, wu[3], dot);
+                    const unsigned sq = __dp4a(qw.x + qw.y + qw.z + qw.w, 0x01010101u, 0u);
+                    const int sumi = ((int) dot - ((int) sq << 7) - s_sw16[gg]) * (int) blk->scales[g];
+                    acc += __half2float(blk->d) * s_xd[gg >> 1] * sumi;
+                }
+                float sv = warp_sum(acc);
+                if (lane == 0) J.y[(size_t) t * J.n_out + row] = mv_out(J.alpha, sv, bias);
+            }
+            if (nt > 1) __syncthreads();
+        }
+    } else {   // kTypeBF16
+        if (row >= J.n_out) return;
+        const uint16_t* __restrict__ wrow = (const uint16_t*) (gbase + (size_t) J.w) + (size_t) row * J.n_in;
+        const float bias = J.bias ? J.bias[row] : 0.0f;
+        for (int t = 0; t < nt; ++t) {
+            float s1[1];
+            bf16_rows_rdna<1, 4>(wrow, J.xf + (size_t) t * J.n_in, J.n_in, lane, s1);
+            if (lane == 0) J.y[(size_t) t * J.n_out + row] = mv_out(J.alpha, s1[0], bias);
+        }
+    }
+}
+#endif
+
 template<int R, int NT, int U, int WPB, bool XL>
 void mv_rdna_launch_x(const MvBatch& b, int blocks, int lds, bool q6m, cudaStream_t s) {
     if (q6m) mv_rdna_kernel<R, NT, U, WPB, XL, true><<<blocks, WPB * 32, lds, s>>>(b);
@@ -6910,11 +7017,38 @@ bool mv_rdna(const MvJob* jobs, int n, int nt, bool* done, cudaStream_t s) {
     // moves: kda_proj_mv 1.147x, kda_out_mv 1.179x, dsa_out_mv 1.154x, router_shexp_mv 1.062x.)
     if (r < 0) { r = 2; u = 1; }
     if (nt > 1 && r > 2) r = 2;
+#ifdef STRATA_USE_MUSA
+    {
+        bool has_q6u8 = false;
+        for (int i = 0; i < n; ++i)
+            if (jobs[i].type == kTypeQ6_U8) has_q6u8 = true;
+        if (has_q6u8) {
+            constexpr int U8_WPB = 16;
+            MvBatch bu{};
+            int uacc = 0, um = 0, umax_in = 0;
+            for (const int T : {kTypeBF16, kTypeQ6_U8})
+                for (int i = 0; i < n; ++i)
+                    if (!done[i] && jobs[i].type == T) {
+                        bu.j[um] = jobs[i];
+                        uacc += (jobs[i].n_out + U8_WPB - 1) / U8_WPB;
+                        bu.blk_end[um++] = uacc;
+                        done[i] = true;
+                        if (T == kTypeQ6_U8) umax_in = std::max(umax_in, jobs[i].n_in);
+                    }
+            if (um > 0) {
+                bu.n = um;
+                const int smem = (umax_in / 16) * 20 + (umax_in / 32) * 4;
+                mv_q6u8_kernel<U8_WPB><<<uacc, U8_WPB * 32, smem, s>>>(bu, nt, nullptr);
+                launch_check("mv_q6u8");
+            }
+        }
+    }
+#endif
     MvBatch b{};
     int acc = 0, m = 0, max_in = 0;
     for (const int T : {kTypeBF16, 14})
         for (int i = 0; i < n; ++i)
-            if (jobs[i].type == T) {
+            if (!done[i] && jobs[i].type == T) {
                 b.j[m] = jobs[i];
                 acc += (jobs[i].n_out + (T == 14 ? wpb * r : wpb) - 1) / (T == 14 ? wpb * r : wpb);
                 b.blk_end[m++] = acc;
@@ -7063,7 +7197,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
             MvBatch lb{};
             int lm = 0;
             for (int i = 0; i < n; ++i)
-                if (done[i] && !led_done[i] && (jobs[i].type == kTypeBF16 || jobs[i].type == 14)) {
+                if (done[i] && !led_done[i] && (jobs[i].type == kTypeBF16 || jobs[i].type == 14 || jobs[i].type == kTypeQ6_U8)) {
                     lb.j[lm++] = jobs[i];
                     led_done[i] = true;
                 }
@@ -7080,7 +7214,7 @@ bool mv(const MvJob* jobs, int n, cudaStream_t s) {
         int idx[kMaxMvJobs], m = 0, nc = 0;
         for (int i = 0; i < n; ++i) {
             const MvJob& J = jobs[i];
-            const bool packed = J.ncol >= 2 && J.ncol <= kMaxRdnaNt && (J.type == kTypeBF16 || J.type == 14) &&
+            const bool packed = J.ncol >= 2 && J.ncol <= kMaxRdnaNt && (J.type == kTypeBF16 || J.type == 14 || J.type == kTypeQ6_U8) &&
                                 (J.xq == nullptr || J.xq_cstride == (int64_t) (J.n_in / 32) * (int64_t) sizeof(block_q8_1)) &&
                                 (J.xf == nullptr || J.xf_cstride == J.n_in) && J.y_cstride == J.n_out;
             if (!done[i] && packed && (nc == 0 || J.ncol == nc)) {
@@ -8812,6 +8946,18 @@ bool iq3_expand_136(const void* src, void* dst, size_t n_blocks, cudaStream_t s)
     const int nb = (int) n_blocks;
     if (nb <= 0) return true;
     iq3_expand_136_kernel<<<(nb + 7) / 8, 256, 0, s>>>((const block_iq3_s*) src, (block_iq3s_exp4*) dst, nb);
+    return cudaGetLastError() == cudaSuccess;
+#else
+    (void) src; (void) dst; (void) n_blocks; (void) s;
+    return false;
+#endif
+}
+bool q6k_to_u8_288(const void* src, void* dst, size_t n_blocks, cudaStream_t s) {
+#ifdef STRATA_USE_MUSA
+    if (n_blocks == 0) return true;
+    const size_t thr = n_blocks * 32u;
+    q6k_to_u8_288_kernel<<<(unsigned) ((thr + 255u) / 256u), 256, 0, s>>>(
+        (const block_q6_K*) src, (block_q6_u8_288*) dst, (int64_t) n_blocks);
     return cudaGetLastError() == cudaSuccess;
 #else
     (void) src; (void) dst; (void) n_blocks; (void) s;

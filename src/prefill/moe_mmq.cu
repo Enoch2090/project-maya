@@ -782,11 +782,11 @@ bool to_f16_multi_on() {
 // dequantizing one matrix batched and then re-doing BOTH in the fallback loop (measured: 31% slower).
 #ifdef STRATA_USE_MUSA
 bool deq_wide_on();
-template <int SBS> __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
-template <int SBS> __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
-template <int SBS> __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
+template <int SBS> __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
+template <int SBS> __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
+template <int SBS> __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
 void deq_check_wide(int t, const void* w, const uint16_t* got, int64_t n, cudaStream_t s);
-template <int SBS> __global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb);
+template <int SBS> __global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
 __global__ void __launch_bounds__(512) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nb);
 #endif
 
@@ -1117,7 +1117,7 @@ __global__ void __launch_bounds__(512) deq_q5k_fast_kernel(const void* vx, half*
 // Batched multi-expert + shared-memory source staging (SBS=8) for IQ3_S, IQ4_XS, Q5_K.
 // 16 warps x 8 superblocks = 128 superblocks/CTA; 8*110=880B, 8*136=1088B, 8*176=1408B are exact multiples of 16B.
 template <int SBS>
-__global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+__global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
     constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq3_s);
     constexpr size_t WORDS = BYTES / 16;
     __shared__ __align__(16) uint8_t stg[16 * BYTES];
@@ -1128,7 +1128,7 @@ __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, 
     const int w = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
     const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
-    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_iq3_s);
+    const uint8_t* srun = gbase + (size_t) srcs.p[k] + (size_t) sb0 * sizeof(block_iq3_s);
     uint8_t* drun = stg + (size_t) w * BYTES;
     if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
         for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
@@ -1164,7 +1164,7 @@ __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, 
 }
 
 template <int SBS>
-__global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+__global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
     constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq4_xs);
     constexpr size_t WORDS = BYTES / 16;
     __shared__ __align__(16) uint8_t stg[16 * BYTES];
@@ -1175,7 +1175,7 @@ __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs,
     const int w = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
     const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
-    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_iq4_xs);
+    const uint8_t* srun = gbase + (size_t) srcs.p[k] + (size_t) sb0 * sizeof(block_iq4_xs);
     uint8_t* drun = stg + (size_t) w * BYTES;
     if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
         for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
@@ -1210,7 +1210,7 @@ __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs,
 }
 
 template <int SBS>
-__global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+__global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
     constexpr size_t BYTES = (size_t) SBS * sizeof(block_q5_K);
     constexpr size_t WORDS = BYTES / 16;
     __shared__ __align__(16) uint8_t stg[16 * BYTES];
@@ -1218,7 +1218,7 @@ __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, h
     const int w = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
     const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
-    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_q5_K);
+    const uint8_t* srun = gbase + (size_t) srcs.p[k] + (size_t) sb0 * sizeof(block_q5_K);
     uint8_t* drun = stg + (size_t) w * BYTES;
     if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
         for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
@@ -1284,7 +1284,7 @@ __global__ void __launch_bounds__(512) deq_exp4_fast_kernel(const void* vx, half
 }
 
 template <int SBS>
-__global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb) {
+__global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
     constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq3s_exp4);
     constexpr size_t WORDS = BYTES / 16;
     __shared__ __align__(16) uint8_t stg[16 * BYTES];
@@ -1292,7 +1292,7 @@ __global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, 
     const int w = (int) (threadIdx.x >> 5);
     const int lane = (int) (threadIdx.x & 31);
     const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
-    const uint8_t* srun = (const uint8_t*) srcs.p[k] + (size_t) sb0 * sizeof(block_iq3s_exp4);
+    const uint8_t* srun = gbase + (size_t) srcs.p[k] + (size_t) sb0 * sizeof(block_iq3s_exp4);
     uint8_t* drun = stg + (size_t) w * BYTES;
     if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
         for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
