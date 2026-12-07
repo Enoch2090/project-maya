@@ -95,8 +95,14 @@ fi
 # the engine's own output, kept (not a mktemp): a run is read after it finishes, and the trap
 # that deleted it is why the numbers could not be checked against the log afterwards.
 log=/tmp/mayal_gate_last.log
+# POSIX: a non-interactive shell gives an asynchronous list /dev/null on stdin, so the prompt the
+# caller piped in would never reach a backgrounded engine - each attempt read EOF and exited right
+# after READY.  Keep the prompt in a file and feed every attempt from it.
+prompt="$(mktemp -t mayal_prompt.XXXXXX)"
+trap 'rm -f "$prompt"' EXIT
+cat > "$prompt"
 for try in $(seq 1 "$GATE_TRIES"); do
-  "${MAYA[@]}" "$@" >"$log" 2>&1 &
+  "${MAYA[@]}" "$@" <"$prompt" >"$log" 2>&1 &
   pid=$!
   # Wait for the calibration line (about 20 s), then decide.
   cal=""
