@@ -206,6 +206,10 @@ void kda_prep(const KdaPrepArgs& a, cudaStream_t s);
 void kda_rec(const float* q, const float* k, const float* v, const float* g1, const float* beta_raw,
              float* state, const float* g2, const float* norm_w, float eps, int n_head, int head_dim,
              void* out_q8_1, cudaStream_t s);
+void kda_rec_2tok(const float* q0, const float* k0, const float* v0, const float* g1_0, const float* beta0,
+                  const float* g2_0, void* out0, const float* q1, const float* k1, const float* v1,
+                  const float* g1_1, const float* beta1, const float* g2_1, void* out1,
+                  float* state, const float* norm_w, float eps, int n_head, int head_dim, cudaStream_t s);
 /// kda_prep then kda_rec of one token through n <= kKdaLayers recurrent layers at once (two launches; each layer's
 /// arithmetic the one-layer kernels' bit for bit), the states only unless rec[i].out (a window commit's replay) - or of
 /// n rows' tokens through one layer (the batched rows, each row its own scratch and output; the same block

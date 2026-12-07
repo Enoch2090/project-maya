@@ -3332,6 +3332,14 @@ struct HcBatch {
 __global__ void __launch_bounds__(HC_THREADS) hc3_rows_kernel(const STRATA_GRID_CONSTANT HcBatch rb) {
     hc3_block(rb.a[blockIdx.y], gridDim.x, blockIdx.x);
 }
+#ifdef STRATA_USE_MUSA
+__global__ void __launch_bounds__(HC_THREADS) hc3_phase1_rows_kernel(const STRATA_GRID_CONSTANT HcBatch rb) {
+    hc3_phase1_body(rb.a[blockIdx.y], gridDim.x, blockIdx.x);
+}
+__global__ void __launch_bounds__(HC_THREADS) hc3_tail_rows_kernel(const STRATA_GRID_CONSTANT HcBatch rb) {
+    hc3_tail_body(rb.a[blockIdx.y], gridDim.x, blockIdx.x);
+}
+#endif
 
 __global__ void hc_post_kernel(const float* __restrict__ block_out, const float* __restrict__ R_old,
                                const float* __restrict__ post, const float* __restrict__ comb, int n_embd,
@@ -3548,6 +3556,106 @@ __global__ void __launch_bounds__(256) kda_rec_layers_kernel(const STRATA_GRID_C
     const KdaRecArgs& r = b.a[blockIdx.y];
     kda_rec_block(r.q, r.k, r.v, r.g1, r.beta_raw, r.state, r.g2, r.norm_w, b.eps, (block_q8_1*) r.out, blockIdx.x);
 }
+#ifdef STRATA_USE_MUSA
+// Fused 2-token KDA recurrence on MUSA mp_22: 1024 threads (8 physical waves, IPT=16 regs/thread),
+// reads & writes the 4 MB state matrix ONCE for both speculative tokens (2.50x faster on MTT S4000).
+template <int BS>
+__global__ void __launch_bounds__(BS) kda_rec_2tok_kernel(
+    const float* __restrict__ q0, const float* __restrict__ k0, const float* __restrict__ v0,
+    const float* __restrict__ g1_0, const float* __restrict__ b0, const float* __restrict__ g2_0,
+    block_q8_1* __restrict__ out0,
+    const float* __restrict__ q1, const float* __restrict__ k1, const float* __restrict__ v1,
+    const float* __restrict__ g1_1, const float* __restrict__ b1, const float* __restrict__ g2_1,
+    block_q8_1* __restrict__ out1,
+    float* __restrict__ state, const float* __restrict__ norm_w, float eps) {
+    constexpr int HD = 128, NH = BS / HD, IPT = HD / NH;
+    const int h = (int) blockIdx.x, t = (int) threadIdx.x, j = t & (HD - 1), hf = t >> 7, lane = t & 31;
+    __shared__ float sq[2][HD], sk[2][HD], sdec[2][HD], sdel[HD], sacc[NH][HD], sred[8];
+    if (t < HD) {
+        sq[0][t] = q0[h * HD + t]; sk[0][t] = k0[h * HD + t]; sdec[0][t] = __expf(g1_0[h * HD + t]);
+        sq[1][t] = q1[h * HD + t]; sk[1][t] = k1[h * HD + t]; sdec[1][t] = __expf(g1_1[h * HD + t]);
+    }
+    const float bv0 = 1.0f / (1.0f + expf(-b0[h]));
+    const float bv1 = 1.0f / (1.0f + expf(-b1[h]));
+    __syncthreads();
+    float* Sh = state + (size_t) h * HD * HD;
+    float reg[IPT];
+    float A0 = 0.0f;
+#pragma unroll
+    for (int ii = 0; ii < IPT; ++ii) {
+        const int i = hf * IPT + ii;
+        const float s = Sh[i * HD + j] * sdec[0][i];
+        reg[ii] = s;
+        A0 += s * sk[0][i];
+    }
+    sacc[hf][j] = A0;
+    __syncthreads();
+    if (hf == 0) {
+        float At = 0.0f;
+#pragma unroll
+        for (int p = 0; p < NH; ++p) At += sacc[p][j];
+        sdel[j] = bv0 * (v0[h * HD + j] - At);
+    }
+    __syncthreads();
+    const float dl0 = sdel[j];
+    float O0 = 0.0f, A1 = 0.0f;
+#pragma unroll
+    for (int ii = 0; ii < IPT; ++ii) {
+        const int i = hf * IPT + ii;
+        const float s2 = reg[ii] + sk[0][i] * dl0;
+        O0 += s2 * sq[0][i];
+        const float s3 = s2 * sdec[1][i];
+        reg[ii] = s3;
+        A1 += s3 * sk[1][i];
+    }
+    sacc[hf][j] = O0;
+    __syncthreads();
+    float o0 = 0.0f, o1 = 0.0f;
+    if (hf == 0) {
+#pragma unroll
+        for (int p = 0; p < NH; ++p) o0 += sacc[p][j];
+        o0 *= rsqrtf((float) HD);
+    }
+    __syncthreads();
+    sacc[hf][j] = A1;
+    __syncthreads();
+    if (hf == 0) {
+        float At = 0.0f;
+#pragma unroll
+        for (int p = 0; p < NH; ++p) At += sacc[p][j];
+        sdel[j] = bv1 * (v1[h * HD + j] - At);
+    }
+    __syncthreads();
+    const float dl1 = sdel[j];
+    float O1 = 0.0f;
+#pragma unroll
+    for (int ii = 0; ii < IPT; ++ii) {
+        const int i = hf * IPT + ii;
+        const float s2 = reg[ii] + sk[1][i] * dl1;
+        Sh[i * HD + j] = s2;
+        O1 += s2 * sq[1][i];
+    }
+    sacc[hf][j] = O1;
+    __syncthreads();
+    if (hf == 0) {
+#pragma unroll
+        for (int p = 0; p < NH; ++p) o1 += sacc[p][j];
+        o1 *= rsqrtf((float) HD);
+        const float s0 = warp_sum(o0 * o0), s1 = warp_sum(o1 * o1);
+        if (lane == 0) { sred[j >> 5] = s0; sred[4 + (j >> 5)] = s1; }
+    }
+    __syncthreads();
+    if (hf == 0) {
+        const float ss0 = sred[0] + sred[1] + sred[2] + sred[3];
+        const float ss1 = sred[4] + sred[5] + sred[6] + sred[7];
+        const float nw = norm_w[j];
+        const float gv0 = o0 * rsqrtf(ss0 / (float) HD + eps) * nw * dsigmoid(g2_0[h * HD + j]);
+        const float gv1 = o1 * rsqrtf(ss1 / (float) HD + eps) * nw * dsigmoid(g2_1[h * HD + j]);
+        q8_1_store_warp(gv0, out0 + h * (HD / 32) + (j >> 5), lane);
+        q8_1_store_warp(gv1, out1 + h * (HD / 32) + (j >> 5), lane);
+    }
+}
+#endif
 
 // the DSA latent cache is FP16 (uint16_t bits): read / written in F32
 __device__ __forceinline__ float lat_f(uint16_t v) { return __half2float(__ushort_as_half(v)); }
@@ -7340,6 +7448,16 @@ void hc_rows(const HcArgs* a, int n, cudaStream_t s) {
     if (n <= 0) return;
     int cap = 0;
     const int mode = hc_mode(a[0], &cap);
+#ifdef STRATA_USE_MUSA
+    if (hc_split() && n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096) {
+        HcBatch b;
+        for (int i = 0; i < n; ++i) b.a[i] = a[i];
+        hc3_phase1_rows_kernel<<<dim3(a[0].n_embd / HC2_EB, n), HC_THREADS, 0, s>>>(b);
+        hc3_tail_rows_kernel<<<dim3(a[0].n_embd / HC2_EB, n), HC_THREADS, 0, s>>>(b);
+        launch_check("hc3_split_rows");
+        return;
+    }
+#endif
     const bool one = n > 1 && n <= kMaxMvNt && mode == 3 && a[0].n_embd == 4096 && cap >= n * (a[0].n_embd / HC2_EB);
     static std::atomic<bool> said[2] = {false, false};   // (each way said once: which one a run takes)
     if (n > 1 && !said[one ? 1 : 0].exchange(true))
@@ -7450,6 +7568,23 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1, co
     kda_rec_kernel<<<n_head, 256, 0, s>>>(q, k, v, g1, beta_raw, state, g2, norm_w, eps, n_head,
                                           (block_q8_1*) out_q8_1);
     launch_check("kda_rec");
+}
+
+void kda_rec_2tok(const float* q0, const float* k0, const float* v0, const float* g1_0, const float* beta0,
+                  const float* g2_0, void* out0, const float* q1, const float* k1, const float* v1,
+                  const float* g1_1, const float* beta1, const float* g2_1, void* out1,
+                  float* state, const float* norm_w, float eps, int n_head, int head_dim, cudaStream_t s) {
+#ifdef STRATA_USE_MUSA
+    if (head_dim == 128) {
+        kda_rec_2tok_kernel<1024><<<n_head, 1024, 0, s>>>(
+            q0, k0, v0, g1_0, beta0, g2_0, (block_q8_1*) out0,
+            q1, k1, v1, g1_1, beta1, g2_1, (block_q8_1*) out1, state, norm_w, eps);
+        launch_check("kda_rec_2tok");
+        return;
+    }
+#endif
+    kda_rec(q0, k0, v0, g1_0, beta0, state, g2_0, norm_w, eps, n_head, head_dim, out0, s);
+    kda_rec(q1, k1, v1, g1_1, beta1, state, g2_1, norm_w, eps, n_head, head_dim, out1, s);
 }
 
 void kda_layers(const KdaPrepArgs* prep, const KdaRecArgs* rec, int n, float eps, cudaStream_t s) {

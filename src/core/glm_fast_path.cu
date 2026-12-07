@@ -1116,6 +1116,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 8 * 16 + (size_t) (g.arch == GlmArch::GlmDsa ? gf::kMaxEmbd : 4096) * 4 + 4 * 256 + (size_t) g.n_expert * 4 + 256 + 4 * 256;
         need += (size_t) gf::kAhead * g.n_expert * sizeof(float) + 256 + (size_t) E * sizeof(float) + 256;
         need += (size_t) g.n_sel_max() * sizeof(int) + 256;   // slot_cells
+        need += (size_t) gf::kMaxMvNt * gf::hc_part_floats((int) E) * sizeof(float) + (size_t) 5 * DI * sizeof(float) + 1024;
         // R44: MAYA_GLM_HEAD_MERGE's pair buffers (two q8_1 columns of n_embd and two logits buffers)
         if (head_merge_on()) need += (size_t) 2 * E / 32 * q8 + (size_t) 2 * g.n_vocab * sizeof(float) + 256;
     }
@@ -1133,16 +1134,16 @@ bool Glm5Model::fast_setup(std::string& err) {
     F->pre = fa_take(at, 8);
     F->post = fa_take(at, 8);
     F->comb = fa_take(at, 16);
-    F->part = fa_take(at, gf::hc_part_floats((int) E));   // the mix rows, the sum of squares and hc3's Gram rows
+    F->part = fa_take(at, (size_t) gf::kMaxMvNt * gf::hc_part_floats((int) E));   // per-row partials for batched hc_rows
     F->counter = (unsigned int*) fa_take_b(at, 64);
     F->xq = fa_take_b(at, (size_t) E / 32 * q8);
     for (int i = 0; i < 3; ++i) F->proj[i] = fa_take(at, DI);
-    for (int i = 0; i < 3; ++i) F->conv[i] = fa_take(at, DI);
+    for (int i = 0; i < 3; ++i) F->conv[i] = fa_take(at, 2 * DI);
     F->fa = fa_take(at, g.kda_head_dim);
     F->ga = fa_take(at, g.kda_head_dim);
     F->beta = fa_take(at, g.n_head);
-    F->g1 = fa_take(at, DI);
-    F->g2 = fa_take(at, DI);
+    F->g1 = fa_take(at, 2 * DI);
+    F->g2 = fa_take(at, 2 * DI);
     F->gated_q = fa_take_b(at, (size_t) DI / 32 * q8);
     F->qr_raw = fa_take(at, g.q_lora);
     F->qr = fa_take(at, g.q_lora);

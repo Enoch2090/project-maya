@@ -263,7 +263,7 @@ __global__ void copyout_batch(const float* __restrict__ y, float* __restrict__ o
 static bool rows_f16_stub() {
     static const bool stub = [] {
         const char* v = getenv("MAYA_GLM_ROWS_F16");
-        return v != nullptr && v[0] != ' ' && std::atoi(v) == 0;
+        return v != nullptr && v[0] != '\0' && std::atoi(v) == 0;
     }();
     return stub;
 }
@@ -298,6 +298,23 @@ __global__ void pf_f32_to_f16_vec4(const float* __restrict__ src, __half* __rest
     ((__half2*) &h.x)[0] = __floats2half2_rn(v.x, v.y);
     ((__half2*) &h.y)[0] = __floats2half2_rn(v.z, v.w);
     ((uint2*) dst)[i] = h;
+}
+// Reduce relu(dot[b, h, p]) * iw[t0+b, h] over h=0..idx_heads-1 -> score[t0+b, p] for p < n_vis.
+__global__ void __launch_bounds__(256) pf_reduce_dsa_score(const float* __restrict__ dot, const float* __restrict__ iw,
+                                                           float* __restrict__ score, int score_ld, int pt, int t0,
+                                                           int kp, int idx_heads, int max_vis) {
+    const int p = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int b = (int) blockIdx.y;
+    const int t = t0 + b;
+    const int n_vis = (pt + t + 1) / kp;
+    if (p >= n_vis || p >= max_vis) return;
+    __shared__ float s_iw[64];
+    if ((int) threadIdx.x < idx_heads) s_iw[threadIdx.x] = iw[(size_t) t * idx_heads + threadIdx.x];
+    __syncthreads();
+    const float* base = dot + (size_t) b * idx_heads * max_vis + p;
+    float acc = 0.0f;
+    for (int h = 0; h < idx_heads; ++h) acc += fmaxf(base[(size_t) h * max_vis], 0.0f) * s_iw[h];
+    score[(size_t) t * score_ld + p] = acc;
 }
 // Coalesced 16B gather of latent rows [bn, ns_pad, 512] FP16 for muBLAS sparse MLA attention.
 __global__ void pf_gather_lat_batch(const uint16_t* __restrict__ lat, const int* __restrict__ cells_all,
@@ -413,6 +430,12 @@ __global__ void __launch_bounds__(256) pf_softmax_s_to_p16(const float* __restri
 bool env_on(const char* name) {
     const char* v = getenv(name);
     return !(v && v[0] == '0');
+}
+// a switch that is off unless it is set to something other than 0: the new tensor-core prefill paths
+// are not the delivery's default until they are measured and bit-checked.
+bool env_opt_in(const char* name) {
+    const char* v = getenv(name);
+    return v != nullptr && v[0] != 0 && v[0] != '0';
 }
 bool mla_wmma_on() {
     static const bool on = env_on("MAYA_GLM_MLA_WMMA");
@@ -3205,6 +3228,33 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 hgemm_q(Ly.q, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
                 hgemm_q(Ly.k, DI, E, x16, E, B.proj[1], DI, tn, 0.0f);
                 hgemm_q(Ly.v, DI, E, x16, E, B.proj[2], DI, tn, 0.0f);
+#ifdef STRATA_USE_MUSA
+                static const bool bf16_tc = env_opt_in("MAYA_GLM_PF_BF16_TC");
+                if (bf16_tc && (size_t) S->w16_elems >= (size_t) DI * HD + (size_t) tn * HD + 256) {
+                    const auto bf16_w = [](const uint16_t* p) { WSlot w{}; w.q = p; w.type = gf::kTypeBF16; return w; };
+                    hgemm_q(bf16_w(Ly.f_a), HD, E, x16, E, B.fa, HD, tn, 0.0f);
+                    hgemm_q(bf16_w(Ly.g_a), HD, E, x16, E, B.ga, HD, tn, 0.0f);
+                    hgemm_q(bf16_w(Ly.beta), g.n_head, E, x16, E, B.beta, g.n_head, tn, 0.0f);
+                    const float* pr[3] = {B.proj[0], B.proj[1], B.proj[2]};
+                    float* cv[3] = {B.conv[0], B.conv[1], B.conv[2]};
+                    float* cst = state_ + kda_conv_[(size_t) il];
+                    gb::kda_conv(pr, Ly.conv, cst, cv, tn, DI, g.d_conv, s);
+                    gb::kda_conv_state(pr, cst, tn, DI, g.d_conv, s);
+                    uint16_t* const x_tmp = S->w16 + (((size_t) DI * HD + 127u) & ~(size_t) 127u);
+                    const size_t fn4 = (size_t) tn * HD / 4;
+                    pf_f32_to_f16_vec4<<<(unsigned) ((fn4 + 255) / 256), 256, 0, s>>>(B.fa, (__half*) x_tmp, fn4);
+                    gb::bf16_to_f16(Ly.f_b, S->w16, (int64_t) DI * HD, s);
+                    blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, DI, tn, HD, &one, S->w16, CUDA_R_16F, HD,
+                                         x_tmp, CUDA_R_16F, HD, &zero, B.g1, CUDA_R_32F, DI, CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP), "f_b f16");
+                    pf_f32_to_f16_vec4<<<(unsigned) ((fn4 + 255) / 256), 256, 0, s>>>(B.ga, (__half*) x_tmp, fn4);
+                    gb::bf16_to_f16(Ly.g_b, S->w16, (int64_t) DI * HD, s);
+                    blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, DI, tn, HD, &one, S->w16, CUDA_R_16F, HD,
+                                         x_tmp, CUDA_R_16F, HD, &zero, B.g2, CUDA_R_32F, DI, CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP), "g_b f16");
+                } else
+#endif
+                {
                 sgemm_bf16(Ly.f_a, HD, E, xs, E, B.fa, HD, tn, 1.0f);
                 sgemm_bf16(Ly.g_a, HD, E, xs, E, B.ga, HD, tn, 1.0f);
                 sgemm_bf16(Ly.beta, g.n_head, E, xs, E, B.beta, g.n_head, tn, 1.0f);
@@ -3215,6 +3265,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 gb::kda_conv_state(pr, cst, tn, DI, g.d_conv, s);
                 sgemm_bf16(Ly.f_b, DI, HD, B.fa, HD, B.g1, DI, tn, 1.0f);
                 sgemm_bf16(Ly.g_b, DI, HD, B.ga, HD, B.g2, DI, tn, 1.0f);
+                }
                 S->mark("kda_proj", s);
                 // the recurrence over n_head x 4 blocks (kda_rec_split: the value columns are independent) instead of
                 // one block a head - 32 blocks for a V100's 80 SMs.  Maya-S24, 27K prompts: kda_rec 4.7 / 5.1 -> 3.5 s
@@ -3316,14 +3367,56 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (Ly.idx_q_b_x.q != nullptr)   // an EXL3 pack quantizes it
                     hgemm_q(Ly.idx_q_b_x, g.idx_heads * g.idx_key, g.q_lora, B.qr16, g.q_lora, B.iq,
                             g.idx_heads * g.idx_key, tn, 0.0f);
+#ifdef STRATA_USE_MUSA
+                else if (env_opt_in("MAYA_GLM_PF_BF16_TC"))
+                    [&]{ WSlot w{}; w.q = Ly.idx_q_b; w.type = gf::kTypeBF16; hgemm_q(w, g.idx_heads * g.idx_key, g.q_lora, B.qr16, g.q_lora, B.iq,
+                            g.idx_heads * g.idx_key, tn, 0.0f); }();
+#endif
                 else
                     sgemm_bf16(Ly.idx_q_b, g.idx_heads * g.idx_key, g.q_lora, B.qr, g.q_lora, B.iq,
                                g.idx_heads * g.idx_key, tn, 1.0f);
                 S->mark("dsa_proj", s);
                 const int max_vis = (pt + tn) / kp;
-                if (max_vis > g.top_pools_max())
+                if (max_vis > g.top_pools_max()) {
+#ifdef STRATA_USE_MUSA
+                    static const bool dsa_sc_tc = env_opt_in("MAYA_GLM_DSA_SCORE_TC");
+                    bool ran_sc_tc = false;
+                    if (dsa_sc_tc && (g.idx_key & 3) == 0 && g.idx_heads <= 64 && max_vis > 0) {
+                        const size_t scr_b = (size_t) tn * g.n_head * g.kv_lora * sizeof(float);
+                        const auto al256 = [](size_t v) { return (v + 255u) & ~(size_t) 255u; };
+                        const size_t pool16_b = al256((size_t) max_vis * g.idx_key * 2);
+                        const size_t per_tok = (size_t) g.idx_heads * g.idx_key * 2 + (size_t) g.idx_heads * max_vis * 4;
+                        if (scr_b > pool16_b + per_tok + 1024) {
+                            uint8_t* const scr = (uint8_t*) B.ctx;
+                            uint16_t* const dpool16 = (uint16_t*) scr;
+                            const size_t rem_b = scr_b - pool16_b - 512;
+                            const int max_bn = std::max(1, std::min(tn, (int) (rem_b / per_tok)));
+                            const size_t pn4 = (size_t) max_vis * g.idx_key / 4;
+                            pf_f32_to_f16_vec4<<<(unsigned) ((pn4 + 255) / 256), 256, 0, s>>>(
+                                state_ + dsa_pool_[(size_t) il], (__half*) dpool16, pn4);
+                            for (int bt = 0; bt < tn; bt += max_bn) {
+                                const int bn = std::min(max_bn, tn - bt);
+                                uint16_t* const diq16 = (uint16_t*) (scr + pool16_b);
+                                float* const ddot = (float*) (scr + pool16_b + al256((size_t) bn * g.idx_heads * g.idx_key * 2));
+                                const size_t qn4 = (size_t) bn * g.idx_heads * g.idx_key / 4;
+                                pf_f32_to_f16_vec4<<<(unsigned) ((qn4 + 255) / 256), 256, 0, s>>>(
+                                    B.iq + (size_t) bt * g.idx_heads * g.idx_key, (__half*) diq16, qn4);
+                                blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, max_vis, bn * g.idx_heads,
+                                                     g.idx_key, &one, dpool16, CUDA_R_16F, g.idx_key,
+                                                     diq16, CUDA_R_16F, g.idx_key, &zero,
+                                                     ddot, CUDA_R_32F, max_vis, CUBLAS_COMPUTE_32F,
+                                                     CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dsa_score tc");
+                                pf_reduce_dsa_score<<<dim3((unsigned) ((max_vis + 255) / 256), (unsigned) bn), 256, 0, s>>>(
+                                    ddot, B.iw, B.score, B.score_ld, pt, bt, kp, g.idx_heads, max_vis);
+                            }
+                            ran_sc_tc = true;
+                        }
+                    }
+                    if (!ran_sc_tc)
+#endif
                     gb::dsa_score(B.iq, state_ + dsa_pool_[(size_t) il], B.iw, g.idx_key, g.idx_heads, pt, kp, tn,
                                   max_vis, B.score, B.score_ld, s);
+                }
                 gb::dsa_select(B.score, B.score_ld, pt, kp, g.top_pools_max(), g.idx_select_tail, tn, g.n_sel_max(),
                                B.cells, B.n_sel, s);
                 S->mark("dsa_index", s);

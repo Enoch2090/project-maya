@@ -907,8 +907,12 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
         // (--ablate: the window's rows are the bound conversation's - their writes lose the direction first)
         if (!attn) ablate(W.mixer + (size_t) t0 * E, n, s);
         else if (il != l0_) ablate(W.ffn + (size_t) t0 * E, n, s);
-        for (int t = t0; t < t0 + n; ++t) {
-            gf::HcArgs h;
+        gf::HcArgs hb[gf::kMaxMvNt];
+        const size_t hp_stride = (size_t) gf::hc_part_floats((int) E);
+        for (int i = 0; i < n; ++i) {
+            const int t = t0 + i;
+            gf::HcArgs& h = hb[i];
+            h = gf::HcArgs{};
             h.block_out = attn ? (il == l0_ ? nullptr : W.ffn + (size_t) t * E) : W.mixer + (size_t) t * E;
             h.R_old = W.R[rc] + (size_t) t * hcE;
             h.R_new = W.R[rc ^ 1] + (size_t) t * hcE;
@@ -927,10 +931,18 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             h.n_embd = E;
             h.x = W.x + (size_t) t * E;
             h.xq = (uint8_t*) W.xq + (size_t) t * W.xq_s;
-            h.part = F->part;
+            h.part = F->part + (size_t) i * hp_stride;
             h.counter = F->counter;
-            gf::hc(h, s);
         }
+#ifdef STRATA_USE_MUSA
+        static const bool hc_rows_on = [] {
+            const char* ev = getenv("MAYA_GLM_HC_ROWS");
+            return ev != nullptr && ev[0] != 0 && std::atoi(ev) != 0;
+        }();
+        if (hc_rows_on && n > 1 && n <= gf::kMaxMvNt) gf::hc_rows(hb, n, s);
+        else
+#endif
+        for (int i = 0; i < n; ++i) gf::hc(hb[i], s);
     };
     static const bool prof = getenv("MAYA_GLM_WIN_PROF") != nullptr;
     const auto mark = [&](const char* nm) {
@@ -965,6 +977,41 @@ bool Glm5Model::fast_window_layers(int64_t p0, int T, std::string& err) {
             for (int i = 0; i < 6; ++i) cols(j[i], n, (int64_t) W.xq_s, E, ys[i]);
             if (!gf::mv(j, 6, s)) { err = "glm window: kda projections"; return false; }
             mark("kda_proj_mv");
+#ifdef STRATA_USE_MUSA
+            static const bool kda_2tok_on = [] {
+                const char* ev = getenv("MAYA_GLM_KDA_2TOK");
+                return ev != nullptr && ev[0] != 0 && std::atoi(ev) != 0;
+            }();
+            if (kda_2tok_on && n == 2 && g.kda_head_dim == 128) {
+                float* const cstate = state_ + kda_conv_[(size_t) il];
+                float* const S_mat = state_ + kda_S_[(size_t) il];
+                const KdaIn in0 = kda_in(g, base, W.tmax, t0);
+                const KdaIn in1 = kda_in(g, base, W.tmax, t0 + 1);
+                for (int r = 0; r < 2; ++r) {
+                    const KdaIn& in = (r == 0) ? in0 : in1;
+                    gf::KdaPrepArgs kp;
+                    for (int i = 0; i < 3; ++i) {
+                        kp.proj[i] = in.proj[i];
+                        kp.conv_w[i] = Ly.conv[i];
+                        kp.out[i] = F->conv[i] + (size_t) r * DI;
+                    }
+                    kp.conv_state = cstate;
+                    kp.fa = in.fa; kp.ga = in.ga;
+                    kp.f_b = Ly.f_b; kp.g_b = Ly.g_b;
+                    kp.dt_bias = Ly.dt_bias; kp.ssm_a = Ly.ssm_a;
+                    kp.lower_bound = g.kda_lb;
+                    kp.g1 = F->g1 + (size_t) r * DI;
+                    kp.g2 = F->g2 + (size_t) r * DI;
+                    kp.n_head = g.n_head; kp.head_dim = g.kda_head_dim; kp.d_conv = g.d_conv;
+                    gf::kda_prep(kp, s);
+                }
+                gf::kda_rec_2tok(F->conv[0], F->conv[1], F->conv[2], F->g1, in0.beta, F->g2,
+                                 (uint8_t*) W.gated_q + (size_t) t0 * W.gq_s,
+                                 F->conv[0] + DI, F->conv[1] + DI, F->conv[2] + DI, F->g1 + DI, in1.beta, F->g2 + DI,
+                                 (uint8_t*) W.gated_q + (size_t) (t0 + 1) * W.gq_s,
+                                 S_mat, Ly.ssm_norm, g.norm_eps, g.n_head, g.kda_head_dim, s);
+            } else
+#endif
             for (int t = t0; t < t0 + n; ++t)
                 kda_token(F, Ly, g, kda_in(g, base, W.tmax, t), state_ + kda_conv_[(size_t) il],
                           state_ + kda_S_[(size_t) il], (uint8_t*) W.gated_q + (size_t) t * W.gq_s, s);
