@@ -28,6 +28,7 @@
 #include "strata/core/glm_cpu_affinity.hpp"   // glm-dsa B15.5
 #include "strata/kernels/glmd_graph.hpp"   // glm-dsa B15.6
 #include "strata/kernels/glmd_mmq_pad.hpp"   // glm-dsa B15.2
+#include "strata/kernels/musa_fast.hpp"
 #include "strata/core/glm_mtp_state.hpp"   // glm-dsa B15.3
 #include "strata/core/glm_heat_evict.hpp"   // glm-dsa B15.8
 #include "strata/core/glm_warm_seq.hpp"   // glm-dsa B8.1 (warm)
@@ -7275,6 +7276,16 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
                     sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs,
                     (!sh_apart && Ly.sh_down.q) ? F->sh_out : nullptr, s);
     if (F->prof_on) F->mark("moe_gate_up");
+#ifdef STRATA_USE_MUSA
+    static const bool down_fast_on = [] {
+        const char* ev = std::getenv("MAYA_GLM_DOWN_FAST");
+        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+    }();
+    const int* down_skip = F->spec_gate ? F->spec_skip_d
+                                        : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+    if (!(down_fast_on && gf::moe_down_musa(Ly.d_type, md, g.n_exp_used, g.n_embd, g.n_ff_exp, Ly.down_off, F->hq,
+                                            Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, down_skip, s)))
+#endif
     gf::moe_down(Ly.d_type, md, g.n_exp_used, g.n_embd, g.n_ff_exp, Ly.down_off, F->hq,
                  Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
     if (F->prof_on) F->mark("moe_down");
@@ -7414,11 +7425,23 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             k.n_head = g.n_head;
             k.head_dim = g.kda_head_dim;
             k.d_conv = g.d_conv;
-            gf::kda_prep(k, s);
-            if (F->prof_on) F->mark("kda_prep");
-            gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, pbeta, state_ + kda_S_[(size_t) il], F->g2,
-                        Ly.ssm_norm, g.norm_eps, g.n_head, g.kda_head_dim, F->gated_q, s);
-            if (F->prof_on) F->mark("kda_rec");
+#ifdef STRATA_USE_MUSA
+            static const bool kda_fused_on = [] {
+                const char* ev = std::getenv("MAYA_GLM_KDA_FUSED");
+                return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+            }();
+            if (kda_fused_on && g.kda_head_dim == 128) {
+                gf::kda_prep_rec_fused(k, pbeta, state_ + kda_S_[(size_t) il], Ly.ssm_norm, g.norm_eps, F->gated_q, s);
+                if (F->prof_on) F->mark("kda_prep_rec");
+            } else
+#endif
+            {
+                gf::kda_prep(k, s);
+                if (F->prof_on) F->mark("kda_prep");
+                gf::kda_rec(F->conv[0], F->conv[1], F->conv[2], F->g1, pbeta, state_ + kda_S_[(size_t) il], F->g2,
+                            Ly.ssm_norm, g.norm_eps, g.n_head, g.kda_head_dim, F->gated_q, s);
+                if (F->prof_on) F->mark("kda_rec");
+            }
             gf::MvJob o = {Ly.out.q, F->gated_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type, DI, g.n_embd};
             if (!gf::mv(&o, 1, s)) { err = "glm fast: kda output"; return false; }
             if (F->prof_on) F->mark("kda_out_mv");

@@ -33,6 +33,8 @@ export MAYA_GLM_EXP4_RESERVE_MB="${MAYA_GLM_EXP4_RESERVE_MB:-2550}"
 export MAYA_GLM_KDA_PREP_FAST="${MAYA_GLM_KDA_PREP_FAST:-1}"
 export MAYA_GLM_MV_SHAPE="${MAYA_GLM_MV_SHAPE:-2,1,4,-1}"
 export MAYA_GLM_ROUTE_RESIDENT="${MAYA_GLM_ROUTE_RESIDENT:-1}"
+export MAYA_GLM_KDA_FUSED="${MAYA_GLM_KDA_FUSED:-1}"
+export MAYA_GLM_DOWN_FAST="${MAYA_GLM_DOWN_FAST:-1}"
 
 # Prefill kernels: wide dequant CTAs, band-packed merged GEMMs, BF16 TC
 # KDA/DSA projections, DSA indexer score TC (deadlock fixed), and DSA sub-batch
@@ -43,6 +45,7 @@ export MAYA_GLM_PREFILL_ROW_CAP="${MAYA_GLM_PREFILL_ROW_CAP:-2048}"
 export MAYA_GLM_PF_BF16_TC="${MAYA_GLM_PF_BF16_TC:-1}"
 export MAYA_GLM_DSA_SCORE_TC="${MAYA_GLM_DSA_SCORE_TC:-1}"
 export MAYA_GLM_PREFILL_DSA_SUB="${MAYA_GLM_PREFILL_DSA_SUB:-2048}"
+export MAYA_GLM_KDA_FAST="${MAYA_GLM_KDA_FAST:-2}"
 
 # Layer split 13,24,35 places 10/11/11/11 MoE layers (including blk.45 MTP)
 # across CUDA0..3 so all four cards form complete 100%-resident expert pools

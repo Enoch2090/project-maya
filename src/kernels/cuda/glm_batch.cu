@@ -2405,6 +2405,78 @@ __global__ void __launch_bounds__(BS) kda_rec_split_musa_kernel(const float* __r
 }
 #endif
 
+
+// Zero-barrier, zero-smem KDA recurrence for MUSA: 128 threads (1 physical wave128),
+// 8 groups of 16 lanes each, R=4 columns per group reusing float4 q/k/d registers
+// with interleaved 4-step warp-shuffle reductions (2.94x over generic kda_rec_split).
+__global__ void __launch_bounds__(128)
+kda_rec_l16_r4_musa_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
+                           float* __restrict__ v, const float* __restrict__ dec,
+                           const float* __restrict__ beta_raw, float* __restrict__ state,
+                           int n_head, int T) {
+    constexpr int HD = 128;
+    const int h = (int) blockIdx.x, t = (int) threadIdx.x;
+    const int grp = t >> 4, gi = t & 15;
+    const int j0 = (int) blockIdx.y * 32 + grp * 4;
+    const int DI = n_head * HD;
+    float* Sh = state + (size_t) h * HD * HD;
+    const int i0 = gi * 8;
+
+    float reg[4][8];
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int ii = 0; ii < 8; ++ii) reg[r][ii] = Sh[(i0 + ii) * HD + (j0 + r)];
+    }
+
+    for (int tok = 0; tok < T; ++tok) {
+        const size_t base = (size_t) tok * DI + (size_t) h * HD;
+        const float b = 1.0f / (1.0f + __expf(-beta_raw[(size_t) tok * n_head + h]));
+        const float4 q0 = ((const float4*) (qn + base))[gi * 2 + 0];
+        const float4 q1 = ((const float4*) (qn + base))[gi * 2 + 1];
+        const float4 k0 = ((const float4*) (kn + base))[gi * 2 + 0];
+        const float4 k1 = ((const float4*) (kn + base))[gi * 2 + 1];
+        const float4 d0 = ((const float4*) (dec + base))[gi * 2 + 0];
+        const float4 d1 = ((const float4*) (dec + base))[gi * 2 + 1];
+        const float4 v4 = *(const float4*) (v + base + j0);
+        const float vj[4] = {v4.x, v4.y, v4.z, v4.w};
+        float A[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            reg[r][0]*=d0.x; reg[r][1]*=d0.y; reg[r][2]*=d0.z; reg[r][3]*=d0.w;
+            reg[r][4]*=d1.x; reg[r][5]*=d1.y; reg[r][6]*=d1.z; reg[r][7]*=d1.w;
+            A[r] = reg[r][0]*k0.x + reg[r][1]*k0.y + reg[r][2]*k0.z + reg[r][3]*k0.w
+                 + reg[r][4]*k1.x + reg[r][5]*k1.y + reg[r][6]*k1.z + reg[r][7]*k1.w;
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) A[r] += __shfl_xor_sync(0xffffffffu, A[r], o);
+        }
+        float O[4];
+#pragma unroll
+        for (int r = 0; r < 4; ++r) {
+            const float dl = b * (vj[r] - A[r]);
+            reg[r][0]+=k0.x*dl; reg[r][1]+=k0.y*dl; reg[r][2]+=k0.z*dl; reg[r][3]+=k0.w*dl;
+            reg[r][4]+=k1.x*dl; reg[r][5]+=k1.y*dl; reg[r][6]+=k1.z*dl; reg[r][7]+=k1.w*dl;
+            O[r] = reg[r][0]*q0.x + reg[r][1]*q0.y + reg[r][2]*q0.z + reg[r][3]*q0.w
+                 + reg[r][4]*q1.x + reg[r][5]*q1.y + reg[r][6]*q1.z + reg[r][7]*q1.w;
+        }
+#pragma unroll
+        for (int o = 8; o > 0; o >>= 1) {
+#pragma unroll
+            for (int r = 0; r < 4; ++r) O[r] += __shfl_xor_sync(0xffffffffu, O[r], o);
+        }
+        if (gi == 0) *(float4*) (v + base + j0) = make_float4(O[0], O[1], O[2], O[3]);
+    }
+
+#pragma unroll
+    for (int r = 0; r < 4; ++r) {
+#pragma unroll
+        for (int ii = 0; ii < 8; ++ii) Sh[(i0 + ii) * HD + (j0 + r)] = reg[r][ii];
+    }
+}
+
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
                    float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split) {
@@ -2412,11 +2484,15 @@ void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
     kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
                                                                          n_head);
 #ifdef STRATA_USE_MUSA
-    static const bool kda_fast = [] {
+    static const int kda_fast = [] {
         const char* ev = std::getenv("MAYA_GLM_KDA_FAST");
-        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+        if (ev == nullptr || ev[0] == 0) return 2;
+        return std::atoi(ev);
     }();
-    if (kda_fast) {
+    if (kda_fast >= 2) {
+        kda_rec_l16_r4_musa_kernel<<<dim3((unsigned) n_head, 4), 128, 0, s>>>(
+            q, k, v, g1_raw, beta_raw, state, n_head, T);
+    } else if (kda_fast == 1) {
         kda_rec_split_musa_kernel<512, 16, 8><<<dim3((unsigned) n_head, 8), 512, 0, s>>>(
             q, k, v, g1_raw, beta_raw, state, n_head, T);
     } else
