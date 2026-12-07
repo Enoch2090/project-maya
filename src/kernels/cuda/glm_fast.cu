@@ -264,8 +264,17 @@ __device__ __forceinline__ float dot_q4_K(const void* vbq, const block_q8_1* bq8
     for (int i = 0; i < 2; ++i) {
         const int v0i = (v[0] >> (4 * i)) & 0x0f0f0f0f;
         const int v1i = (v[1] >> (4 * i)) & 0x0f0f0f0f;
+#ifdef STRATA_USE_MUSA
+        const unsigned wu0 = (unsigned) u[2 * i] ^ 0x80808080u;
+        const unsigned wu1 = (unsigned) u[2 * i + 1] ^ 0x80808080u;
+        const unsigned uv0 = (unsigned) v0i, uv1 = (unsigned) v1i;
+        const int dot1 = (int) __dp4a(uv1, wu1, __dp4a(uv0, wu0, 0u)) -
+                         128 * (int) __dp4a(uv0 + uv1, 0x01010101u, 0u);
+        const int dot2 = (int) __dp4a(0x01010101u, wu1, __dp4a(0x01010101u, wu0, 0u)) - 1024;
+#else
         const int dot1 = __dp4a(v1i, u[2 * i + 1], __dp4a(v0i, u[2 * i], 0));
         const int dot2 = __dp4a(0x01010101, u[2 * i + 1], __dp4a(0x01010101, u[2 * i], 0));
+#endif
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -311,8 +320,17 @@ __device__ __forceinline__ float dot_q5_K(const void* vbq, const block_q8_1* bq8
         const int vh1i = ((vh[1] >> i) << 4) & 0x10101010;
         const int v0i = vl0i | vh0i;
         const int v1i = vl1i | vh1i;
+#ifdef STRATA_USE_MUSA
+        const unsigned wu0 = (unsigned) u[2 * i] ^ 0x80808080u;
+        const unsigned wu1 = (unsigned) u[2 * i + 1] ^ 0x80808080u;
+        const unsigned uv0 = (unsigned) v0i, uv1 = (unsigned) v1i;
+        const int dot1 = (int) __dp4a(uv0, wu0, __dp4a(uv1, wu1, 0u)) -
+                         128 * (int) __dp4a(uv0 + uv1, 0x01010101u, 0u);
+        const int dot2 = (int) __dp4a(0x01010101u, wu0, __dp4a(0x01010101u, wu1, 0u)) - 1024;
+#else
         const int dot1 = __dp4a(v0i, u[2 * i], __dp4a(v1i, u[2 * i + 1], 0));
         const int dot2 = __dp4a(0x01010101, u[2 * i], __dp4a(0x01010101, u[2 * i + 1], 0));
+#endif
         sumf_d += d8[i] * (dot1 * sc[i]);
         sumf_m += d8[i] * (dot2 * m[i]);
     }
@@ -342,8 +360,13 @@ __device__ __forceinline__ float dot_q6_K(const void* vbq, const block_q8_1* bq8
     const int bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
     const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
     const int vh_shift = 2 * ((iqs % 16) / 8);
+#ifdef STRATA_USE_MUSA
+    const int vl = get_int_b2_merged(w->ql, iqs);
+    const int vh = get_int_b2_merged(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+#else
     const int vl = get_int_b2(w->ql, iqs);
     const int vh = get_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+#endif
     const int8_t* scales = w->scales + scale_offset;
     float sumf = 0.0f;
 #pragma unroll
@@ -355,6 +378,13 @@ __device__ __forceinline__ float dot_q6_K(const void* vbq, const block_q8_1* bq8
         const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
 #if GLMF_SM60
         sumf += d8 * i2f_s22(mul_s16(__dp4a(q6_m32(vil | vih), u, 0), sc));
+#elif defined(STRATA_USE_MUSA)
+        const unsigned q = (unsigned) (vil | vih);
+        const unsigned wu = (unsigned) u ^ 0x80808080u;
+        const int sq = (int) ((q * 0x01010101u) >> 24);
+        const int su = (int) __dp4a(wu, 0x01010101u, 0u);
+        const int dot = (int) __dp4a(q, wu, 0u) - 128 * sq - 32 * su + 16384;
+        sumf += d8 * (dot * sc);
 #else
         const int vi = __vsubss4(vil | vih, 0x20202020);
         sumf += d8 * (__dp4a(vi, u, 0) * sc);
@@ -368,9 +398,18 @@ __device__ __forceinline__ float dot_q8_0(const void* vbq, const block_q8_1* bq8
     int sumi = 0;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
+#ifdef STRATA_USE_MUSA
+        const int v = get_int_b2_merged(w->qs, iqs + i);
+        const int u = ((const int*) bq8_1->qs)[iqs + i];
+        const unsigned vu = (unsigned) v ^ 0x80808080u;
+        const unsigned uu = (unsigned) u ^ 0x80808080u;
+        sumi += (int) __dp4a(vu, uu, 0u) - 128 * (int) __dp4a(vu, 0x01010101u, 0u) -
+                128 * (int) __dp4a(uu, 0x01010101u, 0u) + 65536;
+#else
         const int v = get_int_b2(w->qs, iqs + i);
         const int u = ((const int*) bq8_1->qs)[iqs + i];
         sumi = __dp4a(v, u, sumi);
+#endif
     }
     return __half2float(w->d) * __low2float(bq8_1->ds) * float(sumi);
 }
@@ -832,8 +871,16 @@ __device__ __forceinline__ void load_tab(uint32_t* s_tab) {
         // qs byte that indexes it.  Zero-extended (not sign-extended: the dot multiplies a packed byte lane, and
         // iq4nl_lut's immediates carry the same 0x81/0x98/... bytes), same rule as R2's single-entry table.
         const int8_t* kv = kvalues_iq4nl;
+#ifdef STRATA_USE_MUSA
+        for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+            const uint32_t u0 = (uint32_t) ((uint8_t) kv[i & 15] ^ 0x80u);
+            const uint32_t u1 = (uint32_t) ((uint8_t) kv[(i >> 4) & 15] ^ 0x80u);
+            s_tab[i] = u0 | (u1 << 8);
+        }
+#else
         for (int i = threadIdx.x; i < 256; i += blockDim.x)
             s_tab[i] = (uint32_t) (uint8_t) kv[i & 15] | ((uint32_t) (uint8_t) kv[(i >> 4) & 15] << 8);
+#endif
         return;
     }
     for (int i = threadIdx.x; i < TabWords<T>::n; i += blockDim.x) s_tab[i] = src[i];
@@ -864,11 +911,14 @@ __device__ __forceinline__ int2 iq4nl_16_pair(const int& q4, const uint32_t* pt)
 // q8_1 block (index kbx * qk/32 + k % ipb) and all 8 of its ints
 struct XV {
     int u[8];
-    int su[8];   // (SU) each word's four unsigned bytes summed: S(x^0x80808080), for dp4a_bias
+    int su[8];      // (SU) each word's four unsigned bytes summed: S(x^0x80808080), for dp4a_bias
+    unsigned wu[8]; // (SU_U) x^0x80808080u for single-instruction __musa_dot8_u32
+    unsigned wp[8]; // (PACK_IQ4) interleaved [lo0,hi0,lo1,hi1] for 2-op IQ4_XS pair dot
+    int sw;         // (SU_U || PACK_IQ4) total sum of all 32 unsigned bytes of x^0x80808080u
     float d, s;
 };
 // SU: also the unsigned-byte sums the bias form of a signed dot needs (IQ2_XXS only; the other types read only u)
-template<bool SU = false>
+template<bool SU = false, bool SU_U = false, bool PACK_IQ4 = false>
 __device__ __forceinline__ XV load_xv(const block_q8_1* xb) {
     XV v;
     const int* q = (const int*) xb->qs;
@@ -877,6 +927,28 @@ __device__ __forceinline__ XV load_xv(const block_q8_1* xb) {
     if constexpr (SU) {
 #pragma unroll
         for (int i = 0; i < 8; ++i) v.su[i] = (int) __dp4a((unsigned) q[i] ^ 0x80808080u, 0x01010101u, 0u);
+    }
+    if constexpr (PACK_IQ4) {
+        unsigned sw = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const unsigned a = (unsigned) q[j] ^ 0x80808080u;
+            const unsigned b = (unsigned) q[j + 4] ^ 0x80808080u;
+            sw = __dp4a(a, 0x01010101u, sw);
+            sw = __dp4a(b, 0x01010101u, sw);
+            v.wp[2 * j + 0] = (a & 0xFFu) | ((b & 0xFFu) << 8) | ((a & 0xFF00u) << 8) | ((b & 0xFF00u) << 16);
+            v.wp[2 * j + 1] = ((a >> 16) & 0xFFu) | (((b >> 16) & 0xFFu) << 8) | ((a >> 8) & 0xFF0000u) | (b & 0xFF000000u);
+        }
+        v.sw = (int) sw;
+    } else if constexpr (SU_U) {
+        unsigned sw = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned w = (unsigned) q[i] ^ 0x80808080u;
+            v.wu[i] = w;
+            sw = __dp4a(w, 0x01010101u, sw);
+        }
+        v.sw = (int) sw;
     }
     const float2 ds = __half22float2(xb->ds);
     v.d = ds.x;
@@ -973,16 +1045,38 @@ template<> __device__ __forceinline__ float dw<18>(const uint8_t* row, int kbx, 
 template<> __device__ __forceinline__ float dw<23>(const uint8_t* row, int kbx, int iqs, const XV& x, const uint32_t* tab) {
     const block_iq4_xs* bq4 = (const block_iq4_xs*) row + kbx;
     int sumi = 0;
+#ifdef STRATA_USE_MUSA
+    if (tab != nullptr) {
+        unsigned sum_ab = 0u, sum_a = 0u;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t w = (uint32_t) get_int_b4(bq4->qs, iqs + j);
+            const uint32_t p0 = tab[(w >> 0) & 0xFFu] | (tab[(w >> 8) & 0xFFu] << 16);
+            const uint32_t p1 = tab[(w >> 16) & 0xFFu] | (tab[(w >> 24) & 0xFFu] << 16);
+            sum_ab = __dp4a(p0, x.wp[2 * j + 0], sum_ab);
+            sum_ab = __dp4a(p1, x.wp[2 * j + 1], sum_ab);
+            sum_a  = __dp4a(p0, 0x01010101u, sum_a);
+            sum_a  = __dp4a(p1, 0x01010101u, sum_a);
+        }
+        sumi = (int) sum_ab - 128 * (int) sum_a - 128 * x.sw + 524288;
+    } else {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
+            const int2 v = iq4nl_16(aux_q4);
+            sumi = __dp4a(v.x, x.u[j + 0], sumi);
+            sumi = __dp4a(v.y, x.u[j + 4], sumi);
+        }
+    }
+#else
 #pragma unroll
     for (int j = 0; j < 4; ++j) {
         const int aux_q4 = get_int_b4(bq4->qs, iqs + j);
-        // R2: the codebook from shared memory when the caller staged it (the expert kernels do), the immediate
-        // expression otherwise (the dense GEMV's launches pass no table).  R4: the staged table is the 256-entry
-        // pair form, so the gather is four loads a word instead of eight.
         const int2 v = tab != nullptr ? iq4nl_16_pair(aux_q4, tab) : iq4nl_16(aux_q4);
         sumi = __dp4a(v.x, x.u[j + 0], sumi);
         sumi = __dp4a(v.y, x.u[j + 4], sumi);
     }
+#endif
     const int ls = ((bq4->scales_l[iqs / 8] >> (iqs & 0x04)) & 0x0F) | (((bq4->scales_h >> (iqs / 2)) & 0x03) << 4);
     sumi *= ls - 32;
     return __half2float(bq4->d) * x.d * sumi;
@@ -1156,7 +1250,14 @@ template<int T> constexpr int sm60_sign_w = T == 22 ? 2 : 4;   // u32 words an e
 // The table is filled by the SAME expansion the direct path uses, so the two cannot disagree: hip_fast_signs is
 // the shipped form, and 256 lookups of it are exactly the 256 sign bytes.
 __device__ __forceinline__ void load_sign_tab21(uint4* t) {
-    for (int i = threadIdx.x; i < 256; i += blockDim.x) t[i] = hip_fast_signs((unsigned) i, false);
+    for (int i = threadIdx.x; i < 256; i += blockDim.x) {
+        uint4 s = hip_fast_signs((unsigned) i, false);
+#ifdef STRATA_USE_MUSA
+        s.x = (s.x & 0x1F1F1F1Fu) ^ 0x10101010u;
+        s.z = (s.z & 0x1F1F1F1Fu) ^ 0x10101010u;
+#endif
+        t[i] = s;
+    }
 }
 template<int T> __device__ __forceinline__ float dw_tab(const uint8_t* row, int kbx, int iqs, const XV& x,
                                                         const uint32_t* tab, const uint4* st);
@@ -1168,6 +1269,22 @@ template<> __device__ __forceinline__ float dw_tab<21>(const uint8_t* row, int k
     const int qh = bq3->qh[iqs / 2];
     const int signs_packed_32 = get_int_b2_merged(bq3->signs, iqs / 2);
     const uint8_t* sp8 = (const uint8_t*) &signs_packed_32;
+#ifdef STRATA_USE_MUSA
+    unsigned sum_ab = 0u, sum_a4 = 0u;
+#pragma unroll
+    for (int l0 = 0; l0 < 8; l0 += 2) {
+        const int2 grid_pos = make_int2(tab[qs[l0 + 0] | ((qh << (8 - l0)) & 0x100)],
+                                        tab[qs[l0 + 1] | ((qh << (7 - l0)) & 0x100)]);
+        const uint4 sgn = st[sp8[l0 / 2]];
+        const unsigned al = ((unsigned) grid_pos.x ^ sgn.x) + sgn.y;
+        const unsigned ah = ((unsigned) grid_pos.y ^ sgn.z) + sgn.w;
+        sum_ab = __dp4a(al, x.wu[l0 + 0], sum_ab);
+        sum_ab = __dp4a(ah, x.wu[l0 + 1], sum_ab);
+        sum_a4 += al + ah;
+    }
+    const unsigned sum_a = __dp4a(sum_a4, 0x01010101u, 0u);
+    int sumi = (int) sum_ab - 128 * (int) sum_a - 16 * x.sw + 65536;
+#else
     int sumi = 0;
 #pragma unroll
     for (int l0 = 0; l0 < 8; l0 += 2) {
@@ -1177,6 +1294,7 @@ template<> __device__ __forceinline__ float dw_tab<21>(const uint8_t* row, int k
         sumi = __dp4a((int) ((grid_pos.x ^ sgn.x) + sgn.y), x.u[l0 + 0], sumi);
         sumi = __dp4a((int) ((grid_pos.y ^ sgn.z) + sgn.w), x.u[l0 + 1], sumi);
     }
+#endif
     sumi *= 1 + 2 * ((bq3->scales[iqs / 4] >> ((iqs << 1) & 0x04)) & 0x0F);
     return __half2float(bq3->d) * x.d * sumi;
 }
@@ -1250,7 +1368,11 @@ __device__ __forceinline__ void rows_dot_tab(const uint8_t* const* rows, const b
     const int ng = n_in / 32;
     if constexpr (KU <= 1) {
         for (int k = lane; k < ng; k += 32) {
+            #ifdef STRATA_USE_MUSA
+            const XV xv = load_xv<T == 16 || T == 22, T == 21, T == 23>(x + k);
+#else
             const XV xv = load_xv<T == 16 || T == 22>(x + k);
+#endif
 #pragma unroll
             for (int r = 0; r < NR; ++r) acc[r] += dw_tab<T>(rows[r], k / 8, 2 * (k % 8), xv, tab, st);
         }
@@ -1261,7 +1383,11 @@ __device__ __forceinline__ void rows_dot_tab(const uint8_t* const* rows, const b
 #pragma unroll
             for (int u = 0; u < KU; ++u) {
                 ks[u] = k0 + 32 * u;
+                #ifdef STRATA_USE_MUSA
+                if (ks[u] < ng) xv[u] = load_xv<T == 16 || T == 22, T == 21, T == 23>(x + ks[u]);
+#else
                 if (ks[u] < ng) xv[u] = load_xv<T == 16 || T == 22>(x + ks[u]);
+#endif
             }
 #pragma unroll
             for (int u = 0; u < KU; ++u) {
@@ -1499,7 +1625,11 @@ __device__ __forceinline__ void rows_dot_rdna(const uint8_t* const* rows, const 
                                              const uint4* signs, float* s, bool direct = false, bool wide = false) {
     float acc[NR] = {};
     for (int k = lane; k < n_in / 32; k += 32) {
-        const XV xv = load_xv<T == 16 || T == 22>(x + k);
+        #ifdef STRATA_USE_MUSA
+            const XV xv = load_xv<T == 16 || T == 22, T == 21, T == 23>(x + k);
+#else
+            const XV xv = load_xv<T == 16 || T == 22>(x + k);
+#endif
 #pragma unroll
         for (int r = 0; r < NR; ++r)
             acc[r] += dw_rdna<T>(rows[r], k / 8, 2 * (k % 8), xv, tab, signs, direct, wide);
@@ -1599,7 +1729,11 @@ __device__ __forceinline__ void rows_dot(const uint8_t* const* rows, const block
     } else {
         for (int k = lane; k < nb * Fm::ipb; k += 32) {
             const int kbx = k / Fm::ipb, ki = k % Fm::ipb, iqs = Fm::step * ki;
+            #ifdef STRATA_USE_MUSA
+            const XV xv = load_xv<false, false, T == 23>(x + kbx * (Fm::qk / 32) + ki);
+#else
             const XV xv = load_xv(x + kbx * (Fm::qk / 32) + ki);
+#endif
 #if GLMF_SM60
             if constexpr (SG && sm60_sign_on<T>) {
 #pragma unroll
@@ -5393,7 +5527,8 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
                                                                     block_q8_1* __restrict__ hq,
                                                                     const uint8_t* __restrict__ sh_down, int sh_type,
                                                                     const block_q8_1* __restrict__ sh_hq, int n_ff_sh,
-                                                                    float* __restrict__ sh_out, int sign_tab) {
+                                                                    float* __restrict__ sh_out, int sign_tab,
+                                                                    const uint8_t* __restrict__ gbase = nullptr) {
     if (d.skip != nullptr && *d.skip) return;
 #if !(defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
     constexpr int NW = GU_WARPS;
@@ -5487,7 +5622,7 @@ moe_gate_up_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
     __syncthreads();
     const bool expanded = exp_blob != nullptr;
     const size_t rb = expanded ? (size_t) (n_embd / 256) * 262 : rbytes<TG>(n_embd);
-    const uint8_t* blob = expanded ? exp_blob : (const uint8_t*) ptr;
+    const uint8_t* blob = expanded ? (gbase + (size_t) exp_blob) : (gbase + (size_t) ptr);
     // each warp: 2 gate + 2 up rows in ONE pass (one activation load per call for all four)
     constexpr int RPW = GU_ROWS / NW;
     const uint8_t* rows[2 * RPW];
@@ -5548,7 +5683,8 @@ template<int TD>
 #endif
 __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
                                                        const block_q8_1* __restrict__ hq,
-                                                       const float* __restrict__ sh_out, float* __restrict__ out) {
+                                                       const float* __restrict__ sh_out, float* __restrict__ out,
+                                                       const uint8_t* __restrict__ gbase = nullptr) {
     if (d.skip != nullptr && *d.skip) return;
 #if !(defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
     constexpr int NR = DOWN_ROWS;
@@ -5598,7 +5734,7 @@ __global__ void __launch_bounds__(256) moe_down_kernel(MoeDev d, int k, int n_em
         if (warp < k && s_ptr[warp] != 0ull) {
             const uint8_t* rows[NR];
 #pragma unroll
-            for (int j = 0; j < NR; ++j) rows[j] = (const uint8_t*) s_ptr[warp] + down_off + (size_t) (r0 + j) * drb;
+            for (int j = 0; j < NR; ++j) rows[j] = gbase + (size_t) s_ptr[warp] + down_off + (size_t) (r0 + j) * drb;
             const uint32_t* tab = s_tab;
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
             if constexpr (GLOBAL) tab = TD == 16 ? (const uint32_t*) iq2xxs_grid :
@@ -8222,6 +8358,96 @@ int gu_r45_mode() {
 bool gu_r45_stab16() { const int m = gu_r45_mode(); return m == 2 || m == 3; }
 // Splitting shared down removes its dynamic type switch from routed gate/up's
 // register budget. The routed grid keeps exactly the original dot/reduction order.
+#ifdef STRATA_USE_MUSA
+__global__ void __launch_bounds__(32 * 32)
+moe_gate_up_iq3s_musa_kernel(MoeDev d, int k, int n_embd, int n_ff, float limit,
+                             const block_q8_1* __restrict__ xq, block_q8_1* __restrict__ hq,
+                             const uint8_t* __restrict__ gbase = nullptr) {
+    if (d.skip != nullptr && *d.skip) return;
+    const int ei = blockIdx.y, chunk = blockIdx.x;
+    if (ei >= k) return;
+    const unsigned long long ptr = d.plan_ptr[ei];
+    if (ptr == 0ull) return;
+    const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ uint32_t s_tab[512];
+    __shared__ uint2 s_stab2[256];
+    __shared__ unsigned s_wu[128 * 8];
+    __shared__ float s_xd[128];
+    __shared__ int s_sw[128];
+    __shared__ float sg[GU_ROWS], su[GU_ROWS];
+
+    load_tab<21>(s_tab);
+    if (tid < 256) {
+        const uint4 sf = hip_fast_signs((unsigned) tid, false);
+        s_stab2[tid] = make_uint2((sf.x & 0x1F1F1F1Fu) ^ 0x10101010u,
+                                  (sf.z & 0x1F1F1F1Fu) ^ 0x10101010u);
+    }
+    if (tid < 128) {
+        const block_q8_1* xb = xq + tid;
+        const int* q = (const int*) xb->qs;
+        unsigned sw = 0u;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const unsigned w = (unsigned) q[i] ^ 0x80808080u;
+            s_wu[tid * 8 + i] = w;
+            sw = __dp4a(w, 0x01010101u, sw);
+        }
+        s_xd[tid] = __low2float(xb->ds);
+        s_sw[tid] = (int) sw;
+    }
+    __syncthreads();
+
+    const uint8_t* __restrict__ blob = gbase + (size_t) ptr;
+    const size_t rb = (size_t) (n_embd / 256) * sizeof(block_iq3_s);
+    const int r = chunk * GU_ROWS + warp;
+    const uint8_t* __restrict__ rg = blob + (size_t) r * rb;
+    const uint8_t* __restrict__ ru = blob + (size_t) (n_ff + r) * rb;
+
+    auto dot_row = [&](const uint8_t* __restrict__ row) -> float {
+        float acc = 0.0f;
+        for (int kk = lane; kk < 128; kk += 32) {
+            const int kbx = kk >> 3, iqs = 2 * (kk & 7);
+            const block_iq3_s* bq3 = (const block_iq3_s*) row + kbx;
+            const uint32_t q0 = (uint32_t) get_int_b2_merged(bq3->qs, iqs);
+            const uint32_t q1 = (uint32_t) get_int_b2_merged(bq3->qs, iqs + 1);
+            const uint32_t qh = bq3->qh[iqs >> 1];
+            const uint32_t sp = (uint32_t) get_int_b2_merged(bq3->signs, iqs >> 1);
+            const unsigned* wu = s_wu + kk * 8;
+            unsigned sum_ab = 0u, sum_a4 = 0u;
+#pragma unroll
+            for (int l0 = 0; l0 < 8; l0 += 2) {
+                const uint32_t qw = (l0 < 4) ? q0 : q1;
+                const int sh = (l0 & 2) * 8;
+                const uint32_t b0 = (qw >> sh) & 0xFFu;
+                const uint32_t b1 = (qw >> (sh + 8)) & 0xFFu;
+                const uint32_t g0 = s_tab[b0 | ((qh << (8 - l0)) & 0x100u)];
+                const uint32_t g1 = s_tab[b1 | ((qh << (7 - l0)) & 0x100u)];
+                const uint2 sgn = s_stab2[(sp >> (4 * l0)) & 0xFFu];
+                const unsigned al = (g0 ^ sgn.x) + (sgn.x & 0x01010101u);
+                const unsigned ah = (g1 ^ sgn.y) + (sgn.y & 0x01010101u);
+                sum_ab = __dp4a(al, wu[l0], sum_ab);
+                sum_ab = __dp4a(ah, wu[l0 + 1], sum_ab);
+                sum_a4 += al + ah;
+            }
+            const unsigned sum_a = __dp4a(sum_a4, 0x01010101u, 0u);
+            int sumi = (int) sum_ab - 128 * (int) sum_a - 16 * s_sw[kk] + 65536;
+            sumi *= 1 + 2 * ((bq3->scales[iqs >> 2] >> ((iqs << 1) & 4)) & 0x0F);
+            acc += __half2float(bq3->d) * s_xd[kk] * sumi;
+        }
+        return warp_sum(acc);
+    };
+
+    const float s0 = dot_row(rg);
+    const float s1 = dot_row(ru);
+    if (lane == 0) { sg[warp] = s0; su[warp] = s1; }
+    __syncthreads();
+    if (warp == 0) {
+        const float g = fminf(sg[lane], limit);
+        const float u = fminf(fmaxf(su[lane], -limit), limit);
+        q8_1_store_warp((g / (1.0f + expf(-g))) * u, hq + (size_t) ei * (n_ff / 32) + chunk, lane);
+    }
+}
+#endif
 __global__ void __launch_bounds__(256) rdna_shared_down_kernel(const uint8_t* weights, int type,
                                                          const block_q8_1* h, int n_in,
                                                          int n_out, float* out) {
@@ -8248,6 +8474,15 @@ void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit,
     const bool stg = (T == 21 && NW == 32) && musa_gu_stage();
     if constexpr (T == 21 && NW == 32) {
         const bool use_exp = d.exp_ptr != nullptr;
+#ifdef STRATA_USE_MUSA
+        if constexpr (SPLIT) {
+            if (stab && !use_exp && n_embd == 4096) {
+                moe_gate_up_iq3s_musa_kernel<<<grid, NW * 32, 0, s>>>(
+                    d, k, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq);
+                goto gu_after_launch;
+            }
+        }
+#endif
         if (stg) {
             if (use_exp)
                 moe_gate_up_kernel<T, NW, LUT, GLOBAL, SPLIT, DIRECT, WIDE, MINWAVES, false, true, KU, true><<<grid, NW * 32, 0, s>>>(
@@ -8272,6 +8507,9 @@ void launch_expert_gu(const MoeDev& d, int k, int n_embd, int n_ff, float limit,
             d, shared ? k : k + 1, n_embd, n_ff, limit, (const block_q8_1*) xq, (block_q8_1*) hq,
             (const uint8_t*) sh_down, sh_type, (const block_q8_1*) sh_hq, n_ff_sh, sh_out, stab);
     }
+#ifdef STRATA_USE_MUSA
+gu_after_launch:
+#endif
     {   // R51: this template's own launches - the gate/up grid, then the shared expert's down in its own tail
         const double gu_b = (double) row_bytes(T, n_embd) * 2.0 * (double) n_ff * (double) std::max(0, k);
         if constexpr (SPLIT) {
@@ -8572,7 +8810,12 @@ void moe_down(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_
         return;
     }
 #endif
+#ifdef STRATA_USE_MUSA
+    const int rows_env = dn_rows();
+    const int rows = rows_env > 0 ? rows_env : (d_type == 23 ? 2 : 0);
+#else
     const int rows = dn_rows();
+#endif
     if (rows == 1 || rows == 2) {
         // R1: the same kernel at 1 or 2 rows a block - the narrow grid the tuned types 16/22 already use.
         // Each row's sum is the same dw<T> calls over the same activation blocks, so the output is bit-identical.
