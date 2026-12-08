@@ -1695,7 +1695,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (exp4_on) {
                 const size_t keep_mib = [] {
                     const char* ev = getenv("MAYA_GLM_EXP4_RESERVE_MB");
-                    return ev != nullptr && ev[0] ? (size_t) std::max(512LL, std::atoll(ev)) : (size_t) 2800;
+                    return ev != nullptr && ev[0] ? (size_t) std::max(256LL, std::atoll(ev)) : (size_t) 2800;
                 }();
                 const size_t base_k_extra = pf_ != nullptr ? tail_slots(prefill_borrow_bytes()) : 0;
                 const size_t base_pool = (size_t) (g.n_expert + gf::kSpares + (int) base_k_extra) * stride_sum;
@@ -7454,7 +7454,11 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
         h.part = F->part;
         h.counter = F->counter;
         if (il != l0_) ablate(F->ffn, 1, s);   // (--ablate: the previous FFN's write loses the direction)
+#ifdef STRATA_USE_MUSA
+        if (!(gf::kMaxMvNt >= 2 && gf::hc_musa(h, s))) gf::hc(h, s);
+#else
         gf::hc(h, s);
+#endif
         if (F->prof_on) F->mark("hc_attn");
         if (il != l0_) std::swap(Rc, Ro);
         // Rc: the layer's input - the DFlash drafter's feature when it reads this layer
@@ -7558,7 +7562,11 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             hf.w_base = Ly.hc_ffn_base;
             hf.norm_w = Ly.ffn_norm;
             ablate(F->mixer, 1, s);   // (--ablate: the mixer's write)
+#ifdef STRATA_USE_MUSA
+            if (!(gf::kMaxMvNt >= 2 && gf::hc_musa(hf, s))) gf::hc(hf, s);
+#else
             gf::hc(hf, s);
+#endif
             if (F->prof_on) F->mark("hc_ffn");
             std::swap(Rc, Ro);
             if (dumps) {

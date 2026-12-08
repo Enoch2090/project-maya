@@ -176,9 +176,10 @@ KdaBufs carve_kda(Carve& c, size_t T, const Glm5Geometry& g) {
     b.fa = c.take<float>(T * (size_t) g.kda_head_dim);
     b.ga = c.take<float>(T * (size_t) g.kda_head_dim);
     b.beta = c.take<float>(T * (size_t) g.n_head);
-    b.g1 = c.take<float>(T * DI);
-    b.g2 = c.take<float>(T * DI);
-    b.out16 = c.take<uint16_t>(T * DI);
+    // proj[0..2] are dead right after kda_conv/kda_conv_state, before g1/g2/out16 are written.
+    b.g1 = b.proj[0];
+    b.g2 = b.proj[1];
+    b.out16 = (uint16_t*) b.proj[2];
     return b;
 }
 
@@ -506,6 +507,68 @@ pf_softmax_nh_2pass(const float* __restrict__ S, const int* __restrict__ cells_a
     for (int j = warp; j < ns_pad; j += 16) {
         const float p = (j < ns && cl[j] >= 0) ? (__expf(Sb[(size_t) j * 64] - mx) * inv) : 0.0f;
         Pb[(size_t) j * 64] = __float2half_rn(p);
+    }
+}
+
+__global__ void __launch_bounds__(512)
+pf_softmax_nh_vec4(const float* __restrict__ S, const int* __restrict__ cells_all,
+                   const int* __restrict__ n_sel_arr, int t0, int n_sel_max,
+                   int ns_pad, __half* __restrict__ P16) {
+    const int b = (int) blockIdx.x;
+    const int t = t0 + b;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    const int tid = (int) threadIdx.x;
+    const int h4 = tid & 15;
+    const int r = tid >> 4;
+    const float4* Sb = (const float4*) (S + (size_t) b * ns_pad * 64) + h4;
+    uint2* Pb = (uint2*) (P16 + (size_t) b * ns_pad * 64) + h4;
+    __shared__ float4 s_mx[32][16];
+    __shared__ float4 s_sm[32][16];
+    float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY, mx3 = -INFINITY;
+    float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f;
+    for (int j = r; j < ns; j += 32) {
+        if (cl[j] >= 0) {
+            const float4 v = Sb[(size_t) j * 16];
+            if (v.x > mx0) { sm0 = sm0 * (isfinite(mx0) ? __expf(mx0 - v.x) : 0.0f) + 1.0f; mx0 = v.x; } else sm0 += __expf(v.x - mx0);
+            if (v.y > mx1) { sm1 = sm1 * (isfinite(mx1) ? __expf(mx1 - v.y) : 0.0f) + 1.0f; mx1 = v.y; } else sm1 += __expf(v.y - mx1);
+            if (v.z > mx2) { sm2 = sm2 * (isfinite(mx2) ? __expf(mx2 - v.z) : 0.0f) + 1.0f; mx2 = v.z; } else sm2 += __expf(v.z - mx2);
+            if (v.w > mx3) { sm3 = sm3 * (isfinite(mx3) ? __expf(mx3 - v.w) : 0.0f) + 1.0f; mx3 = v.w; } else sm3 += __expf(v.w - mx3);
+        }
+    }
+    s_mx[r][h4] = make_float4(mx0, mx1, mx2, mx3);
+    s_sm[r][h4] = make_float4(sm0, sm1, sm2, sm3);
+    __syncthreads();
+    if (tid < 64) {
+        const int hi = tid >> 2, c = tid & 3;
+        float m = -INFINITY;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float* mp = &s_mx[k][hi].x;
+            m = fmaxf(m, mp[c]);
+        }
+        float tot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 32; ++k) {
+            const float* mp = &s_mx[k][hi].x;
+            const float* sp = &s_sm[k][hi].x;
+            if (isfinite(mp[c])) tot += sp[c] * __expf(mp[c] - m);
+        }
+        (&s_mx[0][hi].x)[c] = m;
+        (&s_sm[0][hi].x)[c] = (tot > 0.0f && isfinite(m)) ? (1.0f / tot) : 0.0f;
+    }
+    __syncthreads();
+    const float4 mx = s_mx[0][h4], inv = s_sm[0][h4];
+    for (int j = r; j < ns_pad; j += 32) {
+        uint2 out2 = {0u, 0u};
+        if (j < ns && cl[j] >= 0) {
+            const float4 v = Sb[(size_t) j * 16];
+            const __half2 h01 = __floats2half2_rn(__expf(v.x - mx.x) * inv.x, __expf(v.y - mx.y) * inv.y);
+            const __half2 h23 = __floats2half2_rn(__expf(v.z - mx.z) * inv.z, __expf(v.w - mx.w) * inv.w);
+            out2.x = *(const uint32_t*) &h01;
+            out2.y = *(const uint32_t*) &h23;
+        }
+        Pb[(size_t) j * 16] = out2;
     }
 }
 
@@ -872,7 +935,12 @@ int moe_window_rows(size_t T, const Glm5Geometry& g) {
         return v ? std::atoll(v) : -1LL;
     }();
     if (env == 0) return (int) all;
+#ifdef STRATA_USE_MUSA
+    const size_t def_w = std::max(floor, (size_t) 16384);
+    return (int) std::min(all, env > 0 ? std::max(floor, (size_t) env) : def_w);
+#else
     return (int) std::min(all, env > 0 ? std::max(floor, (size_t) env) : all);
+#endif
 }
 
 // the MoE runs on the WHOLE chunk (every expert's weights are read once per chunk); the shared expert in sub-batches
@@ -1283,6 +1351,7 @@ struct Glm5Model::PrefillState {
     cudaEvent_t kv_ready = nullptr, kv_free = nullptr;
     int kv_next = -1;
     uint8_t* uni = nullptr;          // the per-layer region (KDA | DSA | dense | MoE)
+    size_t uni_bytes = 0;
     uint8_t* dsa_keep = nullptr;     // glm-dsa B9.3: glm-dsa selection rows kept across the chunk's layers
     // weight scratch
     uint16_t* w16 = nullptr;
@@ -2304,6 +2373,7 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     S->dsa_keep = S->has_dsa && g.arch == GlmArch::GlmDsa ? a.take<uint8_t>(glmpf::keep_bytes(g, T, S->max_pools)) : nullptr;   // glm-dsa B9.3
     S->kv_stage = stage > 0 ? a.take<uint8_t>(stage) : nullptr;
     S->uni = S->arena + a.off;
+    S->uni_bytes = uni;
     blas_ck(cublasSetWorkspace(S->blas, S->ws, S->ws_bytes), "set workspace");
     S->T_bound = Tn;
     S->need = c.off;
@@ -3803,7 +3873,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                             dS, CUDA_R_32F, 64, (long long) 64 * ns_pad,
                                             bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                         "mla mublas QK NN");
-                                pf_softmax_nh_2pass<<<dim3((unsigned) bn, 2), 512, 0, s>>>(
+                                pf_softmax_nh_vec4<<<(unsigned) bn, 512, 0, s>>>(
                                     dS, B.cells, B.n_sel, bt, nsm, ns_pad, (__half*) dP16);
                                 blas_ck(cublasGemmStridedBatchedEx(
                                             S->blas, CUBLAS_OP_N, CUBLAS_OP_T, 64, 512, ns_pad, &one,
@@ -4985,7 +5055,27 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #endif
         struct BatchStage { uint16_t *wgu, *wdn, *x16, *h16; float *gu, *y; };
         static BatchStage g_bs[16] = {};
+        BatchStage uni_bs{};
         const auto batch_stage = [&]() -> BatchStage& {
+            if (compact_stage && S->uni != nullptr && M.sh_g != nullptr) {
+                const size_t gu_elems = (size_t) 2 * nff * E;
+                const size_t nb = (size_t) bn_alloc;
+                const size_t out_w = (size_t) std::max<int64_t>(2 * nff, E);
+                uintptr_t base_p = ((uintptr_t) M.sh_g + 255u) & ~(uintptr_t) 255u;
+                uintptr_t end_p = (uintptr_t) (S->uni + S->uni_bytes);
+                const size_t b_wgu = (nb * gu_elems * sizeof(uint16_t) + 255u) & ~(size_t) 255u;
+                const size_t b_x16 = (max_stage_rows * (size_t) E * sizeof(uint16_t) + 255u) & ~(size_t) 255u;
+                const size_t b_gu  = (max_stage_rows * out_w * sizeof(float) + 255u) & ~(size_t) 255u;
+                if (base_p < end_p && (size_t) (end_p - base_p) >= b_wgu + b_x16 + b_gu) {
+                    uni_bs.wgu = (uint16_t*) base_p;
+                    uni_bs.wdn = uni_bs.wgu;
+                    uni_bs.x16 = (uint16_t*) (base_p + b_wgu);
+                    uni_bs.h16 = uni_bs.x16;
+                    uni_bs.gu  = (float*) (base_p + b_wgu + b_x16);
+                    uni_bs.y   = uni_bs.gu;
+                    return uni_bs;
+                }
+            }
             int dev = 0;
             cudaGetDevice(&dev);
             if (dev < 0 || dev >= 16) dev = 0;
@@ -5211,6 +5301,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 }
                 const int first_a_pre = r0 + batch.front().a;
                 const int last_end_pre = r0 + batch.back().a + batch.back().nrows;
+                if (contiguous_pre && w_hi > w_lo && w_hi == first_a_pre &&
+                    last_end_pre - wb > W && last_end_pre - first_a_pre <= W) {
+                    flush();
+                }
                 const bool fits_pre = w_hi == w_lo ? (last_end_pre - first_a_pre <= W)
                                                    : (w_hi == first_a_pre && last_end_pre - wb <= W);
                 const bool can_merge_pre = batch_merged && (nb >= 2 || batch_nb1) && contiguous_pre && fits_pre &&

@@ -783,7 +783,7 @@ bool to_f16_multi_on() {
 bool deq_wide_on();
 template <int SBS> __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
 template <int SBS> __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
-template <int SBS> __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
+template <int SBS> __global__ void __launch_bounds__(256) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
 void deq_check_wide(int t, const void* w, const uint16_t* got, int64_t n, cudaStream_t s);
 template <int NW> __global__ void __launch_bounds__(NW * 32) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nrows, const uint8_t* __restrict__ gbase = nullptr);
 __global__ void __launch_bounds__(256) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nrows);
@@ -836,9 +836,9 @@ bool to_f16_multi(int t, const void* const* w, uint16_t* dst, int64_t n, int cou
         deq_check_wide(t, w[0], dst, n, s);
         return true;
     }
-    if (t == GGML_TYPE_Q5_K && ((uintptr_t) dst & 7u) == 0) {
-        const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
-        deq_q5k_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
+    if (t == GGML_TYPE_Q5_K && ((uintptr_t) dst & 15u) == 0) {
+        const dim3 grid((unsigned) ((nsb + 15) / 16), (unsigned) count);
+        deq_q5k_multi_ssrc_kernel<8><<<grid, 256, 0, s>>>(srcs, (half*) dst, nsb);
         ck(cudaGetLastError(), "to_f16 multi q5k");
         deq_check_wide(t, w[0], dst, n, s);
         return true;
@@ -1195,58 +1195,48 @@ __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs,
 }
 
 template <int SBS>
-__global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
-    constexpr size_t BYTES = (size_t) SBS * sizeof(block_q5_K);
-    constexpr size_t WORDS = BYTES / 16;
-    __shared__ __align__(16) uint8_t stg[16 * BYTES];
+__global__ void __launch_bounds__(256) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
+    (void) SBS;
     const int k = (int) blockIdx.y;
-    const int w = (int) (threadIdx.x >> 5);
-    const int lane = (int) (threadIdx.x & 31);
-    const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
-    const uint8_t* srun = gbase + (size_t) srcs.p[k] + (size_t) sb0 * sizeof(block_q5_K);
-    uint8_t* drun = stg + (size_t) w * BYTES;
-    if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
-        for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
-    } else if (sb0 < nsb) {
-        const size_t rem = (size_t) ((sb0 + SBS <= nsb) ? SBS : (nsb - sb0)) * sizeof(block_q5_K);
-        for (size_t i = (size_t) lane; i < rem; i += 32) drun[i] = srun[i];
-    }
-    __syncthreads();
-
-    half* out = dst + (size_t) k * (size_t) nsb * QK_K;
-    const int il = lane >> 3, ir = lane & 7, is = 2 * il;
+    const int tid = (int) threadIdx.x;
+    const int64_t sb = (int64_t) blockIdx.x * 16 + (tid >> 4);
+    if (sb >= nsb) return;
+    const int l16 = tid & 15;
+    const block_q5_K& x = *((const block_q5_K*) (gbase + (size_t) srcs.p[k]) + sb);
+    const int il = l16 >> 2, ir = l16 & 3, is = 2 * il;
     const uint8_t hm1 = (uint8_t) (1u << (2 * il));
     const uint8_t hm2 = (uint8_t) (hm1 << 1);
-    for (int s = 0; s < SBS; ++s) {
-        const int64_t sb = sb0 + s;
-        if (sb >= nsb) break;
-        const block_q5_K& x = *(const block_q5_K*) (drun + (size_t) s * sizeof(block_q5_K));
-        half* yy = out + sb * QK_K + 64 * il + 4 * ir;
-        const float dall = __half2float(__low2half(x.dm)), dmin = __half2float(__high2half(x.dm));
-        const uint32_t ql4 = *(const uint32_t*) (x.qs + 32 * il + 4 * ir);
-        const uint32_t qh4 = *(const uint32_t*) (x.qh + 4 * ir);
-        uint8_t sc, m;
-        deq_q5k_scale_min(is + 0, x.scales, sc, m);
-        const float d1 = dall * sc, m1 = dmin * m;
-        deq_q5k_scale_min(is + 1, x.scales, sc, m);
-        const float d2 = dall * sc, m2 = dmin * m;
-        uint2 a, b;
-        half2* ha = (half2*) &a;
-        half2* hb = (half2*) &b;
+    const float dall = __half2float(__low2half(x.dm)), dmin = __half2float(__high2half(x.dm));
+    const uint2 ql8 = *(const uint2*) (x.qs + 32 * il + 8 * ir);
+    const uint2 qh8 = *(const uint2*) (x.qh + 8 * ir);
+    uint8_t sc, m;
+    deq_q5k_scale_min(is + 0, x.scales, sc, m);
+    const float d1 = dall * sc, m1 = dmin * m;
+    deq_q5k_scale_min(is + 1, x.scales, sc, m);
+    const float d2 = dall * sc, m2 = dmin * m;
+    uint4 a, b;
+    half2* ha = (half2*) &a;
+    half2* hb = (half2*) &b;
+    const uint32_t qls[2] = {ql8.x, ql8.y};
+    const uint32_t qhs[2] = {qh8.x, qh8.y};
+#pragma unroll
+    for (int w = 0; w < 2; ++w) {
+        const uint32_t ql4 = qls[w], qh4 = qhs[w];
 #pragma unroll
         for (int p = 0; p < 2; ++p) {
             const uint32_t l0 = (ql4 >> (16 * p + 0)) & 0xFFu;
             const uint32_t l1 = (ql4 >> (16 * p + 8)) & 0xFFu;
             const uint32_t h0 = (qh4 >> (16 * p + 0)) & 0xFFu;
             const uint32_t h1 = (qh4 >> (16 * p + 8)) & 0xFFu;
-            ha[p] = __floats2half2_rn(d1 * ((l0 & 0xFu) + ((h0 & hm1) ? 16 : 0)) - m1,
-                                      d1 * ((l1 & 0xFu) + ((h1 & hm1) ? 16 : 0)) - m1);
-            hb[p] = __floats2half2_rn(d2 * ((l0 >> 4) + ((h0 & hm2) ? 16 : 0)) - m2,
-                                      d2 * ((l1 >> 4) + ((h1 & hm2) ? 16 : 0)) - m2);
+            ha[2 * w + p] = __floats2half2_rn(d1 * ((l0 & 0xFu) + ((h0 & hm1) ? 16 : 0)) - m1,
+                                              d1 * ((l1 & 0xFu) + ((h1 & hm1) ? 16 : 0)) - m1);
+            hb[2 * w + p] = __floats2half2_rn(d2 * ((l0 >> 4) + ((h0 & hm2) ? 16 : 0)) - m2,
+                                              d2 * ((l1 >> 4) + ((h1 & hm2) ? 16 : 0)) - m2);
         }
-        *(uint2*) (yy + 0) = a;
-        *(uint2*) (yy + 32) = b;
     }
+    half* yy = dst + ((size_t) k * (size_t) nsb + (size_t) sb) * QK_K + 64 * il + 8 * ir;
+    *(uint4*) (yy + 0) = a;
+    *(uint4*) (yy + 32) = b;
 }
 
 __global__ void __launch_bounds__(256) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nrows) {

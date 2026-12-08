@@ -47,4 +47,8 @@ bool moe_gate_up_musa(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff,
                       const void* xq, void* hq, const void* sh_down, int sh_type,
                       const void* sh_hq, int n_ff_sh, float* sh_out, const int* skip, cudaStream_t s);
 
+// Fast MUSA mp_22 mHC read+write (64-block uint4 w_fn phase1 + 32x128 block-0-only Sinkhorn tail).
+// Requires a.n_embd == 4096 and a.part sized for >= 35 * 64 floats. Returns true if handled.
+bool hc_musa(const HcArgs& a, cudaStream_t s);
+
 }  // namespace strata::kernels::glmf
