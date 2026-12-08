@@ -1687,6 +1687,9 @@ bool Glm5Model::fast_setup(std::string& err) {
             }
         }
 #ifdef STRATA_USE_MUSA
+        if (F->complete && !F->unified_memory && pf_ != nullptr) {
+            prefill_drop_gbuf();
+        }
         if (F->complete && !F->unified_memory && g.n_embd == 4096) {
             static const bool exp4_on = [] {
                 const char* ev = getenv("MAYA_GLM_IQ3_EXP4");
@@ -1695,7 +1698,7 @@ bool Glm5Model::fast_setup(std::string& err) {
             if (exp4_on) {
                 const size_t keep_mib = [] {
                     const char* ev = getenv("MAYA_GLM_EXP4_RESERVE_MB");
-                    return ev != nullptr && ev[0] ? (size_t) std::max(256LL, std::atoll(ev)) : (size_t) 2800;
+                    return ev != nullptr && ev[0] ? (size_t) std::max(192LL, std::atoll(ev)) : (size_t) 2800;
                 }();
                 const size_t base_k_extra = pf_ != nullptr ? tail_slots(prefill_borrow_bytes()) : 0;
                 const size_t base_pool = (size_t) (g.n_expert + gf::kSpares + (int) base_k_extra) * stride_sum;

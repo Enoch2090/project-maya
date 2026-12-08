@@ -2247,6 +2247,15 @@ size_t Glm5Model::prefill_trim_prestage(size_t max_borrow) {
     return S->borrow_bytes;
 }
 
+size_t Glm5Model::prefill_drop_gbuf() {
+    PrefillState* S = pf_;
+    if (S == nullptr || S->gbuf_bytes == 0) return S ? S->borrow_bytes : 0;
+    const size_t gb = (S->gbuf_bytes + 255u) & ~(size_t) 255u;
+    S->gbuf_bytes = 0;
+    if (S->borrow_bytes >= gb) S->borrow_bytes -= gb;
+    return S->borrow_bytes;
+}
+
 bool Glm5Model::prefill_bind(uint8_t* region, size_t bytes, std::string& err) {
     PrefillState* S = pf_;
     if (S == nullptr) return true;
@@ -2275,8 +2284,7 @@ static std::pair<size_t, size_t> chunk_bytes(const Glm5Geometry& g, size_t T, bo
     a.take<float>(T * 4 * E);                    // R
     a.take<float>(T * E);                        // x
     a.take<uint16_t>(T * E);                     // x16
-    a.take<float>(T * E);                        // mixer
-    a.take<float>(T * E);                        // ffn
+    a.take<float>(T * E);                        // mixer (and ffn: strictly disjoint lifetimes)
     a.take<float>(T * 4);
     a.take<float>(T * 4);
     a.take<float>(T * 16);
@@ -2363,7 +2371,7 @@ bool Glm5Model::prefill_carve(int Tn, int64_t end) {
     S->x = a.take<float>(T * E);
     S->x16 = a.take<uint16_t>(T * E);
     S->mixer = a.take<float>(T * E);
-    S->ffn = a.take<float>(T * E);
+    S->ffn = S->mixer;
     S->pre = a.take<float>(T * 4);
     S->post = a.take<float>(T * 4);
     S->comb = a.take<float>(T * 16);
@@ -3834,6 +3842,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     size_t scr_bytes = dead_w16;
                     if (dead_dsa > scr_bytes) { scr = (uint8_t*) B.qr_raw; scr_bytes = dead_dsa; }
                     if (dead_score > scr_bytes) { scr = (uint8_t*) B.score; scr_bytes = dead_score; }
+                    if (S->uni != nullptr && B.attn != nullptr && (cb_dir == nullptr || !cb_dir[0])) {
+                        uintptr_t a_p = ((uintptr_t) B.attn + 255u) & ~(uintptr_t) 255u;
+                        uintptr_t e_p = (uintptr_t) (S->uni + S->uni_bytes);
+                        if (a_p < e_p && (size_t) (e_p - a_p) > scr_bytes) {
+                            scr = (uint8_t*) a_p;
+                            scr_bytes = (size_t) (e_p - a_p);
+                        }
+                    }
                     const int nsm = g.n_sel_max();
                     const float sc_mla = 1.0f / std::sqrt((float) g.qk_nope);
                     const auto al256 = [](size_t v) { return (v + 255u) & ~(size_t) 255u; };
@@ -3846,14 +3862,14 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     if (scr_bytes >= per_tok_max) {
                         for (int bt = 0; bt < tn; ) {
                             const int rem = tn - bt;
-                            const int ns_ub = std::min(nsm, pt + bt + std::min(rem, 96));
+                            const int cap_bn = do_t ? 192 : 128;
+                            const int ns_ub = std::min(nsm, pt + bt + std::min(rem, cap_bn));
                             const int ns_pad = std::max(16, (ns_ub + 15) & ~15);
                             const size_t q16_1 = (size_t) g.n_head * 512 * 2;
                             const size_t l_1 = (size_t) ns_pad * 512 * 2;
                             const size_t s_1 = (size_t) g.n_head * ns_pad * 4;
                             const size_t p16_1 = (size_t) g.n_head * ns_pad * 2;
                             const size_t per_tok = q16_1 + l_1 + s_1 + p16_1;
-                            const int cap_bn = do_t ? 96 : 128;
                             const int max_bn = std::max(1, std::min(cap_bn, (int) ((scr_bytes - 1024) / per_tok)));
                             const int bn = std::min(rem, max_bn);
                             uint8_t* p = scr;
