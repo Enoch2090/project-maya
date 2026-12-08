@@ -29,4 +29,9 @@ bool mla_wmma_musa(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, c
                    const int* cells, int n_sel, int n_head, int qk_nope, int kv_lora, int v_head,
                    void* out_q8_1, cudaStream_t s, bool lat_q8, const MlaMarks* marks);
 
+// Fast MUSA mp_22 multi-column GEMV for Q4_K (type 12, unsigned dp4a + 16B coalesced loads)
+// and Q6_U8 (type 102, single weight pass across 1..8 columns).
+// Marks handled jobs in `done` and returns true if no launch error occurred.
+bool mv_cols_musa(const MvJob* jobs, int n, bool* done, cudaStream_t s);
+
 }  // namespace strata::kernels::glmf

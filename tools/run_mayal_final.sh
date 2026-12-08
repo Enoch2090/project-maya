@@ -55,7 +55,7 @@ export MAYA_GLM_KDA_FAST="${MAYA_GLM_KDA_FAST:-2}"
 MAYA=("$root/build-musa/maya" --serve
   --glm-pack "${MAYA_L_PACK:-/root/autodl-tmp/models/Maya-L/pack}"
   --max-context 131072
-  --expert-cache auto --prefill 4096 --kv-streaming off
+  --expert-cache auto --prefill 5504 --kv-streaming off
   --layer-split 13,24,35
   --prompt-cache 0)
 

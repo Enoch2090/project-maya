@@ -8527,7 +8527,15 @@ bool Glm5Model::spec_tail_head(FastState* F, int64_t p, float** lg_out, int** tk
         o.xq_cstride = (int64_t) (g.n_embd / 32) * 36;   // q8_1: 36 B a 32-value block
         o.y_cstride = g.n_vocab;
     }
-    if (!gf::mv(&o, 1, F->cs)) {
+    bool head_ok = false;
+#ifdef STRATA_USE_MUSA
+    if (merge && ow.type == gf::kTypeQ6_U8 && o.ncol == 2) {
+        bool done_h[1] = {false};
+        gf::mv_cols_musa(&o, 1, done_h, F->cs);
+        head_ok = done_h[0];
+    }
+#endif
+    if (!head_ok && !gf::mv(&o, 1, F->cs)) {
         err = what;
         return false;
     }

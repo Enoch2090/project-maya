@@ -22,11 +22,15 @@
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/core/glm_model.hpp"
 #include "strata/kernels/glm_fast.hpp"
+#include "strata/kernels/musa_fast.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
 #include "ggml.h"
 
 #include <cuda_fp16.h>
+#ifdef STRATA_USE_MUSA
+#include <mma.h>
+#endif
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -388,6 +392,188 @@ __global__ void __launch_bounds__(256) attn_split_kernel(const float* __restrict
         P[(size_t) t * kAttnPart + 1] = lrun[t];
     }
 }
+
+
+#ifdef STRATA_USE_MUSA
+__device__ __forceinline__ float wmma_warp_max(float v) { for (int o = 16; o > 0; o >>= 1) v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, o)); return v; }
+__global__ void __launch_bounds__(512) attn_split_wmma_musa_kernel(
+    const float* __restrict__ Q, const __half* __restrict__ Kr, const __half* __restrict__ Vr,
+    const long long* __restrict__ kv_pos, const float* __restrict__ Kb, const float* __restrict__ Vb,
+    int rows, int n_head, int n_kv, int64_t n_past, int ring, int window, float scale, int per_split,
+    float* __restrict__ part) {
+    using namespace mtmusa;
+    constexpr int KVT = 32;
+    __shared__ __half qs[kAttnQ * kHeadDim];
+    __shared__ __half ks[KVT * kHeadDim];
+    __shared__ __half vs[KVT * kHeadDim];
+    __shared__ float  sc[kAttnQ * KVT];
+    __shared__ __half sc16[kAttnQ * KVT];
+    __shared__ float  mrun[kAttnQ], lrun[kAttnQ], corr[kAttnQ];
+    __shared__ long long kp[KVT];
+
+    const int tid = threadIdx.x;
+    const int pwave = tid >> 7;      // 0..3
+    const int plane = tid & 127;     // 0..127
+    const int q_tile = pwave >> 1;   // 0..1
+    const int h_tile = pwave & 1;    // 0..1
+    const int kvh = blockIdx.x, G = n_head / n_kv, nq = G * rows, kvd = n_kv * kHeadDim;
+    const int64_t lo0 = n_past - window + 1 > 0 ? n_past - window + 1 : 0;
+    const int nc = n_past > lo0 ? (int) (n_past - lo0) : 0, nk = nc + rows;
+    const int k0 = blockIdx.y * per_split, k1 = min(nk, k0 + per_split);
+
+    for (int e = tid; e < kAttnQ * (kHeadDim / 4); e += 512) {
+        const int q = e >> 5;
+        const int d4 = (e & 31) << 2;
+        __half* dst = qs + q * kHeadDim + d4;
+        if (q < nq) {
+            const float4 v = *(const float4*) (Q + ((size_t) (q % rows) * n_head + kvh * G + q / rows) * kHeadDim + d4);
+            ((half2*) dst)[0] = __floats2half2_rn(v.x, v.y);
+            ((half2*) dst)[1] = __floats2half2_rn(v.z, v.w);
+        } else {
+            ((uint2*) dst)[0] = make_uint2(0u, 0u);
+        }
+    }
+    if (tid < kAttnQ) {
+        mrun[tid] = -INFINITY;
+        lrun[tid] = 0.0f;
+    }
+
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> o_frag[4];
+    if (plane < 32) {
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) wmma::fill_fragment(o_frag[dt], 0.0f);
+    }
+    const int r0 = plane >> 3;
+
+    for (int c = k0; c < k1; c += KVT) {
+        __syncthreads();
+        if (tid < KVT) {
+            const int k = c + tid;
+            long long pos = -2;
+            if (k < k1 && k >= nc) {
+                pos = -1;
+            } else if (k < k1) {
+                const int64_t p = lo0 + k;
+                if (kv_pos[p % ring] == (long long) p) pos = (long long) p;
+            }
+            kp[tid] = pos;
+        }
+        __syncthreads();
+
+        {
+            const int jj = tid >> 4;
+            const int dd8 = (tid & 15) << 3;
+            const long long pos = kp[jj];
+            uint4 kv4 = make_uint4(0u, 0u, 0u, 0u);
+            uint4 vv4 = make_uint4(0u, 0u, 0u, 0u);
+            if (pos >= 0) {
+                const size_t off = (size_t) (pos % ring) * kvd + (size_t) kvh * kHeadDim + dd8;
+                kv4 = *(const uint4*) (Kr + off);
+                vv4 = *(const uint4*) (Vr + off);
+            } else if (pos == -1) {
+                const size_t off = (size_t) (c + jj - nc) * kvd + (size_t) kvh * kHeadDim + dd8;
+                const float4 kf0 = *(const float4*) (Kb + off);
+                const float4 kf1 = *(const float4*) (Kb + off + 4);
+                const float4 vf0 = *(const float4*) (Vb + off);
+                const float4 vf1 = *(const float4*) (Vb + off + 4);
+                half2* kh = (half2*) &kv4;
+                kh[0] = __floats2half2_rn(kf0.x, kf0.y); kh[1] = __floats2half2_rn(kf0.z, kf0.w);
+                kh[2] = __floats2half2_rn(kf1.x, kf1.y); kh[3] = __floats2half2_rn(kf1.z, kf1.w);
+                half2* vh = (half2*) &vv4;
+                vh[0] = __floats2half2_rn(vf0.x, vf0.y); vh[1] = __floats2half2_rn(vf0.z, vf0.w);
+                vh[2] = __floats2half2_rn(vf1.x, vf1.y); vh[3] = __floats2half2_rn(vf1.z, vf1.w);
+            }
+            *(uint4*) (ks + jj * kHeadDim + dd8) = kv4;
+            *(uint4*) (vs + jj * kHeadDim + dd8) = vv4;
+        }
+        __syncthreads();
+
+        if (plane < 32) {
+            wmma::fragment<wmma::accumulator, 16, 16, 16, float> s_frag;
+            wmma::fill_fragment(s_frag, 0.0f);
+            const __half* q_ptr = qs + q_tile * 16 * kHeadDim;
+            const __half* k_ptr = ks + h_tile * 16 * kHeadDim;
+#pragma unroll
+            for (int d = 0; d < kHeadDim; d += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a_frag;
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b_frag;
+                wmma::load_matrix_sync(a_frag, q_ptr + d, kHeadDim);
+                wmma::load_matrix_sync(b_frag, k_ptr + d, kHeadDim);
+                wmma::mma_sync(s_frag, a_frag, b_frag, s_frag);
+            }
+            wmma::store_matrix_sync(sc + q_tile * 16 * KVT + h_tile * 16, s_frag, KVT, wmma::mem_row_major);
+        }
+        __syncthreads();
+
+        {
+            const int warp = tid >> 5;
+            const int lane = tid & 31;
+            const long long pos = kp[lane];
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const int q = warp + 16 * r;
+                float sv = -INFINITY;
+                if (q < nq && pos != -2 && (pos == -1 || pos >= n_past + q % rows - window + 1)) {
+                    sv = sc[q * KVT + lane] * scale;
+                }
+                const float mo = mrun[q];
+                const float mn = fmaxf(mo, wmma_warp_max(sv));
+                const float pw = sv == -INFINITY ? 0.0f : __expf(sv - mn);
+                sc16[q * KVT + lane] = __float2half_rn(pw);
+                const float ps = warp_sum(pw);
+                if (lane == 0) {
+                    const float cf = mo == -INFINITY ? 0.0f : __expf(mo - mn);
+                    corr[q] = cf;
+                    lrun[q] = lrun[q] * cf + ps;
+                    mrun[q] = mn;
+                }
+            }
+        }
+        __syncthreads();
+
+        if (plane < 32) {
+            const float cf0 = corr[q_tile * 16 + r0 + 0];
+            const float cf1 = corr[q_tile * 16 + r0 + 4];
+            const float cf2 = corr[q_tile * 16 + r0 + 8];
+            const float cf3 = corr[q_tile * 16 + r0 + 12];
+#pragma unroll
+            for (int dt = 0; dt < 4; ++dt) {
+                o_frag[dt].x[0] *= cf0; o_frag[dt].x[1] *= cf0;
+                o_frag[dt].x[2] *= cf1; o_frag[dt].x[3] *= cf1;
+                o_frag[dt].x[4] *= cf2; o_frag[dt].x[5] *= cf2;
+                o_frag[dt].x[6] *= cf3; o_frag[dt].x[7] *= cf3;
+            }
+            const __half* p_ptr = sc16 + q_tile * 16 * KVT;
+            const __half* v_base = vs + h_tile * 64;
+#pragma unroll
+            for (int kt = 0; kt < KVT; kt += 16) {
+                wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> p_frag;
+                wmma::load_matrix_sync(p_frag, p_ptr + kt, KVT);
+#pragma unroll
+                for (int dt = 0; dt < 4; ++dt) {
+                    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> v_frag;
+                    wmma::load_matrix_sync(v_frag, v_base + kt * kHeadDim + dt * 16, kHeadDim);
+                    wmma::mma_sync(o_frag[dt], p_frag, v_frag, o_frag[dt]);
+                }
+            }
+        }
+    }
+    __syncthreads();
+
+    float* P = part + ((size_t) blockIdx.y * n_kv + kvh) * kAttnQ * kAttnPart;
+    if (plane < 32) {
+#pragma unroll
+        for (int dt = 0; dt < 4; ++dt) {
+            wmma::store_matrix_sync(P + (size_t) (q_tile * 16) * kAttnPart + 2 + h_tile * 64 + dt * 16,
+                                    o_frag[dt], kAttnPart, wmma::mem_row_major);
+        }
+    }
+    if (tid < kAttnQ) {
+        P[(size_t) tid * kAttnPart] = mrun[tid];
+        P[(size_t) tid * kAttnPart + 1] = lrun[tid];
+    }
+}
+#endif
 
 // block (head, row), kHeadDim threads: the splits' partials of that query into its attention output
 __global__ void attn_merge_kernel(const float* __restrict__ part, int splits, int rows, int n_head, int n_kv,
@@ -953,30 +1139,74 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
     std::vector<const strata::TensorInfo*> ts;
     size_t total = 0;
     const auto al = [](size_t b) { return (b + 255u) & ~(size_t) 255u; };
+    const auto is_q6u8_cand = [](const strata::TensorInfo& t) -> bool {
+#ifdef STRATA_USE_MUSA
+        static const bool fast = [] {
+            const char* v = getenv("MAYA_GLM_DFLASH_FAST");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        return fast && (int) t.type == 14 && t.shape.size() == 2 && (t.shape[0] % 256 == 0) &&
+               t.name.find("selector_") == std::string::npos;
+#else
+        (void) t;
+        return false;
+#endif
+    };
     const auto tbytes = [](const strata::TensorInfo& t) -> size_t {
         int el = 0, by = 0;
         if (!strata::block_geometry(t.type, el, by)) return 0;
         return (size_t) (t.elements() / (uint64_t) el) * (size_t) by;
     };
+    const auto abytes = [&](const strata::TensorInfo& t) -> size_t {
+        if (is_q6u8_cand(t)) return (size_t) (t.elements() / 256) * 288u;
+        return tbytes(t);
+    };
     for (const auto& t : G.tensors()) {
         ts.push_back(&t);
-        total += al(tbytes(t));
+        total += al(abytes(t));
     }
     if (!ck(cudaSetDevice(dev), "set device", err)) return false;
     if (!ck(cudaMalloc(&m.arena, total), "weights", err)) return false;
     m.arena_bytes = total;
     std::map<std::string, std::pair<const void*, const strata::TensorInfo*>> at;
+    std::map<std::string, int> at_type;
     {
         uint8_t* p = (uint8_t*) m.arena;
+        void* tmp_q6 = nullptr;
+        size_t tmp_cap = 0;
         for (const auto* t : ts) {
             const size_t b = tbytes(*t);
+            const size_t ab = abytes(*t);
             if (b == 0) {
+                if (tmp_q6) cudaFree(tmp_q6);
                 err = "glm dflash: tensor " + t->name + " has type " + t->type_name() + " (unsupported)";
                 return false;
             }
-            if (!ck(cudaMemcpy(p, G.tensor_data(*t), b, cudaMemcpyHostToDevice), "weights upload", err)) return false;
+            if (is_q6u8_cand(*t)) {
+                if (b > tmp_cap) {
+                    if (tmp_q6) cudaFree(tmp_q6);
+                    if (!ck(cudaMalloc(&tmp_q6, b), "q6 tmp", err)) return false;
+                    tmp_cap = b;
+                }
+                if (!ck(cudaMemcpy(tmp_q6, G.tensor_data(*t), b, cudaMemcpyHostToDevice), "weights upload", err)) {
+                    cudaFree(tmp_q6);
+                    return false;
+                }
+                gf::q6k_to_u8_288(tmp_q6, p, (size_t) (t->elements() / 256), nullptr);
+                at_type[t->name] = gf::kTypeQ6_U8;
+            } else {
+                if (!ck(cudaMemcpy(p, G.tensor_data(*t), b, cudaMemcpyHostToDevice), "weights upload", err)) {
+                    if (tmp_q6) cudaFree(tmp_q6);
+                    return false;
+                }
+                at_type[t->name] = (int) t->type;
+            }
             at[t->name] = {p, t};
-            p += al(b);
+            p += al(ab);
+        }
+        if (tmp_q6) {
+            cudaDeviceSynchronize();
+            cudaFree(tmp_q6);
         }
     }
     const auto f32 = [&](const std::string& n, int64_t want, const float*& out) -> bool {
@@ -1004,7 +1234,7 @@ bool GlmDflash::load(const std::string& path, int dev, std::string& err) {
             return false;
         }
         out.w = it->second.first;
-        out.type = (int) t.type;
+        out.type = at_type[n];
         out.n_in = n_in;
         out.n_out = n_out;
         return true;
@@ -1198,19 +1428,48 @@ static const float* xf_for(int type, const float* x) {
     return type == gf::kTypeF32 || type == gf::kTypeBF16 ? x : nullptr;
 }
 
-// mv over `cols` columns in pieces of kMaxMvCols
+static bool df_mv(const gf::MvJob* jobs, int n, cudaStream_t s) {
+#ifdef STRATA_USE_MUSA
+    static const bool fast = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_FAST");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (fast && n > 0 && n <= 8) {
+        bool done[8] = {};
+        gf::mv_cols_musa(jobs, n, done, s);
+        gf::MvJob rem[8];
+        int nr = 0;
+        for (int i = 0; i < n; ++i)
+            if (!done[i]) rem[nr++] = jobs[i];
+        if (nr == 0) return true;
+        return gf::mv(rem, nr, s);
+    }
+#endif
+    return gf::mv(jobs, n, s);
+}
+
+// mv over `cols` columns in pieces of kMaxMvCols (or 8 on MUSA Q4_K fast path)
 static bool mv_cols(gf::MvJob j, int cols, size_t xq_s, size_t xf_s, size_t y_s, cudaStream_t s) {
-    for (int c0 = 0; c0 < cols; c0 += gf::kMaxMvCols) {
+#ifdef STRATA_USE_MUSA
+    static const bool fast = [] {
+        const char* v = getenv("MAYA_GLM_DFLASH_FAST");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    const int step = (fast && (j.type == 12 || j.type == gf::kTypeQ6_U8)) ? 8 : gf::kMaxMvCols;
+#else
+    const int step = gf::kMaxMvCols;
+#endif
+    for (int c0 = 0; c0 < cols; c0 += step) {
         gf::MvJob jj = j;
         jj.approx = true;   // the drafter's ring: float rounding may differ (tensor-core GEMVs)
-        jj.ncol = std::min(gf::kMaxMvCols, cols - c0);
+        jj.ncol = std::min(step, cols - c0);
         jj.xq_cstride = (int64_t) xq_s;
         jj.xf_cstride = j.xf ? (int64_t) xf_s : 0;
         jj.y_cstride = (int64_t) y_s;
         if (jj.xq) jj.xq = (const uint8_t*) j.xq + (size_t) c0 * xq_s;
         if (jj.xf) jj.xf = j.xf + (size_t) c0 * xf_s;
         jj.y = j.y + (size_t) c0 * y_s;
-        if (!gf::mv(&jj, 1, s)) return false;
+        if (!df_mv(&jj, 1, s)) return false;
     }
     return true;
 }
@@ -1226,7 +1485,11 @@ bool GlmDflash::inject(int64_t lo, int64_t hi, cudaStream_t s, std::string& err)
     // waiting for that layer's context rows (ev_kv).  MAYA_GLM_DFLASH_INJ_OVERLAP=0: on `s` (A/B)
     static const bool ovl = [] {
         const char* v = getenv("MAYA_GLM_DFLASH_INJ_OVERLAP");
+#ifdef STRATA_USE_MUSA
+        return v != nullptr && std::atoi(v) != 0;
+#else
         return v == nullptr || std::atoi(v) != 0;
+#endif
     }();
     if (ovl && m.is == nullptr) {
         int least = 0, greatest = 0;
@@ -1376,14 +1639,14 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         if (il == 0) dump("h0", m.h, (size_t) B * E, s), dump("x0", m.x, (size_t) B * E, s);
         gf::quantize_q8_1(m.x, m.xq, B * E, s);
         gf::MvJob jc = cols(job(Ly.attn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
-        if (!gf::mv(&jc, 1, s)) { err = "glm dflash: attn conv proj"; return false; }
+        if (!df_mv(&jc, 1, s)) { err = "glm dflash: attn conv proj"; return false; }
         conv_kernel<<<B, 256, 0, s>>>(m.x, m.cbuf, cd, Ly.attn_base, 0, E, m.taps, m.group, m.xc);
         if (il == 0) dump("c0", m.cbuf, (size_t) B * cd, s), dump("xc0", m.xc, (size_t) B * E, s);
         gf::quantize_q8_1(m.xc, m.xq, B * E, s);
         gf::MvJob j3[3] = {cols(job(Ly.q, m.xq, m.xc, m.q), B, m.q8(E), qd),
                            cols(job(Ly.k, m.xq, m.xc, m.kb), B, m.q8(E), kvd),
                            cols(job(Ly.v, m.xq, m.xc, m.vb), B, m.q8(E), kvd)};
-        if (!gf::mv(j3, 3, s)) { err = "glm dflash: q / k / v"; return false; }
+        if (!df_mv(j3, 3, s)) { err = "glm dflash: q / k / v"; return false; }
         head_norm_rope_kernel<<<dim3(m.n_head, B), kHeadDim / 2, 0, s>>>(m.q, m.n_head, Ly.q_norm, m.eps, n_past,
                                                                           m.rope_base);
         head_norm_rope_kernel<<<dim3(m.n_kv, B), kHeadDim / 2, 0, s>>>(m.kb, m.n_kv, Ly.k_norm, m.eps, n_past,
@@ -1392,10 +1655,28 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         const size_t lay = (size_t) il * m.ring * kvd;
         if (m.inj_pending) cudaStreamWaitEvent(s, m.ev_kv[(size_t) il], 0);   // (this layer's context rows: inject)
         if (split) {
-            attn_split_kernel<<<dim3(m.n_kv, splits), 256, 0, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
-                                                                  B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
-                                                                  per_split, m.attn_part);
-            attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(m.attn_part, splits, B, m.n_head, m.n_kv, m.a);
+#ifdef STRATA_USE_MUSA
+            static const bool wmma_attn = [] {
+                const char* v = getenv("MAYA_GLM_DFLASH_FAST");
+                return v == nullptr || std::atoi(v) != 0;
+            }();
+            if (wmma_attn && kHeadDim == 128 && (m.n_head / m.n_kv) * B <= kAttnQ) {
+                const int target_sp = 6;
+                const int c32 = (nk_max + 31) / 32;
+                const int w_per = ((c32 + target_sp - 1) / target_sp) * 32;
+                const int w_sp = (nk_max + w_per - 1) / w_per;
+                attn_split_wmma_musa_kernel<<<dim3(m.n_kv, w_sp), 512, 0, s>>>(
+                    m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
+                    B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale, w_per, m.attn_part);
+                attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(m.attn_part, w_sp, B, m.n_head, m.n_kv, m.a);
+            } else
+#endif
+            {
+                attn_split_kernel<<<dim3(m.n_kv, splits), 256, 0, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
+                                                                      B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
+                                                                      per_split, m.attn_part);
+                attn_merge_kernel<<<dim3(m.n_head, B), kHeadDim, 0, s>>>(m.attn_part, splits, B, m.n_head, m.n_kv, m.a);
+            }
         } else {
             attn_kernel<<<dim3(m.n_head, B), kHeadDim, smem, s>>>(m.q, m.Kr + lay, m.Vr + lay, m.kv_pos, m.kb, m.vb,
                                                                   B, m.n_head, m.n_kv, n_past, m.ring, m.window, scale,
@@ -1404,7 +1685,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         if (il == 0) dump("a0", m.a, (size_t) B * qd, s);
         gf::quantize_q8_1(m.a, m.aq, B * qd, s);
         gf::MvJob jo = cols(job(Ly.o, m.aq, m.a, m.o), B, m.q8(qd), E);
-        if (!gf::mv(&jo, 1, s)) { err = "glm dflash: attn output"; return false; }
+        if (!df_mv(&jo, 1, s)) { err = "glm dflash: attn output"; return false; }
         conv_kernel<<<B, 256, 0, s>>>(m.o, m.cbuf, cd, Ly.attn_base, 1, E, m.taps, m.group, m.xc);
         if (il == 0) dump("o0", m.o, (size_t) B * E, s), dump("oc0", m.xc, (size_t) B * E, s);
         add_kernel<<<(B * E + 255) / 256, 256, 0, s>>>(m.h, m.xc, B * E);
@@ -1412,16 +1693,16 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         rms_rows_kernel<<<B, 256, 0, s>>>(m.h, E, Ly.ffn_norm, m.eps, E, m.x, E);
         gf::quantize_q8_1(m.x, m.xq, B * E, s);
         gf::MvJob jf = cols(job(Ly.ffn_conv, m.xq, m.x, m.cbuf), B, m.q8(E), cd);
-        if (!gf::mv(&jf, 1, s)) { err = "glm dflash: ffn conv proj"; return false; }
+        if (!df_mv(&jf, 1, s)) { err = "glm dflash: ffn conv proj"; return false; }
         conv_kernel<<<B, 256, 0, s>>>(m.x, m.cbuf, cd, Ly.ffn_base, 0, E, m.taps, m.group, m.xc);
         gf::quantize_q8_1(m.xc, m.xq, B * E, s);
         gf::MvJob j2[2] = {cols(job(Ly.gate, m.xq, m.xc, m.gt), B, m.q8(E), m.n_ff),
                            cols(job(Ly.up, m.xq, m.xc, m.up), B, m.q8(E), m.n_ff)};
-        if (!gf::mv(j2, 2, s)) { err = "glm dflash: ffn gate / up"; return false; }
+        if (!df_mv(j2, 2, s)) { err = "glm dflash: ffn gate / up"; return false; }
         silu_mul_kernel<<<(B * m.n_ff + 255) / 256, 256, 0, s>>>(m.gt, m.up, B * m.n_ff, m.act);
         gf::quantize_q8_1(m.act, m.actq, B * m.n_ff, s);
         gf::MvJob jd = cols(job(Ly.down, m.actq, m.act, m.o), B, m.q8(m.n_ff), E);
-        if (!gf::mv(&jd, 1, s)) { err = "glm dflash: ffn down"; return false; }
+        if (!df_mv(&jd, 1, s)) { err = "glm dflash: ffn down"; return false; }
         conv_kernel<<<B, 256, 0, s>>>(m.o, m.cbuf, cd, Ly.ffn_base, 1, E, m.taps, m.group, m.xc);
         add_kernel<<<(B * E + 255) / 256, 256, 0, s>>>(m.h, m.xc, B * E);
         if (il == 0) dump("l0", m.h, (size_t) B * E, s);
@@ -1485,7 +1766,7 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         jx.approx = jh.approx;
         jx.xf_cstride = E;
         jx.y_cstride = nc;
-        hi_ok = gf::mv(&jx, 1, hs.s);
+        hi_ok = df_mv(&jx, 1, hs.s);
         int* cid = (int*) hs.cand;
         float* cv = (float*) (cid + cand_n);
         topk_part_kernel<<<dim3(s_hi, n), 256, (size_t) slice * sizeof(float), hs.s>>>(hs.lg, nc, m.top_k, slice, cid, cv,
@@ -1495,11 +1776,11 @@ bool GlmDflash::draft_start(int32_t anchor, int64_t n_past, int n_max, float p_m
         cudaSetDevice(m.dev);
     }
     if (timed) cudaEventRecord(m.head_ev[0], s);
-    const bool head_ok = gf::mv(&jh, 1, s) && hi_ok;
+    const bool head_ok = df_mv(&jh, 1, s) && hi_ok;
     if (timed) cudaEventRecord(m.head_ev[1], s);
     m.head_timed = timed;
     gf::MvJob jg = cols(job(m.sel_hidden, m.xq, m.x, m.sg), n, m.q8(E), m.rank);
-    if (!head_ok || !gf::mv(&jg, 1, s)) {
+    if (!head_ok || !df_mv(&jg, 1, s)) {
         err = "glm dflash: the head / the selector gate (head type " + std::to_string(head.type) + ")";
         return false;
     }
