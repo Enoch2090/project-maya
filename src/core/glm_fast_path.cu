@@ -1703,7 +1703,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                 const size_t budget = free_after > (keep_mib << 20) ? (free_after - (keep_mib << 20)) : 0;
                 size_t extra_used = 0;
                 int n_exp4 = 0, n_moe = 0;
-                const size_t new_gu_bytes = (size_t) g.n_ff_exp * (size_t) (g.n_embd / 256) * 136;
+                const size_t new_gu_bytes = (size_t) g.n_ff_exp * (size_t) (g.n_embd / 256) * 134;
                 for (int il = l0_; il < lt_; ++il) {
                     auto& Ly = F->L[(size_t) il];
                     if (!Ly.moe) continue;
@@ -1732,7 +1732,7 @@ bool Glm5Model::fast_setup(std::string& err) {
                         }
                     const int new_k_extra = pf_ != nullptr ? tail_slots(prefill_borrow_bytes()) : 0;
                     per = g.n_expert + gf::kSpares + new_k_extra;
-                    std::fprintf(stderr, "glm fast: CUDA%d in-place IQ3_S->EXP4 (136 B): %d/%d MoE layers (+%.2f GB, reserve %zu MiB)\n",
+                    std::fprintf(stderr, "glm fast: CUDA%d in-place IQ3_S->EXP4-SoA (134 B): %d/%d MoE layers (+%.2f GB, reserve %zu MiB)\n",
                                  dev_, n_exp4, n_moe, (double) extra_used / 1073741824.0, keep_mib);
                 }
             }
@@ -2802,6 +2802,9 @@ bool Glm5Model::fast_helper_check(std::string& err) {
             strata::kernels::exl3::moe_gate_up(xa, x_d, nullptr, s);
             strata::kernels::exl3::moe_down(xa, nullptr, nullptr, out_d, s);
         } else {
+#ifdef STRATA_USE_MUSA
+            if (!gf::moe_gate_up_musa(Ly.gu_type, plan, n, g.n_embd, g.n_ff_exp, g.swiglu_exp, xq, hq, nullptr, 0, nullptr, 0, nullptr, nullptr, s))
+#endif
             gf::moe_gate_up(Ly.gu_type, plan, n, g.n_embd, g.n_ff_exp, g.swiglu_exp, xq, hq, nullptr, 0, nullptr, 0, nullptr, s);
             gf::moe_down(Ly.d_type, plan, n, g.n_embd, g.n_ff_exp, Ly.down_off, hq, nullptr, out_d, s);
         }
@@ -4383,6 +4386,9 @@ bool Glm5Model::fast_cpu_lane_setup(std::string& err) {
         cudaMemcpyAsync(F->md.plan_ptr, &sp, 8, cudaMemcpyHostToDevice, F->cs);
         cudaMemcpyAsync(F->md.plan_w, &one, 4, cudaMemcpyHostToDevice, F->cs);
         cudaMemsetAsync(F->md.cpu_flag, 0, 4, F->cs);
+#ifdef STRATA_USE_MUSA
+        if (!gf::moe_gate_up_musa(Ly.gu_type, F->md, 1, E, FFE, g.swiglu_exp, dxq, dhq, nullptr, 0, nullptr, 0, nullptr, nullptr, F->cs))
+#endif
         gf::moe_gate_up(Ly.gu_type, F->md, 1, E, FFE, g.swiglu_exp, dxq, dhq, nullptr, 0, nullptr, 0, nullptr, F->cs);
         gf::moe_down(Ly.d_type, F->md, 1, E, FFE, Ly.down_off, dhq, nullptr, dout, F->cs);
         cudaMemcpyAsync(xc.data(), dx, (size_t) E * 4, cudaMemcpyDeviceToHost, F->cs);
@@ -4845,7 +4851,7 @@ bool Glm5Model::fast_warm(std::string& err) {
                 if (Ly.gu_type == gf::kTypeIQ3S_EXP4) {
                     const size_t gu2 = 2 * Ly.disk_gu_bytes;
                     cudaMemcpyAsync(dev_exp4_src, F->stage[(size_t) k], gu2, cudaMemcpyHostToDevice, F->copy);
-                    gf::iq3_expand_136(dev_exp4_src, J.dst, gu2 / 110, F->copy);
+                    gf::iq3_expand_soa_2144(dev_exp4_src, J.dst, gu2 / 110, F->copy);
                     cudaMemcpyAsync(J.dst + Ly.down_off, F->stage[(size_t) k] + gu2, Ly.dn_bytes,
                                     cudaMemcpyHostToDevice, F->copy);
                 } else {
@@ -6902,6 +6908,15 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
     j[2] = {Ly.idx_k, nullptr, F->x, F->ik_raw, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.idx_key};
     j[3] = {Ly.idx_gate, nullptr, F->x, F->ig_raw, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.idx_key};
     j[4] = {Ly.idx_proj, nullptr, F->x, F->iw, nullptr, prescale, gf::kTypeBF16, g.n_embd, g.idx_heads};
+#ifdef STRATA_USE_MUSA
+    static const bool mv_bf16_dsa_p = [] {
+        const char* ev = std::getenv("MAYA_GLM_MV_BF16_FUSED");
+        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+    }();
+    const int* dp_skip = F->spec_gate ? F->spec_skip_d
+                                      : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+    if (!(mv_bf16_dsa_p && gf::mv_q6u8_bf16_musa(j, 5, dp_skip, s)))
+#endif
     if (!gf::mv(j, 5, s)) { err = "glm fast: dsa projections"; return false; }
     if (F->prof_on) F->mark("dsa_proj_mv");
     // the latent cache - with KV streaming the layer's VRAM slots, the whole cache being the host copy
@@ -6942,6 +6957,15 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
                             g.idx_heads * g.idx_key}
                 : gf::MvJob{Ly.idx_q_b, nullptr, F->qr, F->iq, nullptr, 1.0f, gf::kTypeBF16, g.q_lora,
                             g.idx_heads * g.idx_key};
+#ifdef STRATA_USE_MUSA
+    static const bool mv_bf16_dsa_q = [] {
+        const char* ev = std::getenv("MAYA_GLM_MV_BF16_FUSED");
+        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+    }();
+    const int* dq_skip = F->spec_gate ? F->spec_skip_d
+                                      : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+    if (!(mv_bf16_dsa_q && !all && gf::mv_q6u8_bf16_musa(j2, 2, dq_skip, s)))
+#endif
     if (!gf::mv(j2, all ? 1 : 2, s)) { err = "glm fast: dsa q"; return false; }
     if (F->prof_on) F->mark("dsa_q_mv");
     if (dumps) {
@@ -6991,6 +7015,15 @@ bool Glm5Model::fast_dsa(int il, int64_t p, std::string& err) {
             F->prof_on ? &mla_marks : nullptr, true);
     gf::MvJob o = {Ly.out.q, F->attn_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type,
                    g.n_head * g.v_head, g.n_embd};
+#ifdef STRATA_USE_MUSA
+    static const bool mv_q6_smem_do = [] {
+        const char* ev = std::getenv("MAYA_GLM_MV_Q6_SMEM");
+        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+    }();
+    const int* do_skip = F->spec_gate ? F->spec_skip_d
+                                      : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+    if (!(mv_q6_smem_do && gf::mv_q6u8_bf16_musa(&o, 1, do_skip, s)))
+#endif
     if (!gf::mv(&o, 1, s)) { err = "glm fast: dsa output"; return false; }
     if (F->prof_on) F->mark("dsa_out_mv");
     return true;
@@ -7060,6 +7093,15 @@ bool Glm5Model::fast_moe(int il, bool& pf_pending, std::string& err, bool cpu_wa
         ah_bias[d] = La.router_bias;
         ++n_ah;
     }
+#ifdef STRATA_USE_MUSA
+    static const bool mv_bf16_moe = [] {
+        const char* ev = std::getenv("MAYA_GLM_MV_BF16_FUSED");
+        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+    }();
+    const int* rm_skip = F->spec_gate ? F->spec_skip_d
+                                      : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+    if (!(mv_bf16_moe && gf::mv_q6u8_bf16_musa(j, nj, rm_skip, s)))
+#endif
     if (!gf::mv(j, nj, s)) { err = "glm fast: router / shared expert"; return false; }
     if (F->prof_on) F->mark("router_shexp_mv");
     moe_defer_wait_ = !cpu_wait;
@@ -7289,15 +7331,25 @@ bool Glm5Model::fast_moe_experts(int il, const MoeIo& io, bool pred, int n_ah, c
         strata::kernels::exl3::moe_down(xa, nullptr, Ly.sh_down.q != nullptr ? F->sh_out : nullptr, io.ffn, s);
         if (F->prof_on) F->mark("moe_down");
     } else {
-    // (the shared expert's down rides the gate/up launch: sh_out)
-    bool sh_apart = false;   // glm-dsa B2.4 / B10.7: a shared down the fused dot cannot serve runs on its own into sh_out
-    if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
-        err = "glm fast: shared expert down";
-        return false;
+    const int* gu_skip = F->spec_gate ? F->spec_skip_d
+                                      : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+    bool gu_done = false;
+#ifdef STRATA_USE_MUSA
+    gu_done = gf::moe_gate_up_musa(Ly.gu_type, md, g.n_exp_used, g.n_embd, g.n_ff_exp, g.swiglu_exp, io.xq, F->hq,
+                                   Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs,
+                                   Ly.sh_down.q ? F->sh_out : nullptr, gu_skip, s);
+#endif
+    if (!gu_done) {
+        // (the shared expert's down rides the gate/up launch: sh_out)
+        bool sh_apart = false;   // glm-dsa B2.4 / B10.7: a shared down the fused dot cannot serve runs on its own into sh_out
+        if (!glmdsa::shexp_down_apart(F->dsa.get(), Ly.sh_down, F->sh_hq, FFs, g.n_embd, F->sh_out, s, sh_apart)) {
+            err = "glm fast: shared expert down";
+            return false;
+        }
+        gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, g.n_ff_exp, g.swiglu_exp, io.xq, F->hq,
+                        sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs,
+                        (!sh_apart && Ly.sh_down.q) ? F->sh_out : nullptr, s);
     }
-    gf::moe_gate_up(Ly.gu_type, md, g.n_exp_used, g.n_embd, g.n_ff_exp, g.swiglu_exp, io.xq, F->hq,
-                    sh_apart ? nullptr : Ly.sh_down.q, Ly.sh_down.type, F->sh_hq, FFs,
-                    (!sh_apart && Ly.sh_down.q) ? F->sh_out : nullptr, s);
     if (F->prof_on) F->mark("moe_gate_up");
 #ifdef STRATA_USE_MUSA
     static const bool down_fast_on = [] {
@@ -7427,6 +7479,15 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
             j[3] = {Ly.f_a, nullptr, F->x, pfa, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.kda_head_dim};
             j[4] = {Ly.g_a, nullptr, F->x, pga, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.kda_head_dim};
             j[5] = {Ly.beta, nullptr, F->x, pbeta, nullptr, 1.0f, gf::kTypeBF16, g.n_embd, g.n_head};
+#ifdef STRATA_USE_MUSA
+            static const bool mv_bf16_kda = [] {
+                const char* ev = std::getenv("MAYA_GLM_MV_BF16_FUSED");
+                return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+            }();
+            const int* kp_skip = F->spec_gate ? F->spec_skip_d
+                                              : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+            if (!(mv_bf16_kda && gf::mv_q6u8_bf16_musa(j, 6, kp_skip, s)))
+#endif
             if (!gf::mv(j, 6, s)) { err = "glm fast: kda projections"; return false; }
             if (F->prof_on) F->mark("kda_proj_mv");
             gf::KdaPrepArgs k;
@@ -7466,6 +7527,15 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 if (F->prof_on) F->mark("kda_rec");
             }
             gf::MvJob o = {Ly.out.q, F->gated_q, nullptr, F->mixer, nullptr, 1.0f, Ly.out.type, DI, g.n_embd};
+#ifdef STRATA_USE_MUSA
+            static const bool mv_q6_smem_ko = [] {
+                const char* ev = std::getenv("MAYA_GLM_MV_Q6_SMEM");
+                return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+            }();
+            const int* ko_skip = F->spec_gate ? F->spec_skip_d
+                                              : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+            if (!(mv_q6_smem_ko && gf::mv_q6u8_bf16_musa(&o, 1, ko_skip, s)))
+#endif
             if (!gf::mv(&o, 1, s)) { err = "glm fast: kda output"; return false; }
             if (F->prof_on) F->mark("kda_out_mv");
         } else {
@@ -7503,12 +7573,30 @@ bool Glm5Model::fast_layers(int64_t p, bool hop_in, std::string& err) {
                 gf::MvJob j[2];
                 j[0] = {Ly.ffn_gate.q, F->xq, F->x, F->dg, nullptr, 1.0f, Ly.ffn_gate.type, g.n_embd, g.n_ff_dense};
                 j[1] = {Ly.ffn_up.q, F->xq, F->x, F->du, nullptr, 1.0f, Ly.ffn_up.type, g.n_embd, g.n_ff_dense};
+#ifdef STRATA_USE_MUSA
+                static const bool mv_q6_smem_dg = [] {
+                    const char* ev = std::getenv("MAYA_GLM_MV_Q6_SMEM");
+                    return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+                }();
+                const int* dg_skip = F->spec_gate ? F->spec_skip_d
+                                                  : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+                if (!(mv_q6_smem_dg && gf::mv_q6u8_bf16_musa(j, 2, dg_skip, s)))
+#endif
                 if (!gf::mv(j, 2, s)) { err = "glm fast: dense ffn"; return false; }
                 if (F->prof_on) F->mark("dense_gu_mv");
                 gf::swiglu_q8(F->dg, F->du, g.swiglu_shexp, g.n_ff_dense, F->dhq, s);
                 if (F->prof_on) F->mark("dense_swiglu");
                 gf::MvJob dn = {Ly.ffn_down.q, F->dhq, nullptr, F->ffn, nullptr, 1.0f, Ly.ffn_down.type, g.n_ff_dense,
                                 g.n_embd};
+#ifdef STRATA_USE_MUSA
+                static const bool mv_q6_smem_dd = [] {
+                    const char* ev = std::getenv("MAYA_GLM_MV_Q6_SMEM");
+                    return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+                }();
+                const int* dd_skip = F->spec_gate ? F->spec_skip_d
+                                                  : (F->win.pipe_t >= 0 && F->win.from != nullptr ? F->win.skip_d : nullptr);
+                if (!(mv_q6_smem_dd && gf::mv_q6u8_bf16_musa(&dn, 1, dd_skip, s)))
+#endif
                 if (!gf::mv(&dn, 1, s)) { err = "glm fast: dense ffn down"; return false; }
                 if (F->prof_on) F->mark("dense_down_mv");
             } else {

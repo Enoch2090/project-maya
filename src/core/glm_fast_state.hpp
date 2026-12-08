@@ -420,8 +420,8 @@ inline size_t expert_stride(size_t blob, int gu_type, int d_type) {
     if (gu_type == strata::kernels::exl3::kTypeEXL3 || d_type == strata::kernels::exl3::kTypeEXL3)
         return (blob + 255) / 256 * 256;
     size_t a = 16;
-    const size_t b1 = gu_type == gf::kTypeIQ3S_EXP4 ? (size_t) 136 : ggml_type_size((ggml_type) gu_type);
-    const size_t b2 = d_type == gf::kTypeIQ3S_EXP4 ? (size_t) 136 : ggml_type_size((ggml_type) d_type);
+    const size_t b1 = gu_type == gf::kTypeIQ3S_EXP4 ? (size_t) 16 : ggml_type_size((ggml_type) gu_type);
+    const size_t b2 = d_type == gf::kTypeIQ3S_EXP4 ? (size_t) 16 : ggml_type_size((ggml_type) d_type);
     if (b1 > 0) a = std::lcm(a, b1);
     if (b2 > 0) a = std::lcm(a, b2);
     return (blob + a - 1) / a * a;

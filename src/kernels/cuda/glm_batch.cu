@@ -125,6 +125,27 @@ __global__ void f32_to_f16_kernel(const float* __restrict__ src, __half* __restr
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(src[i]);
 }
+#ifdef STRATA_USE_MUSA
+__global__ void f32_to_f16_vec4_kernel(const float4* __restrict__ src, uint2* __restrict__ dst, int64_t n4) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 v = src[i];
+    __half2 h0 = __floats2half2_rn(v.x, v.y);
+    __half2 h1 = __floats2half2_rn(v.z, v.w);
+    dst[i] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+}
+__global__ void bf16_to_f16_vec8_kernel(const uint4* __restrict__ src, uint4* __restrict__ dst, int64_t n8) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n8) return;
+    const uint4 w = src[i];
+    __half2 h0 = __floats2half2_rn(__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u));
+    __half2 h1 = __floats2half2_rn(__uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u));
+    __half2 h2 = __floats2half2_rn(__uint_as_float(w.z << 16), __uint_as_float(w.z & 0xffff0000u));
+    __half2 h3 = __floats2half2_rn(__uint_as_float(w.w << 16), __uint_as_float(w.w & 0xffff0000u));
+    dst[i] = make_uint4(*(const uint32_t*) &h0, *(const uint32_t*) &h1,
+                        *(const uint32_t*) &h2, *(const uint32_t*) &h3);
+}
+#endif
 __global__ void bf16_to_f16_kernel(const uint16_t* __restrict__ src, __half* __restrict__ dst, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) dst[i] = __float2half(__uint_as_float((uint32_t) src[i] << 16));
@@ -670,6 +691,120 @@ __global__ void __launch_bounds__(256) dsa_score_tiled_kernel(const float* __res
     }
 }
 
+#ifdef STRATA_USE_MUSA
+__device__ __forceinline__ unsigned pf_dsa_key(float f) {
+    if (isnan(f)) return 0u;
+    const unsigned u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__device__ __forceinline__ int pf_warp_scan_inc(int v, int lane) {
+#pragma unroll
+    for (int off = 1; off < 32; off <<= 1) {
+        const int n = __shfl_up_sync(0xffffffffu, v, off);
+        if (lane >= off) v += n;
+    }
+    return v;
+}
+__device__ __forceinline__ void pf_select_top_pools_fast(const float* __restrict__ sc, int n_vis, int top, int kpool,
+                                                         int* __restrict__ cells) {
+    constexpr int NT = 1024;
+    __shared__ unsigned s_hist[8][256];
+    __shared__ int s_wgt[32], s_weq[32];
+    __shared__ unsigned s_prefix, s_mask;
+    __shared__ int s_need;
+    __shared__ unsigned long long s_win[1024];
+    __shared__ int s_top[1024];
+    const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    const int hbank = warp & 7;
+    if (tid == 0) { s_prefix = 0u; s_mask = 0u; s_need = top; }
+    __syncthreads();
+    for (int shift = 24; shift >= 0; shift -= 8) {
+        s_hist[tid >> 8][tid & 255] = 0u;
+        s_hist[(tid >> 8) + 4][tid & 255] = 0u;
+        __syncthreads();
+        const unsigned prefix = s_prefix, mask = s_mask;
+        for (int i = tid; i < n_vis; i += NT) {
+            const unsigned k = pf_dsa_key(sc[i]);
+            if ((k & mask) == prefix) atomicAdd(&s_hist[hbank][(k >> shift) & 255u], 1u);
+        }
+        __syncthreads();
+        int c = 0, w_inc = 0;
+        if (tid < 256) {
+            const int bidx = 255 - tid;
+            c = (int) (s_hist[0][bidx] + s_hist[1][bidx] + s_hist[2][bidx] + s_hist[3][bidx] +
+                       s_hist[4][bidx] + s_hist[5][bidx] + s_hist[6][bidx] + s_hist[7][bidx]);
+            w_inc = pf_warp_scan_inc(c, lane);
+            if (lane == 31) s_wgt[warp] = w_inc;
+        }
+        __syncthreads();
+        if (tid < 8) {
+            int v = s_wgt[tid];
+#pragma unroll
+            for (int off = 1; off < 8; off <<= 1) {
+                const int n = __shfl_up_sync(0xffffffffu, v, off);
+                if (tid >= off) v += n;
+            }
+            s_wgt[tid] = v;
+        }
+        __syncthreads();
+        if (tid < 256) {
+            const int inc = w_inc + (warp > 0 ? s_wgt[warp - 1] : 0);
+            const int exc = inc - c;
+            const int need = s_need;
+            if (exc < need && inc >= need) {
+                const unsigned b = (unsigned) (255 - tid);
+                s_prefix = prefix | (b << shift);
+                s_mask = mask | (255u << shift);
+                s_need = need - exc;
+            }
+        }
+        __syncthreads();
+    }
+    const unsigned cut = s_prefix;
+    const int need_eq = s_need;
+    const int chunk = (n_vis + NT - 1) / NT;
+    const int lo = tid * chunk < n_vis ? tid * chunk : n_vis;
+    const int hi = lo + chunk < n_vis ? lo + chunk : n_vis;
+    int gt = 0, eq = 0;
+    for (int i = lo; i < hi; ++i) {
+        const unsigned k = pf_dsa_key(sc[i]);
+        gt += (k > cut);
+        eq += (k == cut);
+    }
+    const int w_gt = pf_warp_scan_inc(gt, lane);
+    const int w_eq = pf_warp_scan_inc(eq, lane);
+    if (lane == 31) { s_wgt[warp] = w_gt; s_weq[warp] = w_eq; }
+    __syncthreads();
+    if (warp == 0) {
+        s_wgt[lane] = pf_warp_scan_inc(s_wgt[lane], lane);
+        s_weq[lane] = pf_warp_scan_inc(s_weq[lane], lane);
+    }
+    __syncthreads();
+    const int n_gt = s_wgt[31];
+    int og = (w_gt - gt) + (warp > 0 ? s_wgt[warp - 1] : 0);
+    int oe = (w_eq - eq) + (warp > 0 ? s_weq[warp - 1] : 0);
+    for (int i = lo; i < hi; ++i) {
+        const unsigned k = pf_dsa_key(sc[i]);
+        const unsigned long long w = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
+        if (k > cut) s_win[og++] = w;
+        else if (k == cut) { if (oe < need_eq) s_win[n_gt + oe] = w; ++oe; }
+    }
+    __syncthreads();
+    if (tid < top) {
+        const unsigned long long w = s_win[tid];
+        int r = 0;
+#pragma unroll 4
+        for (int j = 0; j < top; ++j) r += (s_win[j] > w);
+        s_top[r] = (int) ~(unsigned) (w & 0xffffffffull);
+    }
+    __syncthreads();
+    const int n_top_cells = top * kpool;
+    for (int i = tid; i < n_top_cells; i += NT) {
+        const int r = i / kpool, m = i - r * kpool;
+        cells[i] = s_top[r] * kpool + m;
+    }
+}
+#endif
 __global__ void __launch_bounds__(1024) dsa_select_kernel(const float* __restrict__ score, int score_ld, int p0,
                                                           int kpool, int top_pools_max, int tail, int n_sel_max,
                                                           int* __restrict__ cells_all, int* __restrict__ n_sel_out) {
@@ -685,6 +820,11 @@ __global__ void __launch_bounds__(1024) dsa_select_kernel(const float* __restric
     if (n_vis <= top_pools_max) {
         for (int i = threadIdx.x; i < n_vis * kpool; i += blockDim.x) cells[i] = i;
     } else {
+#ifdef STRATA_USE_MUSA
+        if (top <= 1024) {
+            pf_select_top_pools_fast(score + (size_t) t * score_ld, n_vis, top, kpool, cells);
+        } else
+#endif
         // the top pools in rank order, O(n_vis) - src/kernels/cuda/dsa_topk.cuh
         strata::kernels::dsa::select_top_pools(score + (size_t) t * score_ld, n_vis, top, kpool, cells);
     }
@@ -2188,6 +2328,22 @@ __global__ void swiglu_f16_kernel(const float* __restrict__ gate, const float* _
     const float u = fminf(fmaxf(up[i], -limit), limit);
     h[i] = __float2half((g / (1.0f + expf(-g))) * u);
 }
+#ifdef STRATA_USE_MUSA
+__global__ void swiglu_f16_vec4_kernel(const float4* __restrict__ gate, const float4* __restrict__ up, uint2* __restrict__ h,
+                                       int64_t n4, float limit) {
+    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n4) return;
+    const float4 gv = gate[i], uv = up[i];
+    auto op = [&](float g, float u) -> float {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+        return (g / (1.0f + __expf(-g))) * u;
+    };
+    __half2 h0 = __floats2half2_rn(op(gv.x, uv.x), op(gv.y, uv.y));
+    __half2 h1 = __floats2half2_rn(op(gv.z, uv.z), op(gv.w, uv.w));
+    h[i] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+}
+#endif
 
 // ffn[t] += sum over t's routes j whose sorted row is in [lo, hi) of w[j] * out[row - base] (in route order)
 __global__ void moe_combine_add_kernel(const float* __restrict__ out, int base, int lo, int hi,
@@ -2212,6 +2368,25 @@ __global__ void moe_combine_add_kernel(const float* __restrict__ out, int base, 
     __syncthreads();
     const int n = s_n;
     if (n == 0) return;
+#ifdef STRATA_USE_MUSA
+    if ((E & 3) == 0 && (((uintptr_t) out) & 15u) == 0 && (((uintptr_t) ffn) & 15u) == 0) {
+        const int E4 = E >> 2;
+        const float4* o4 = (const float4*) out;
+        float4* f4 = (float4*) (ffn + (size_t) t * E);
+        for (int e4 = threadIdx.x; e4 < E4; e4 += blockDim.x) {
+            float4 m = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            for (int j = 0; j < n; ++j) {
+                const float wj = s_w[j];
+                const float4 v = o4[(size_t) s_pos[j] * E4 + e4];
+                m.x += wj * v.x; m.y += wj * v.y; m.z += wj * v.z; m.w += wj * v.w;
+            }
+            float4 cur = f4[e4];
+            cur.x += m.x; cur.y += m.y; cur.z += m.z; cur.w += m.w;
+            f4[e4] = cur;
+        }
+        return;
+    }
+#endif
     for (int e = threadIdx.x; e < E; e += blockDim.x) {
         float m = 0.0f;
         for (int j = 0; j < n; ++j) m += s_w[j] * out[(size_t) s_pos[j] * E + e];
@@ -2248,12 +2423,26 @@ void bf16_to_f32(const uint16_t* src, float* dst, int64_t n, cudaStream_t s) {
 
 void bf16_to_f16(const uint16_t* src, void* dst, int64_t n, cudaStream_t s) {
     if (n <= 0) return;
+#ifdef STRATA_USE_MUSA
+    if ((n & 7) == 0 && (((uintptr_t) src) & 15u) == 0 && (((uintptr_t) dst) & 15u) == 0) {
+        bf16_to_f16_vec8_kernel<<<nblk(n >> 3), 256, 0, s>>>((const uint4*) src, (uint4*) dst, n >> 3);
+        check("bf16_to_f16");
+        return;
+    }
+#endif
     bf16_to_f16_kernel<<<nblk(n), 256, 0, s>>>(src, (__half*) dst, n);
     check("bf16_to_f16");
 }
 
 void f32_to_f16(const float* src, void* dst, int64_t n, cudaStream_t s) {
     if (n <= 0) return;
+#ifdef STRATA_USE_MUSA
+    if ((n & 3) == 0 && (((uintptr_t) src) & 15u) == 0 && (((uintptr_t) dst) & 7u) == 0) {
+        f32_to_f16_vec4_kernel<<<nblk(n >> 2), 256, 0, s>>>((const float4*) src, (uint2*) dst, n >> 2);
+        check("f32_to_f16");
+        return;
+    }
+#endif
     f32_to_f16_kernel<<<nblk(n), 256, 0, s>>>(src, (__half*) dst, n);
     check("f32_to_f16");
 }
@@ -2932,6 +3121,13 @@ void swiglu_rows_h16(const float* gu, void* h16, int rows, int n_ff, float limit
 
 void swiglu_f16(const float* gate, const float* up, void* h16, int64_t n, float limit, cudaStream_t s) {
     if (n <= 0) return;
+#ifdef STRATA_USE_MUSA
+    if ((n & 3) == 0 && (((uintptr_t) gate) & 15u) == 0 && (((uintptr_t) up) & 15u) == 0 && (((uintptr_t) h16) & 7u) == 0) {
+        swiglu_f16_vec4_kernel<<<nblk(n >> 2), 256, 0, s>>>((const float4*) gate, (const float4*) up, (uint2*) h16, n >> 2, limit);
+        check("swiglu_f16");
+        return;
+    }
+#endif
     swiglu_f16_kernel<<<nblk(n), 256, 0, s>>>(gate, up, (__half*) h16, n, limit);
     check("swiglu_f16");
 }

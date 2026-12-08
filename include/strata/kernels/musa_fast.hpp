@@ -34,4 +34,17 @@ bool mla_wmma_musa(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, c
 // Marks handled jobs in `done` and returns true if no launch error occurred.
 bool mv_cols_musa(const MvJob* jobs, int n, bool* done, cudaStream_t s);
 
+// Fast MUSA mp_22 single-launch fused Q6_U8 + BF16 GEMV (ncol == 1).
+// Returns true if all jobs were handled in one launch, false to fall back to gf::mv.
+bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s);
+
+// Expand IQ3_S rows (n_embd=4096, 16 blocks/row) into 16B-aligned SoA rows (2144 B/row = 134 B/block).
+bool iq3_expand_soa_2144(const void* src, void* dst, size_t n_blocks, cudaStream_t s);
+
+// Fast MUSA mp_22 moe_gate_up for EXP4-SoA (type 101) and IQ3_S (type 21), fusing Q6_U8 sh_down
+// into the same kernel launch when eligible. Returns true if handled (including sh_down if non-null).
+bool moe_gate_up_musa(int gu_type, const MoeDev& d, int k, int n_embd, int n_ff, float limit,
+                      const void* xq, void* hq, const void* sh_down, int sh_type,
+                      const void* sh_hq, int n_ff_sh, float* sh_out, const int* skip, cudaStream_t s);
+
 }  // namespace strata::kernels::glmf

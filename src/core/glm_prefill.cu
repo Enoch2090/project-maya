@@ -191,6 +191,24 @@ KdaBufs carve_kda(Carve& c, size_t T, const Glm5Geometry& g) {
 // (Strix Halo) default to wmma2, other gfx11 to f16q.  A GPU without WMMA (RDNA 2, gfx1030) has neither WMMA path:
 // it takes the F32 kernel whatever is asked.
 __global__ void pack_heads_f16(const float* __restrict__ src, uint16_t* __restrict__ dst, int T, int H, int K) {
+#ifdef STRATA_USE_MUSA
+    if ((K & 3) == 0 && (((uintptr_t) src) & 15u) == 0 && (((uintptr_t) dst) & 7u) == 0) {
+        const int K4 = K >> 2;
+        const int64_t n4 = (int64_t) T * H * K4;
+        const float4* s4 = (const float4*) src;
+        uint2* d2 = (uint2*) dst;
+        for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n4; i += (int64_t) gridDim.x * blockDim.x) {
+            const int k4 = (int) (i % K4);
+            const int64_t r = i / K4;
+            const int t = (int) (r % T), h = (int) (r / T);
+            const float4 v = s4[((int64_t) t * H + h) * K4 + k4];
+            __half2 h0 = __floats2half2_rn(v.x, v.y);
+            __half2 h1 = __floats2half2_rn(v.z, v.w);
+            d2[i] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+        }
+        return;
+    }
+#endif
     const int64_t n = (int64_t) T * H * K;
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x) {
         const int k = (int) (i % K);
@@ -209,6 +227,20 @@ __global__ void rows_f16_gather(const float* __restrict__ x, int ldx, const int*
     const int r = blockIdx.y;
     const float* src = x + (size_t) (idx != nullptr ? idx[r] : r) * (size_t) ldx;
     uint16_t* dst = out + (size_t) r * (size_t) ncols;
+#ifdef STRATA_USE_MUSA
+    if ((ncols & 3) == 0 && (((uintptr_t) src) & 15u) == 0 && (((uintptr_t) dst) & 7u) == 0) {
+        const int n4 = ncols >> 2;
+        const float4* s4 = (const float4*) src;
+        uint2* d2 = (uint2*) dst;
+        for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < n4; c += gridDim.x * blockDim.x) {
+            const float4 v = s4[c];
+            __half2 h0 = __floats2half2_rn(v.x, v.y);
+            __half2 h1 = __floats2half2_rn(v.z, v.w);
+            d2[c] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+        }
+        return;
+    }
+#endif
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < ncols; c += gridDim.x * blockDim.x)
         dst[c] = __half_as_ushort(__float2half_rn(src[c]));
 }
@@ -322,6 +354,23 @@ static inline void rows_f16_portable(const float* x, int ldx, const int* idx, in
                                                                                                        ncols, out);
 }
 __global__ void bf16_to_f16(const uint16_t* __restrict__ src, uint16_t* __restrict__ dst, int64_t n) {
+#ifdef STRATA_USE_MUSA
+    if ((n & 7) == 0 && (((uintptr_t) src) & 15u) == 0 && (((uintptr_t) dst) & 15u) == 0) {
+        const int64_t n8 = n >> 3;
+        const uint4* s4 = (const uint4*) src;
+        uint4* d4 = (uint4*) dst;
+        for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n8; i += (int64_t) gridDim.x * blockDim.x) {
+            const uint4 w = s4[i];
+            __half2 h0 = __floats2half2_rn(__uint_as_float(w.x << 16), __uint_as_float(w.x & 0xffff0000u));
+            __half2 h1 = __floats2half2_rn(__uint_as_float(w.y << 16), __uint_as_float(w.y & 0xffff0000u));
+            __half2 h2 = __floats2half2_rn(__uint_as_float(w.z << 16), __uint_as_float(w.z & 0xffff0000u));
+            __half2 h3 = __floats2half2_rn(__uint_as_float(w.w << 16), __uint_as_float(w.w & 0xffff0000u));
+            d4[i] = make_uint4(*(const uint32_t*) &h0, *(const uint32_t*) &h1,
+                               *(const uint32_t*) &h2, *(const uint32_t*) &h3);
+        }
+        return;
+    }
+#endif
     for (int64_t i = blockIdx.x * (int64_t) blockDim.x + threadIdx.x; i < n; i += (int64_t) gridDim.x * blockDim.x)
         dst[i] = __half_as_ushort(__float2half(__uint_as_float((uint32_t) src[i] << 16)));
 }
@@ -334,6 +383,83 @@ __device__ __forceinline__ float pf_warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+// Transpose [bn, 64, 512] F32 -> [bn, 512, 64] F16 (16x16 smem tile) for QK NN GEMM (M=64, N=ns, K=512).
+__global__ void __launch_bounds__(256)
+pf_q_to_f16_t(const float* __restrict__ src, __half* __restrict__ dst, int bn) {
+    __shared__ __half tile[16][17];
+    const int b = (int) blockIdx.x, kt = (int) blockIdx.y * 16, ht = (int) blockIdx.z * 16;
+    const int tx = (int) threadIdx.x & 15, ty = (int) threadIdx.x >> 4;
+    tile[ty][tx] = __float2half_rn(src[((size_t) b * 64 + ht + ty) * 512 + kt + tx]);
+    __syncthreads();
+    dst[((size_t) b * 512 + kt + ty) * 64 + ht + tx] = tile[tx][ty];
+}
+
+// Coalesced 2-pass softmax on [bn, ns_pad, 64] F32 -> [bn, ns_pad, 64] F16.
+// Grid: (bn, 2), Block: 512 (16 rows x 32 heads = 128B coalesced warp loads).
+__global__ void __launch_bounds__(512)
+pf_softmax_nh_2pass(const float* __restrict__ S, const int* __restrict__ cells_all,
+                    const int* __restrict__ n_sel_arr, int t0, int n_sel_max,
+                    int ns_pad, __half* __restrict__ P16) {
+    const int b = (int) blockIdx.x;
+    const int h0 = (int) blockIdx.y * 32;
+    const int t = t0 + b;
+    const int ns = n_sel_arr[t];
+    const int* cl = cells_all + (size_t) t * n_sel_max;
+    const int tid = (int) threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
+    const float* Sb = S + (size_t) b * ns_pad * 64 + h0 + lane;
+    __half* Pb = P16 + (size_t) b * ns_pad * 64 + h0 + lane;
+
+    __shared__ float s_mx[16][32];
+    __shared__ float s_sm[16][32];
+    float mx = -INFINITY, sm = 0.0f;
+    for (int j = warp; j < ns; j += 16) {
+        if (cl[j] >= 0) {
+            const float v = Sb[(size_t) j * 64];
+            if (v > mx) {
+                sm = sm * (isfinite(mx) ? __expf(mx - v) : 0.0f) + 1.0f;
+                mx = v;
+            } else {
+                sm += __expf(v - mx);
+            }
+        }
+    }
+    s_mx[warp][lane] = mx;
+    s_sm[warp][lane] = sm;
+    __syncthreads();
+    if (warp == 0) {
+        float m = s_mx[0][lane];
+#pragma unroll
+        for (int k = 1; k < 16; ++k) m = fmaxf(m, s_mx[k][lane]);
+        float tot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 16; ++k) {
+            if (isfinite(s_mx[k][lane])) tot += s_sm[k][lane] * __expf(s_mx[k][lane] - m);
+        }
+        s_mx[0][lane] = m;
+        s_sm[0][lane] = (tot > 0.0f && isfinite(m)) ? (1.0f / tot) : 0.0f;
+    }
+    __syncthreads();
+    mx = s_mx[0][lane];
+    const float inv = s_sm[0][lane];
+    for (int j = warp; j < ns_pad; j += 16) {
+        const float p = (j < ns && cl[j] >= 0) ? (__expf(Sb[(size_t) j * 64] - mx) * inv) : 0.0f;
+        Pb[(size_t) j * 64] = __float2half_rn(p);
+    }
+}
+
+// Transpose [tn, 512, 64] F32 -> [64, tn, 512] F16 (16x16 smem tile, 100% coalesced read & write).
+__global__ void __launch_bounds__(256)
+pack_heads_dh_f16(const float* __restrict__ src, uint16_t* __restrict__ dst, int tn) {
+    __shared__ __half tile[16][17];
+    const int t = (int) blockIdx.x, kt = (int) blockIdx.y * 16, ht = (int) blockIdx.z * 16;
+    const int tx = (int) threadIdx.x & 15, ty = (int) threadIdx.x >> 4;
+    tile[ty][tx] = __float2half_rn(src[((size_t) t * 512 + kt + ty) * 64 + ht + tx]);
+    __syncthreads();
+    ((__half*) dst)[((size_t) (ht + ty) * tn + t) * 512 + kt + tx] = tile[tx][ty];
+}
+
 __global__ void pf_f32_to_f16_vec4(const float* __restrict__ src, __half* __restrict__ dst, size_t n4) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
@@ -389,17 +515,35 @@ __global__ void __launch_bounds__(256) pf_softmax_s_to_p16(const float* __restri
     __half* prow = P16 + off;
     __shared__ float smem[8];
 
-    if (ns_pad <= 2304) {
-        float v[9];
+    if (ns_pad <= 3072 && (ns_pad & 3) == 0 && (((uintptr_t) srow) & 15u) == 0 && (((uintptr_t) prow) & 7u) == 0) {
+        const float4* s4 = (const float4*) srow;
+        uint2* p2 = (uint2*) prow;
+        const int n4 = ns_pad >> 2;
+        const bool cl_aligned = (((uintptr_t) cl) & 15u) == 0;
+        float4 v[3];
         float mx = -INFINITY;
 #pragma unroll
-        for (int k = 0; k < 9; ++k) {
-            const int i = k * 256 + tid;
-            if (i < ns && cl[i] >= 0) {
-                v[k] = srow[i];
-                mx = fmaxf(mx, v[k]);
+        for (int k = 0; k < 3; ++k) {
+            const int idx4 = k * 256 + tid;
+            const int base = idx4 * 4;
+            if (idx4 < n4) {
+                float4 f = s4[idx4];
+                if (cl_aligned && base + 3 < ns) {
+                    const int4 c4 = ((const int4*) cl)[idx4];
+                    if (c4.x < 0) f.x = -INFINITY;
+                    if (c4.y < 0) f.y = -INFINITY;
+                    if (c4.z < 0) f.z = -INFINITY;
+                    if (c4.w < 0) f.w = -INFINITY;
+                } else {
+                    if (!(base + 0 < ns && cl[base + 0] >= 0)) f.x = -INFINITY;
+                    if (!(base + 1 < ns && cl[base + 1] >= 0)) f.y = -INFINITY;
+                    if (!(base + 2 < ns && cl[base + 2] >= 0)) f.z = -INFINITY;
+                    if (!(base + 3 < ns && cl[base + 3] >= 0)) f.w = -INFINITY;
+                }
+                v[k] = f;
+                mx = fmaxf(mx, fmaxf(fmaxf(f.x, f.y), fmaxf(f.z, f.w)));
             } else {
-                v[k] = -INFINITY;
+                v[k] = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
             }
         }
         mx = pf_warp_max(mx);
@@ -414,13 +558,12 @@ __global__ void __launch_bounds__(256) pf_softmax_s_to_p16(const float* __restri
         const float m = smem[0];
         float sum = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 9; ++k) {
-            if (v[k] > -INFINITY) {
-                v[k] = __expf(v[k] - m);
-                sum += v[k];
-            } else {
-                v[k] = 0.0f;
-            }
+        for (int k = 0; k < 3; ++k) {
+            v[k].x = v[k].x > -INFINITY ? __expf(v[k].x - m) : 0.0f;
+            v[k].y = v[k].y > -INFINITY ? __expf(v[k].y - m) : 0.0f;
+            v[k].z = v[k].z > -INFINITY ? __expf(v[k].z - m) : 0.0f;
+            v[k].w = v[k].w > -INFINITY ? __expf(v[k].w - m) : 0.0f;
+            sum += v[k].x + v[k].y + v[k].z + v[k].w;
         }
         sum = pf_warp_sum(sum);
         if ((tid & 31) == 0) smem[tid >> 5] = sum;
@@ -433,9 +576,13 @@ __global__ void __launch_bounds__(256) pf_softmax_s_to_p16(const float* __restri
         __syncthreads();
         const float inv = smem[0];
 #pragma unroll
-        for (int k = 0; k < 9; ++k) {
-            const int i = k * 256 + tid;
-            if (i < ns_pad) prow[i] = __float2half_rn(v[k] * inv);
+        for (int k = 0; k < 3; ++k) {
+            const int idx4 = k * 256 + tid;
+            if (idx4 < n4) {
+                __half2 o0 = __floats2half2_rn(v[k].x * inv, v[k].y * inv);
+                __half2 o1 = __floats2half2_rn(v[k].z * inv, v[k].w * inv);
+                p2[idx4] = make_uint2(*(const uint32_t*) &o0, *(const uint32_t*) &o1);
+            }
         }
     } else {
         float mx = -INFINITY;
@@ -3525,18 +3672,23 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 S->mark("dsa_qabs", s);
 #ifdef STRATA_USE_MUSA
                 static const bool use_mublas_attn = env_on("MAYA_GLM_MLA_MUBLAS");
+                static const bool use_mublas_attn_t = env_on("MAYA_GLM_MLA_MUBLAS_T");
                 bool ran_mublas_attn = false;
+                bool ran_mublas_attn_t = false;
                 if (use_mublas_attn && !use_f16q && !use_wmma2 && !lat_q8_ && g.kv_lora == 512 && tn >= 4) {
                     const size_t dead_dsa = (cb_dir == nullptr || !cb_dir[0])
                                                 ? (size_t) ((const uint8_t*) B.cells - (const uint8_t*) B.qr_raw)
                                                 : 0;
                     const size_t dead_w16 = (size_t) S->w16_elems * 2;
-                    uint8_t* const scr = dead_dsa >= dead_w16 ? (uint8_t*) B.qr_raw : (uint8_t*) S->w16;
-                    const size_t scr_bytes = std::max(dead_dsa, dead_w16);
+                    const size_t dead_score = (size_t) tn * (size_t) B.score_ld * sizeof(float);
+                    uint8_t* scr = (uint8_t*) S->w16;
+                    size_t scr_bytes = dead_w16;
+                    if (dead_dsa > scr_bytes) { scr = (uint8_t*) B.qr_raw; scr_bytes = dead_dsa; }
+                    if (dead_score > scr_bytes) { scr = (uint8_t*) B.score; scr_bytes = dead_score; }
                     const int nsm = g.n_sel_max();
                     const float sc_mla = 1.0f / std::sqrt((float) g.qk_nope);
                     const auto al256 = [](size_t v) { return (v + 255u) & ~(size_t) 255u; };
-                    // Verify at least 1 token fits even at max ns_pad
+                    const bool do_t = use_mublas_attn_t && f16 && (cb_dir == nullptr || !cb_dir[0]) && g.n_head == 64;
                     const int ns_max_pad = std::max(16, (nsm + 15) & ~15);
                     const size_t per_tok_max = al256((size_t) g.n_head * 512 * 2) +
                                                al256((size_t) ns_max_pad * 512 * 2) +
@@ -3544,46 +3696,70 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                                al256((size_t) g.n_head * ns_max_pad * 2);
                     if (scr_bytes >= per_tok_max) {
                         for (int bt = 0; bt < tn; ) {
-                            // Tight upper bound on n_sel for [bt, bt + bn): <= min(nsm, pt + bt + bn)
                             const int rem = tn - bt;
-                            const int ns_ub = std::min(nsm, pt + bt + std::min(rem, 128));
+                            const int ns_ub = std::min(nsm, pt + bt + std::min(rem, 96));
                             const int ns_pad = std::max(16, (ns_ub + 15) & ~15);
                             const size_t q16_1 = (size_t) g.n_head * 512 * 2;
                             const size_t l_1 = (size_t) ns_pad * 512 * 2;
                             const size_t s_1 = (size_t) g.n_head * ns_pad * 4;
                             const size_t p16_1 = (size_t) g.n_head * ns_pad * 2;
                             const size_t per_tok = q16_1 + l_1 + s_1 + p16_1;
-                            const int max_bn = std::max(1, std::min(128, (int) ((scr_bytes - 1024) / per_tok)));
+                            const int cap_bn = do_t ? 96 : 128;
+                            const int max_bn = std::max(1, std::min(cap_bn, (int) ((scr_bytes - 1024) / per_tok)));
                             const int bn = std::min(rem, max_bn);
                             uint8_t* p = scr;
                             uint16_t* const dQ16 = (uint16_t*) p; p += al256((size_t) bn * q16_1);
                             uint16_t* const dL   = (uint16_t*) p; p += al256((size_t) bn * l_1);
                             float*    const dS   = (float*) p;    p += al256((size_t) bn * s_1);
                             uint16_t* const dP16 = (uint16_t*) p;
-                            const size_t qn4 = (size_t) bn * g.n_head * 512 / 4;
-                            pf_f32_to_f16_vec4<<<(unsigned) ((qn4 + 255) / 256), 256, 0, s>>>(
-                                B.q_abs + (size_t) bt * g.n_head * 512, (__half*) dQ16, qn4);
-                            pf_gather_lat_batch<<<dim3((unsigned) ((ns_pad + 3) / 4), (unsigned) bn), 256, 0, s>>>(
-                                lat, B.cells, B.n_sel, bt, nsm, ns_pad, dL);
-                            blas_ck(cublasGemmStridedBatchedEx(
-                                        S->blas, CUBLAS_OP_T, CUBLAS_OP_N, ns_pad, g.n_head, 512, &sc_mla,
-                                        dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
-                                        dQ16, CUDA_R_16F, 512, (long long) g.n_head * 512, &zero,
-                                        dS, CUDA_R_32F, ns_pad, (long long) g.n_head * ns_pad,
-                                        bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                    "mla mublas QK");
-                            pf_softmax_s_to_p16<<<dim3((unsigned) g.n_head, (unsigned) bn), 256, 0, s>>>(
-                                dS, B.cells, B.n_sel, bt, nsm, g.n_head, ns_pad, (__half*) dP16);
-                            blas_ck(cublasGemmStridedBatchedEx(
-                                        S->blas, CUBLAS_OP_N, CUBLAS_OP_N, 512, g.n_head, ns_pad, &one,
-                                        dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
-                                        dP16, CUDA_R_16F, ns_pad, (long long) g.n_head * ns_pad, &zero,
-                                        B.ctx + (size_t) bt * g.n_head * 512, CUDA_R_32F, 512,
-                                        (long long) g.n_head * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
-                                    "mla mublas PV");
+                            if (do_t) {
+                                pf_q_to_f16_t<<<dim3((unsigned) bn, 32, 4), 256, 0, s>>>(
+                                    B.q_abs + (size_t) bt * 64 * 512, (__half*) dQ16, bn);
+                                pf_gather_lat_batch<<<dim3((unsigned) ((ns_pad + 3) / 4), (unsigned) bn), 256, 0, s>>>(
+                                    lat, B.cells, B.n_sel, bt, nsm, ns_pad, dL);
+                                blas_ck(cublasGemmStridedBatchedEx(
+                                            S->blas, CUBLAS_OP_N, CUBLAS_OP_N, 64, ns_pad, 512, &sc_mla,
+                                            dQ16, CUDA_R_16F, 64, (long long) 64 * 512,
+                                            dL, CUDA_R_16F, 512, (long long) ns_pad * 512, &zero,
+                                            dS, CUDA_R_32F, 64, (long long) 64 * ns_pad,
+                                            bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                        "mla mublas QK NN");
+                                pf_softmax_nh_2pass<<<dim3((unsigned) bn, 2), 512, 0, s>>>(
+                                    dS, B.cells, B.n_sel, bt, nsm, ns_pad, (__half*) dP16);
+                                blas_ck(cublasGemmStridedBatchedEx(
+                                            S->blas, CUBLAS_OP_N, CUBLAS_OP_T, 64, 512, ns_pad, &one,
+                                            dP16, CUDA_R_16F, 64, (long long) 64 * ns_pad,
+                                            dL, CUDA_R_16F, 512, (long long) ns_pad * 512, &zero,
+                                            B.ctx + (size_t) bt * 64 * 512, CUDA_R_32F, 64,
+                                            (long long) 64 * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                        "mla mublas PV NT");
+                            } else {
+                                const size_t qn4 = (size_t) bn * g.n_head * 512 / 4;
+                                pf_f32_to_f16_vec4<<<(unsigned) ((qn4 + 255) / 256), 256, 0, s>>>(
+                                    B.q_abs + (size_t) bt * g.n_head * 512, (__half*) dQ16, qn4);
+                                pf_gather_lat_batch<<<dim3((unsigned) ((ns_pad + 3) / 4), (unsigned) bn), 256, 0, s>>>(
+                                    lat, B.cells, B.n_sel, bt, nsm, ns_pad, dL);
+                                blas_ck(cublasGemmStridedBatchedEx(
+                                            S->blas, CUBLAS_OP_T, CUBLAS_OP_N, ns_pad, g.n_head, 512, &sc_mla,
+                                            dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
+                                            dQ16, CUDA_R_16F, 512, (long long) g.n_head * 512, &zero,
+                                            dS, CUDA_R_32F, ns_pad, (long long) g.n_head * ns_pad,
+                                            bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                        "mla mublas QK");
+                                pf_softmax_s_to_p16<<<dim3((unsigned) g.n_head, (unsigned) bn), 256, 0, s>>>(
+                                    dS, B.cells, B.n_sel, bt, nsm, g.n_head, ns_pad, (__half*) dP16);
+                                blas_ck(cublasGemmStridedBatchedEx(
+                                            S->blas, CUBLAS_OP_N, CUBLAS_OP_N, 512, g.n_head, ns_pad, &one,
+                                            dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
+                                            dP16, CUDA_R_16F, ns_pad, (long long) g.n_head * ns_pad, &zero,
+                                            B.ctx + (size_t) bt * g.n_head * 512, CUDA_R_32F, 512,
+                                            (long long) g.n_head * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                        "mla mublas PV");
+                            }
                             bt += bn;
                         }
                         ran_mublas_attn = true;
+                        ran_mublas_attn_t = do_t;
                     }
                 }
                 if (!ran_mublas_attn) {
@@ -3609,6 +3785,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
                 if (f16) {
                     bf16_to_f16<<<1024, 256, 0, s>>>(Ly.v_b, S->w16, (int64_t) g.n_head * g.v_head * g.kv_lora);
+#ifdef STRATA_USE_MUSA
+                    if (ran_mublas_attn_t)
+                        pack_heads_dh_f16<<<dim3((unsigned) tn, 32, 4), 256, 0, s>>>(B.ctx, hp_c, tn);
+                    else
+#endif
                     pack_heads_f16<<<2048, 256, 0, s>>>(B.ctx, hp_c, tn, g.n_head, g.kv_lora);
                     blas_ck(cublasGemmStridedBatchedEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.v_head, tn, g.kv_lora, &one,
                                                         S->w16, CUDA_R_16F, g.kv_lora, (long long) g.v_head * g.kv_lora,
@@ -3857,11 +4038,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             std::vector<int> bperm;
             if (band_pack) {
                 bperm.reserve((size_t) std::max(0, P.n_main));
-                for (int band = 1; band <= 3; ++band)
+                for (int band = 1; band <= 8; ++band)
                     for (int sl = 0; sl < P.n_main; ++sl) {
                         const int c = scnt[(size_t) sl];
                         if (c <= 0) continue;
-                        const int p = (c + 255) / 256, b = p == 1 ? 1 : (p == 2 ? 2 : 3);
+                        const int p = (c + 255) / 256, b = std::min(p, 8);
                         if (b == band) bperm.push_back(sl);
                     }
                 for (int sl = 0; sl < P.n_main; ++sl)
@@ -4713,9 +4894,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             const char* v = getenv("MAYA_GLM_PREFILL_BATCH_NB1");
             return v == nullptr || v[0] == 0 || std::atoi(v) != 0;
         }();
-        // the experts a batch holds: MAYA_GLM_PREFILL_BATCH_N, else 16 when merged (the microbench's 3.34x knee),
-        // else kB.  The staging below is sized by THIS one number.
-        const int bn_alloc = kBatchCap > 0 ? kBatchCap : (batch_merged ? 16 : kB);
+        // the experts a batch holds: MAYA_GLM_PREFILL_BATCH_N, else band_pan (14) when band_pack+merged,
+        // else 16 when merged, else kB.
+        const int bn_alloc = kBatchCap > 0 ? kBatchCap : (batch_merged ? (band_pack ? band_pan : 16) : kB);
+#ifdef STRATA_USE_MUSA
+        const bool compact_stage = batch_merged && ((int64_t) 2 * nff <= (int64_t) E);
+        const size_t max_stage_rows = compact_stage ? (size_t) std::max(4096, kRowCap) : (size_t) bn_alloc * (size_t) kRowCap;
+#else
+        const bool compact_stage = false;
+        const size_t max_stage_rows = (size_t) bn_alloc * (size_t) kRowCap;
+#endif
         struct BatchStage { uint16_t *wgu, *wdn, *x16, *h16; float *gu, *y; };
         static BatchStage g_bs[16] = {};
         const auto batch_stage = [&]() -> BatchStage& {
@@ -4726,22 +4914,51 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             if (b.wgu == nullptr) {
                 const size_t gu_elems = (size_t) 2 * nff * E, dn_elems = (size_t) E * nff;
                 const size_t nb = (size_t) bn_alloc;
-                // the merged call stages the activations and both products per expert as well:
-                // x16 [nb][kRowCap][E], h16 [nb][kRowCap][nff], gu [nb][kRowCap][2 nff], y [nb][kRowCap][E]
-                const struct { void** p; size_t bytes; } req[] = {
-                    {(void**) &b.wgu, nb * gu_elems * sizeof(uint16_t)},
-                    {(void**) &b.wdn, nb * dn_elems * sizeof(uint16_t)},
-                    {(void**) &b.x16, nb * (size_t) kRowCap * (size_t) E * sizeof(uint16_t)},
-                    {(void**) &b.h16, nb * (size_t) kRowCap * (size_t) nff * sizeof(uint16_t)},
-                    {(void**) &b.gu, nb * (size_t) kRowCap * (size_t) (2 * nff) * sizeof(float)},
-                    {(void**) &b.y, nb * (size_t) kRowCap * (size_t) E * sizeof(float)},
-                };
-                for (const auto& r : req) {
-                    if (cudaMalloc(r.p, r.bytes) != cudaSuccess) {
-                        std::fprintf(stderr, "glm prefill: batch staging failed (%zu bytes)\n", r.bytes);
-                        cudaGetLastError();
-                        b.wgu = nullptr;   // (the single-expert product runs instead)
-                        break;
+                if (compact_stage) {
+                    // Compact aliased staging (saves ~1.6 GB/GPU when kRowCap=2048):
+                    // wdn aliases wgu (dequantized after gemm_gu), h16 aliases x16 (after gemm_gu),
+                    // y aliases gu (after swiglu_rows_batch). Total ~544 MB instead of 2176 MB.
+                    const size_t out_w = (size_t) std::max<int64_t>(2 * nff, E);
+                    const struct { void** p; size_t bytes; } req[] = {
+                        {(void**) &b.wgu, nb * gu_elems * sizeof(uint16_t)},
+                        {(void**) &b.x16, max_stage_rows * (size_t) E * sizeof(uint16_t)},
+                        {(void**) &b.gu, max_stage_rows * out_w * sizeof(float)},
+                    };
+                    bool ok = true;
+                    for (const auto& r : req) {
+                        if (cudaMalloc(r.p, r.bytes) != cudaSuccess) {
+                            std::fprintf(stderr, "glm prefill: compact batch staging failed (%zu bytes)\n", r.bytes);
+                            cudaGetLastError();
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if (ok) {
+                        b.wdn = b.wgu;
+                        b.h16 = b.x16;
+                        b.y = b.gu;
+                    } else {
+                        if (b.wgu) cudaFree(b.wgu);
+                        if (b.x16) cudaFree(b.x16);
+                        if (b.gu) cudaFree(b.gu);
+                        b = {};
+                    }
+                } else {
+                    const struct { void** p; size_t bytes; } req[] = {
+                        {(void**) &b.wgu, nb * gu_elems * sizeof(uint16_t)},
+                        {(void**) &b.wdn, nb * dn_elems * sizeof(uint16_t)},
+                        {(void**) &b.x16, nb * (size_t) kRowCap * (size_t) E * sizeof(uint16_t)},
+                        {(void**) &b.h16, nb * (size_t) kRowCap * (size_t) nff * sizeof(uint16_t)},
+                        {(void**) &b.gu, nb * (size_t) kRowCap * (size_t) (2 * nff) * sizeof(float)},
+                        {(void**) &b.y, nb * (size_t) kRowCap * (size_t) E * sizeof(float)},
+                    };
+                    for (const auto& r : req) {
+                        if (cudaMalloc(r.p, r.bytes) != cudaSuccess) {
+                            std::fprintf(stderr, "glm prefill: batch staging failed (%zu bytes)\n", r.bytes);
+                            cudaGetLastError();
+                            b.wgu = nullptr;
+                            break;
+                        }
                     }
                 }
             }
@@ -4906,33 +5123,49 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 // and a 1.5 GB non-resident source (research/r33/w1_launch.mu): 1 expert a launch 279.2 GB/s,
                 // 16 a launch 320.2 GB/s.  Falls back to the per-expert loop for any type/size it does not
                 // cover, so the arithmetic and the licence (DEQ_CHECK) are unchanged.
-                bool batched_deq = false;
-                if (nb >= 2) {
-                    const void* gu_src[32];
-                    const void* dn_src[32];
-                    for (int k = 0; k < nb; ++k) {
-                        gu_src[k] = batch[(size_t) k].blob;
-                        dn_src[k] = batch[(size_t) k].blob + Ly.down_off;
-                    }
-                    // ASK FIRST for BOTH matrices: this pack's down matrix is IQ2_S on most layers but a
-                    // third type on some, and issuing gu batched and then falling back re-does gu as well.
-                    batched_deq = mmq::to_f16_multi_ok(Ly.gu_type, (int64_t) gu_elems, nb) &&
-                                  mmq::to_f16_multi_ok(Ly.d_type, (int64_t) dn_elems, nb) &&
-                                  mmq::to_f16_multi(Ly.gu_type, gu_src, b.wgu, (int64_t) gu_elems, nb, s) &&
-                                  mmq::to_f16_multi(Ly.d_type, dn_src, b.wdn, (int64_t) dn_elems, nb, s);
+                int max_rows_pre = 0;
+                bool contiguous_pre = true;
+                for (int k = 0; k < nb; ++k) {
+                    max_rows_pre = std::max(max_rows_pre, batch[(size_t) k].nrows);
+                    if (k > 0 && batch[(size_t) k].a != batch[(size_t) k - 1].a + batch[(size_t) k - 1].nrows)
+                        contiguous_pre = false;
                 }
-                if (!batched_deq) {
-                    for (int k = 0; k < nb; ++k) {
-                        mmq::to_f16(Ly.gu_type, batch[(size_t) k].blob, b.wgu + (size_t) k * gu_elems, (int64_t) gu_elems, s);
-                        mmq::to_f16(Ly.d_type, batch[(size_t) k].blob + Ly.down_off, b.wdn + (size_t) k * dn_elems,
-                                    (int64_t) dn_elems, s);
-                    }
+                const int first_a_pre = r0 + batch.front().a;
+                const int last_end_pre = r0 + batch.back().a + batch.back().nrows;
+                const bool fits_pre = w_hi == w_lo ? (last_end_pre - first_a_pre <= W)
+                                                   : (w_hi == first_a_pre && last_end_pre - wb <= W);
+                const bool can_merge_pre = batch_merged && (nb >= 2 || batch_nb1) && contiguous_pre && fits_pre &&
+                                           ((size_t) nb * (size_t) max_rows_pre <= max_stage_rows);
+                if (compact_stage && !can_merge_pre) {
+                    for (int k = 0; k < nb; ++k)
+                        run_blas_q_reuse(batch[(size_t) k].blob, batch[(size_t) k].a, batch[(size_t) k].nrows, r0, nullptr);
+                    rmark("res_perexp");
+                    batch.clear();
+                    return;
                 }
+                const auto deq_mat = [&](int mtype, const void* const* srcs, uint16_t* dst, size_t elems) {
+                    bool ok = false;
+                    if (nb >= 2 && mmq::to_f16_multi_ok(mtype, (int64_t) elems, nb))
+                        ok = mmq::to_f16_multi(mtype, srcs, dst, (int64_t) elems, nb, s);
+                    if (!ok) {
+                        for (int k = 0; k < nb; ++k)
+                            mmq::to_f16(mtype, srcs[k], dst + (size_t) k * elems, (int64_t) elems, s);
+                    }
+                };
+                const void* gu_src[32];
+                const void* dn_src[32];
+                for (int k = 0; k < nb; ++k) {
+                    gu_src[k] = batch[(size_t) k].blob;
+                    dn_src[k] = batch[(size_t) k].blob + Ly.down_off;
+                }
+                deq_mat(Ly.gu_type, gu_src, b.wgu, gu_elems);
+                if (!compact_stage) deq_mat(Ly.d_type, dn_src, b.wdn, dn_elems);
                 rmark("res_deq");
                 const auto per_expert = [&] {
                     for (int k = 0; k < nb; ++k) {
                         const BlasBulk blk{b.wgu + (size_t) k * gu_elems, b.wdn + (size_t) k * dn_elems};
-                        run_blas_q_reuse(batch[(size_t) k].blob, batch[(size_t) k].a, batch[(size_t) k].nrows, r0, &blk);
+                        run_blas_q_reuse(batch[(size_t) k].blob, batch[(size_t) k].a, batch[(size_t) k].nrows, r0,
+                                         compact_stage ? nullptr : &blk);
                     }
                     rmark("res_perexp");
                 };
@@ -5041,6 +5274,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                           (int) nff, b.h16 + (size_t) k * hstride, s);
                 }
                 rmark("res_h16");   // (R40: on the merged path this closes swiglu+F16 together; res_swiglu reads 0)
+                if (compact_stage) {
+                    deq_mat(Ly.d_type, dn_src, b.wdn, dn_elems);
+                    rmark("res_deq");
+                }
                 blas_ck(cublasGemmStridedBatchedEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, (int) E, max_rows, (int) nff, &one,
                                                    b.wdn, CUDA_R_16F, (int) nff, (long long) dn_elems, b.h16,
                                                    CUDA_R_16F, (int) nff, (long long) hstride, &zero, b.y, CUDA_R_32F,
@@ -5084,8 +5321,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     // A band holds one panel size, so the members before the flush are 14 one-panel experts or 7
                     // two-panel ones.  BEFORE the cap test: the target (14 < bn_alloc) is what should fire.
                     if (perm != nullptr && !batch.empty() && bpan + bp > band_pan) flush_batch();
-                    if (!batch.empty() &&
-                    (int) batch.size() >= cap) flush_batch();
+                    if (!batch.empty() && (int) batch.size() >= cap) flush_batch();
+                    if (compact_stage && !batch.empty()) {
+                        int nmx = rows;
+                        for (const BItem& it : batch) nmx = std::max(nmx, it.nrows);
+                        if ((size_t) (batch.size() + 1) * (size_t) nmx > max_stage_rows) flush_batch();
+                    }
                     if (tile_rows > 0 && !batch.empty()) {
                         int bmx = 0;
                         for (const BItem& it : batch) bmx = std::max(bmx, it.nrows);

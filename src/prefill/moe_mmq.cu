@@ -111,16 +111,15 @@ bool supported(int t) {
 }
 
 constexpr int kTypeIQ3S_EXP4 = 101;
-struct block_iq3s_exp4 {
-    half d;
-    uint16_t pad;
-    uint8_t scales[4];
-    uint8_t qs[128];
+struct __align__(16) row_exp4_soa {
+    uint8_t qs[2048];
+    uint8_t scales[64];
+    half d[16];
 };
-static_assert(sizeof(block_iq3s_exp4) == 136, "block_iq3s_exp4 must be 136 bytes");
+static_assert(sizeof(row_exp4_soa) == 2144, "row_exp4_soa must be 2144 bytes");
 
 size_t matrix_bytes(int t, int64_t rows, int64_t cols) {
-    if (t == kTypeIQ3S_EXP4) return (size_t) rows * (size_t) (cols / QK_K) * sizeof(block_iq3s_exp4);
+    if (t == kTypeIQ3S_EXP4) return (size_t) rows * (size_t) (cols / QK_K) * 134u;
     return (size_t) rows * (size_t) (cols / ggml_blck_size((ggml_type) t)) * ggml_type_size((ggml_type) t);
 }
 
@@ -786,8 +785,8 @@ template <int SBS> __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_ke
 template <int SBS> __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
 template <int SBS> __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
 void deq_check_wide(int t, const void* w, const uint16_t* got, int64_t n, cudaStream_t s);
-template <int SBS> __global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase = nullptr);
-__global__ void __launch_bounds__(512) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nb);
+template <int NW> __global__ void __launch_bounds__(NW * 32) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nrows, const uint8_t* __restrict__ gbase = nullptr);
+__global__ void __launch_bounds__(256) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nrows);
 #endif
 
 bool to_f16_multi_ok(int t, int64_t n, int count) {
@@ -816,10 +815,11 @@ bool to_f16_multi(int t, const void* const* w, uint16_t* dst, int64_t n, int cou
         srcs.p[k] = w[k];
     }
 #ifdef STRATA_USE_MUSA
-    if (t == kTypeIQ3S_EXP4 && ((uintptr_t) dst & 15u) == 0) {
-        const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
-        deq_exp4_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
-        ck(cudaGetLastError(), "to_f16 multi exp4");
+    if (t == kTypeIQ3S_EXP4 && (nsb & 15) == 0 && ((uintptr_t) dst & 15u) == 0) {
+        const int64_t nrows = nsb >> 4;
+        const dim3 grid((unsigned) ((nrows + 7) / 8), (unsigned) count);
+        deq_exp4_multi_ssrc_kernel<8><<<grid, 256, 0, s>>>(srcs, (half*) dst, nrows);
+        ck(cudaGetLastError(), "to_f16 multi exp4 soa");
         return true;
     }
     if (t == GGML_TYPE_IQ3_S && ((uintptr_t) dst & 15u) == 0) {
@@ -829,8 +829,8 @@ bool to_f16_multi(int t, const void* const* w, uint16_t* dst, int64_t n, int cou
         deq_check_wide(t, w[0], dst, n, s);
         return true;
     }
-    if (t == GGML_TYPE_IQ4_XS && ((uintptr_t) dst & 7u) == 0) {
-        const dim3 grid((unsigned) ((nsb + 127) / 128), (unsigned) count);
+    if (t == GGML_TYPE_IQ4_XS && ((uintptr_t) dst & 15u) == 0) {
+        const dim3 grid((unsigned) ((nsb + 31) / 32), (unsigned) count);
         deq_iq4xs_multi_ssrc_kernel<8><<<grid, 512, 0, s>>>(srcs, (half*) dst, nsb);
         ck(cudaGetLastError(), "to_f16 multi iq4xs");
         deq_check_wide(t, w[0], dst, n, s);
@@ -1139,7 +1139,7 @@ __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, 
     __syncthreads();
 
     half* out = dst + (size_t) k * (size_t) nsb * QK_K;
-    const int il = lane >> 3, ib = lane & 7;
+    const int ib = lane >> 2, il = lane & 3;
     for (int s = 0; s < SBS; ++s) {
         const int64_t sb = sb0 + s;
         if (sb >= nsb) break;
@@ -1165,48 +1165,33 @@ __global__ void __launch_bounds__(512) deq_iq3s_multi_ssrc_kernel(DeqSrcs srcs, 
 
 template <int SBS>
 __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
-    constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq4_xs);
-    constexpr size_t WORDS = BYTES / 16;
-    __shared__ __align__(16) uint8_t stg[16 * BYTES];
+    (void) SBS;
     __shared__ float s_kv[16];
     if (threadIdx.x < 16) s_kv[threadIdx.x] = (float) kvalues_iq4nl[threadIdx.x];
-
-    const int k = (int) blockIdx.y;
-    const int w = (int) (threadIdx.x >> 5);
-    const int lane = (int) (threadIdx.x & 31);
-    const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
-    const uint8_t* srun = gbase + (size_t) srcs.p[k] + (size_t) sb0 * sizeof(block_iq4_xs);
-    uint8_t* drun = stg + (size_t) w * BYTES;
-    if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
-        for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
-    } else if (sb0 < nsb) {
-        const size_t rem = (size_t) ((sb0 + SBS <= nsb) ? SBS : (nsb - sb0)) * sizeof(block_iq4_xs);
-        for (size_t i = (size_t) lane; i < rem; i += 32) drun[i] = srun[i];
-    }
     __syncthreads();
-
-    half* out = dst + (size_t) k * (size_t) nsb * QK_K;
-    const int il = lane >> 3, ib = lane & 7;
-    for (int s = 0; s < SBS; ++s) {
-        const int64_t sb = sb0 + s;
-        if (sb >= nsb) break;
-        const block_iq4_xs& x = *(const block_iq4_xs*) (drun + (size_t) s * sizeof(block_iq4_xs));
-        half* yy = out + sb * QK_K + 32 * ib + 4 * il;
-        const uint32_t ww = *(const uint32_t*) (x.qs + 16 * ib + 4 * il);
-        const float d = __half2float(x.d) *
-                        (float) ((((x.scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xf) | (((x.scales_h >> (2 * ib)) & 3) << 4)) - 32);
-        uint2 a, b;
-        uint16_t* pa = (uint16_t*) &a;
-        uint16_t* pb = (uint16_t*) &b;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t bj = (ww >> (8 * j)) & 0xFFu;
-            pa[j] = __half_as_ushort(__float2half(d * s_kv[bj & 0xfu]));
-            pb[j] = __half_as_ushort(__float2half(d * s_kv[bj >> 4]));
-        }
-        *(uint2*) (yy + 0) = a;
-        *(uint2*) (yy + 16) = b;
-    }
+    const int k = (int) blockIdx.y;
+    const int tid = (int) threadIdx.x;
+    const int64_t sb = (int64_t) blockIdx.x * 32 + (tid >> 4);
+    if (sb >= nsb) return;
+    const int t16 = tid & 15;
+    const int ib = t16 >> 1, hi_p = t16 & 1;
+    const block_iq4_xs* x = (const block_iq4_xs*) (gbase + (size_t) srcs.p[k]) + sb;
+    const float d = __half2float(x->d) *
+                    (float) ((((x->scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xf) | (((x->scales_h >> (2 * ib)) & 3) << 4)) - 32);
+    const uint2 ww = ((const uint2*) (x->qs + 16 * ib))[hi_p];
+    half2 lo[4], hi[4];
+    const uint32_t w0 = ww.x, w1 = ww.y;
+    lo[0] = __floats2half2_rn(d * s_kv[(w0 >> 0) & 15],  d * s_kv[(w0 >> 8) & 15]);
+    lo[1] = __floats2half2_rn(d * s_kv[(w0 >> 16) & 15], d * s_kv[(w0 >> 24) & 15]);
+    lo[2] = __floats2half2_rn(d * s_kv[(w1 >> 0) & 15],  d * s_kv[(w1 >> 8) & 15]);
+    lo[3] = __floats2half2_rn(d * s_kv[(w1 >> 16) & 15], d * s_kv[(w1 >> 24) & 15]);
+    hi[0] = __floats2half2_rn(d * s_kv[(w0 >> 4) & 15],  d * s_kv[(w0 >> 12) & 15]);
+    hi[1] = __floats2half2_rn(d * s_kv[(w0 >> 20) & 15], d * s_kv[(w0 >> 28) & 15]);
+    hi[2] = __floats2half2_rn(d * s_kv[(w1 >> 4) & 15],  d * s_kv[(w1 >> 12) & 15]);
+    hi[3] = __floats2half2_rn(d * s_kv[(w1 >> 20) & 15], d * s_kv[(w1 >> 28) & 15]);
+    half* yy = dst + ((size_t) k * (size_t) nsb + (size_t) sb) * QK_K + 32 * ib + 8 * hi_p;
+    *(uint4*) (yy + 0) = *(const uint4*) lo;
+    *(uint4*) (yy + 16) = *(const uint4*) hi;
 }
 
 template <int SBS>
@@ -1264,60 +1249,61 @@ __global__ void __launch_bounds__(512) deq_q5k_multi_ssrc_kernel(DeqSrcs srcs, h
     }
 }
 
-__global__ void __launch_bounds__(512) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nb) {
-    const int64_t sb = (int64_t) blockIdx.x * 16 + (threadIdx.x >> 5);
-    if (sb >= nb) return;
-    const int lane = threadIdx.x & 31;
-    const int ib = lane & 7, il = lane >> 3;
-    const block_iq3s_exp4& x = ((const block_iq3s_exp4*) vx)[sb];
-    const float d = __half2float(x.d) * (float) (1 + 2 * ((x.scales[ib >> 1] >> (4 * (ib & 1))) & 0xf));
-    const uint32_t ww = ((const uint32_t*) (x.qs + 16 * ib))[il];
-    uint4 v;
-    uint16_t* p = (uint16_t*) &v;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const uint32_t bj = (ww >> (8 * j)) & 0xFFu;
-        p[j + 0] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj & 0xFu) - 15)));
-        p[j + 4] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj >> 4) - 15)));
+__global__ void __launch_bounds__(256) deq_exp4_fast_kernel(const void* vx, half* y, int64_t nrows) {
+    constexpr size_t RBYTES = sizeof(row_exp4_soa);
+    constexpr size_t RWORDS = RBYTES / 16;
+    __shared__ __align__(16) uint8_t stg[8 * RBYTES];
+    const int w = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int64_t row = (int64_t) blockIdx.x * 8 + w;
+    if (row >= nrows) return;
+    const uint4* src4 = (const uint4*) ((const uint8_t*) vx + (size_t) row * RBYTES);
+    uint4* dst4 = (uint4*) (stg + (size_t) w * RBYTES);
+    for (size_t i = (size_t) lane; i < RWORDS; i += 32) dst4[i] = src4[i];
+    __syncwarp();
+    const row_exp4_soa* r = (const row_exp4_soa*) (stg + (size_t) w * RBYTES);
+    half* out_row = y + (size_t) row * 4096;
+    const int ib = lane >> 2, il = lane & 3;
+    for (int kbx = 0; kbx < 16; ++kbx) {
+        const int sc_idx = (kbx << 3) + ib;
+        const float d = __half2float(r->d[kbx]) * (float) (1 + 2 * ((r->scales[sc_idx >> 1] >> (4 * (sc_idx & 1))) & 0xf));
+        const uint32_t ww = ((const uint32_t*) (r->qs + kbx * 128 + ib * 16))[il];
+        const uint32_t b0 = ww & 0xFFu, b1 = (ww >> 8) & 0xFFu, b2 = (ww >> 16) & 0xFFu, b3 = (ww >> 24) & 0xFFu;
+        half2 h[4];
+        h[0] = __floats2half2_rn(d * (float) (2 * (int) (b0 & 0xFu) - 15), d * (float) (2 * (int) (b1 & 0xFu) - 15));
+        h[1] = __floats2half2_rn(d * (float) (2 * (int) (b2 & 0xFu) - 15), d * (float) (2 * (int) (b3 & 0xFu) - 15));
+        h[2] = __floats2half2_rn(d * (float) (2 * (int) (b0 >> 4) - 15),   d * (float) (2 * (int) (b1 >> 4) - 15));
+        h[3] = __floats2half2_rn(d * (float) (2 * (int) (b2 >> 4) - 15),   d * (float) (2 * (int) (b3 >> 4) - 15));
+        *(uint4*) (out_row + kbx * 256 + 8 * lane) = *(const uint4*) h;
     }
-    *(uint4*) (y + sb * QK_K + 32 * ib + 8 * il) = v;
 }
 
-template <int SBS>
-__global__ void __launch_bounds__(512) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nsb, const uint8_t* __restrict__ gbase) {
-    constexpr size_t BYTES = (size_t) SBS * sizeof(block_iq3s_exp4);
-    constexpr size_t WORDS = BYTES / 16;
-    __shared__ __align__(16) uint8_t stg[16 * BYTES];
+template <int NW>
+__global__ void __launch_bounds__(NW * 32) deq_exp4_multi_ssrc_kernel(DeqSrcs srcs, half* dst, int64_t nrows, const uint8_t* __restrict__ gbase) {
+    constexpr size_t RBYTES = sizeof(row_exp4_soa);
+    constexpr size_t RWORDS = RBYTES / 16;
+    __shared__ __align__(16) uint8_t stg[NW * RBYTES];
     const int k = (int) blockIdx.y;
-    const int w = (int) (threadIdx.x >> 5);
-    const int lane = (int) (threadIdx.x & 31);
-    const int64_t sb0 = (int64_t) blockIdx.x * (16 * SBS) + (int64_t) w * SBS;
-    const uint8_t* srun = gbase + (size_t) srcs.p[k] + (size_t) sb0 * sizeof(block_iq3s_exp4);
-    uint8_t* drun = stg + (size_t) w * BYTES;
-    if (sb0 + SBS <= nsb && ((uintptr_t) srun & 15u) == 0) {
-        for (size_t i = (size_t) lane; i < WORDS; i += 32) ((uint4*) drun)[i] = ((const uint4*) srun)[i];
-    } else if (sb0 < nsb) {
-        const size_t rem = (size_t) ((sb0 + SBS <= nsb) ? SBS : (nsb - sb0)) * sizeof(block_iq3s_exp4);
-        for (size_t i = (size_t) lane; i < rem; i += 32) drun[i] = srun[i];
-    }
-    __syncthreads();
-    half* out = dst + (size_t) k * (size_t) nsb * QK_K;
-    const int ib = lane & 7, il = lane >> 3;
-    for (int s = 0; s < SBS; ++s) {
-        const int64_t sb = sb0 + s;
-        if (sb >= nsb) break;
-        const block_iq3s_exp4& x = *(const block_iq3s_exp4*) (drun + (size_t) s * sizeof(block_iq3s_exp4));
-        const float d = __half2float(x.d) * (float) (1 + 2 * ((x.scales[ib >> 1] >> (4 * (ib & 1))) & 0xf));
-        const uint32_t ww = ((const uint32_t*) (x.qs + 16 * ib))[il];
-        uint4 v;
-        uint16_t* p = (uint16_t*) &v;
-#pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const uint32_t bj = (ww >> (8 * j)) & 0xFFu;
-            p[j + 0] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj & 0xFu) - 15)));
-            p[j + 4] = __half_as_ushort(__float2half(d * (float) (2 * (int) (bj >> 4) - 15)));
-        }
-        *(uint4*) (out + sb * QK_K + 32 * ib + 8 * il) = v;
+    const int w = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int64_t row = (int64_t) blockIdx.x * NW + w;
+    if (row >= nrows) return;
+    const uint4* src4 = (const uint4*) (gbase + (size_t) srcs.p[k] + (size_t) row * RBYTES);
+    uint4* dst4 = (uint4*) (stg + (size_t) w * RBYTES);
+    for (size_t i = (size_t) lane; i < RWORDS; i += 32) dst4[i] = src4[i];
+    __syncwarp();
+    const row_exp4_soa* r = (const row_exp4_soa*) (stg + (size_t) w * RBYTES);
+    half* out_row = dst + ((size_t) k * (size_t) nrows + (size_t) row) * 4096;
+    const int ib = lane >> 2, il = lane & 3;
+    for (int kbx = 0; kbx < 16; ++kbx) {
+        const int sc_idx = (kbx << 3) + ib;
+        const float d = __half2float(r->d[kbx]) * (float) (1 + 2 * ((r->scales[sc_idx >> 1] >> (4 * (sc_idx & 1))) & 0xf));
+        const uint32_t ww = ((const uint32_t*) (r->qs + kbx * 128 + ib * 16))[il];
+        const uint32_t b0 = ww & 0xFFu, b1 = (ww >> 8) & 0xFFu, b2 = (ww >> 16) & 0xFFu, b3 = (ww >> 24) & 0xFFu;
+        half2 h[4];
+        h[0] = __floats2half2_rn(d * (float) (2 * (int) (b0 & 0xFu) - 15), d * (float) (2 * (int) (b1 & 0xFu) - 15));
+        h[1] = __floats2half2_rn(d * (float) (2 * (int) (b2 & 0xFu) - 15), d * (float) (2 * (int) (b3 & 0xFu) - 15));
+        h[2] = __floats2half2_rn(d * (float) (2 * (int) (b0 >> 4) - 15),   d * (float) (2 * (int) (b1 >> 4) - 15));
+        h[3] = __floats2half2_rn(d * (float) (2 * (int) (b2 >> 4) - 15),   d * (float) (2 * (int) (b3 >> 4) - 15));
+        *(uint4*) (out_row + kbx * 256 + 8 * lane) = *(const uint4*) h;
     }
 }
 #endif
@@ -1366,11 +1352,11 @@ bool to_f16(int t, const void* w, uint16_t* dst, int64_t n, void* stream) {
     // chunk-cost: IQ3_S through the wide-CTA body (MAYA_GLM_DEQ_FAST, default off).  The 16-byte store needs
     // dst 16-byte aligned and whole superblocks; anything else falls through to ggml's kernel unchanged.
 #ifdef STRATA_USE_MUSA
-    if (t == kTypeIQ3S_EXP4 && n > 0 && n % QK_K == 0 && ((uintptr_t) dst & 15u) == 0) {
-        const int64_t nb = n / QK_K;
-        deq_exp4_fast_kernel<<<(unsigned) ((nb + 15) / 16), 512, 0, (cudaStream_t) stream>>>((const void*) w,
-                                                                                             (half*) dst, nb);
-        ck(cudaGetLastError(), "to_f16 exp4 fast");
+    if (t == kTypeIQ3S_EXP4 && n > 0 && (n % 4096) == 0 && ((uintptr_t) dst & 15u) == 0) {
+        const int64_t nrows = n / 4096;
+        deq_exp4_fast_kernel<<<(unsigned) ((nrows + 7) / 8), 256, 0, (cudaStream_t) stream>>>((const void*) w,
+                                                                                              (half*) dst, nrows);
+        ck(cudaGetLastError(), "to_f16 exp4 soa fast");
         return true;
     }
 #endif
