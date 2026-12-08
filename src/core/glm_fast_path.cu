@@ -7857,6 +7857,13 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
     gf::mtp_in(F->emb, carry != nullptr ? carry : mtp_carry_row(p, F->head_x_at(p), s), Ly.enorm, Ly.hnorm, g.norm_eps,
                E, F->mtp_catq, s);   // glm-dsa B15.3 (Flash: head_x)
     gf::MvJob eh = {Ly.eh.q, F->mtp_catq, nullptr, F->mtp_h, nullptr, 1.0f, Ly.eh.type, 2 * E, E};
+#ifdef STRATA_USE_MUSA
+    static const bool mv_q6_smem_eh = [] {
+        const char* ev = std::getenv("MAYA_GLM_MV_Q6_SMEM");
+        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+    }();
+    if (!(mv_q6_smem_eh && Ly.eh.type == gf::kTypeQ6_U8 && gf::mv_q6u8_bf16_musa(&eh, 1, nullptr, s)))
+#endif
     if (!glmdsa::mv(F->dsa.get(), &eh, 1, s)) {   // glm-dsa B2.4: a BF16/F32 eh_proj reads the dequantized input
         err = "glm mtp: eh_proj";
         return false;
@@ -7901,6 +7908,13 @@ bool Glm5Model::fast_mtp(int64_t p, int32_t next_tok, std::string& err, int step
         n_rows = F->mtp_dv + F->mtp_dx;
         n_jobs = F->mtp_dx > 0 ? 2 : 1;
     }
+#ifdef STRATA_USE_MUSA
+    static const bool mv_q6_smem_mh = [] {
+        const char* ev = std::getenv("MAYA_GLM_MV_Q6_SMEM");
+        return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+    }();
+    if (!(mv_q6_smem_mh && gf::mv_q6u8_bf16_musa(o, n_jobs, nullptr, s)))
+#endif
     if (!gf::mv(o, n_jobs, s)) {
         err = "glm mtp: the head";
         return false;
@@ -8617,10 +8631,18 @@ bool Glm5Model::spec_tail_head(FastState* F, int64_t p, float** lg_out, int** tk
     }
     bool head_ok = false;
 #ifdef STRATA_USE_MUSA
-    if (merge && ow.type == gf::kTypeQ6_U8 && o.ncol == 2) {
-        bool done_h[1] = {false};
-        gf::mv_cols_musa(&o, 1, done_h, F->cs);
-        head_ok = done_h[0];
+    if (ow.type == gf::kTypeQ6_U8) {
+        if (merge && o.ncol == 2) {
+            bool done_h[1] = {false};
+            gf::mv_cols_musa(&o, 1, done_h, F->cs);
+            head_ok = done_h[0];
+        } else if (!merge && o.ncol == 1) {
+            static const bool mv_q6_smem_hd = [] {
+                const char* ev = std::getenv("MAYA_GLM_MV_Q6_SMEM");
+                return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
+            }();
+            if (mv_q6_smem_hd) head_ok = gf::mv_q6u8_bf16_musa(&o, 1, nullptr, F->cs);
+        }
     }
 #endif
     if (!head_ok && !gf::mv(&o, 1, F->cs)) {

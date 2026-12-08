@@ -2666,10 +2666,82 @@ kda_rec_l16_r4_musa_kernel(const float* __restrict__ qn, const float* __restrict
     }
 }
 
+#ifdef STRATA_USE_MUSA
+// Zero-barrier float4 warp-only KDA prep & out: 1 warp (32 lanes x float4 = 128 elems) per (t, h),
+// 8 warps/block -> 1/8 the blocks, 0 __syncthreads(), coalesced uint2 half2 stores.
+__global__ void __launch_bounds__(256)
+kda_prep_fast_musa_kernel(float* __restrict__ q, float* __restrict__ k, float* __restrict__ g1,
+                          const float* __restrict__ dt_bias, const float* __restrict__ ssm_a,
+                          float lb, int n_head, int T) {
+    const int w = (int) blockIdx.x * 8 + ((int) threadIdx.x >> 5);
+    const int lane = (int) threadIdx.x & 31;
+    if (w >= T * n_head) return;
+    const int h = w % n_head;
+    const size_t base4 = (size_t) w * 32 + lane;
+    float4 qv = ((float4*) q)[base4];
+    float4 kv = ((float4*) k)[base4];
+    float4 gv = ((float4*) g1)[base4];
+    const float4 db = ((const float4*) dt_bias)[(size_t) h * 32 + lane];
+    const float sa = ssm_a[h];
+    float ssq = qv.x * qv.x + qv.y * qv.y + qv.z * qv.z + qv.w * qv.w;
+    float ssk = kv.x * kv.x + kv.y * kv.y + kv.z * kv.z + kv.w * kv.w;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        ssq += __shfl_xor_sync(0xffffffffu, ssq, o);
+        ssk += __shfl_xor_sync(0xffffffffu, ssk, o);
+    }
+    const float iq = rsqrtf(ssq + 1e-6f);
+    const float ik = rsqrtf(ssk + 1e-6f);
+    qv.x *= iq; qv.y *= iq; qv.z *= iq; qv.w *= iq;
+    kv.x *= ik; kv.y *= ik; kv.z *= ik; kv.w *= ik;
+    gv.x = __expf(lb * dsigmoid(-(gv.x + db.x) * sa));
+    gv.y = __expf(lb * dsigmoid(-(gv.y + db.y) * sa));
+    gv.z = __expf(lb * dsigmoid(-(gv.z + db.z) * sa));
+    gv.w = __expf(lb * dsigmoid(-(gv.w + db.w) * sa));
+    ((float4*) q)[base4] = qv;
+    ((float4*) k)[base4] = kv;
+    ((float4*) g1)[base4] = gv;
+}
+
+__global__ void __launch_bounds__(256)
+kda_out_fast_musa_kernel(const float* __restrict__ o_raw, const float* __restrict__ g2_raw,
+                         const float* __restrict__ norm_w, float eps, int n_head, int T,
+                         __half* __restrict__ out) {
+    const int w = (int) blockIdx.x * 8 + ((int) threadIdx.x >> 5);
+    const int lane = (int) threadIdx.x & 31;
+    if (w >= T * n_head) return;
+    const size_t base4 = (size_t) w * 32 + lane;
+    const float sc = rsqrtf(128.0f);
+    const float4 ov = ((const float4*) o_raw)[base4];
+    const float4 gv = ((const float4*) g2_raw)[base4];
+    const float4 nw = ((const float4*) norm_w)[lane];
+    const float o0 = ov.x * sc, o1 = ov.y * sc, o2 = ov.z * sc, o3 = ov.w * sc;
+    float ss = o0 * o0 + o1 * o1 + o2 * o2 + o3 * o3;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+    const float inv = rsqrtf(ss / 128.0f + eps);
+    const float y0 = o0 * inv * nw.x * dsigmoid(gv.x);
+    const float y1 = o1 * inv * nw.y * dsigmoid(gv.y);
+    const float y2 = o2 * inv * nw.z * dsigmoid(gv.z);
+    const float y3 = o3 * inv * nw.w * dsigmoid(gv.w);
+    uint2 h;
+    ((__half2*) &h.x)[0] = __floats2half2_rn(y0, y1);
+    ((__half2*) &h.y)[0] = __floats2half2_rn(y2, y3);
+    ((uint2*) out)[base4] = h;
+}
+#endif
+
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
                    float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split) {
     if (T <= 0) return;
+#ifdef STRATA_USE_MUSA
+    if ((((uintptr_t) q) & 15u) == 0 && (((uintptr_t) k) & 15u) == 0 &&
+        (((uintptr_t) g1_raw) & 15u) == 0 && (((uintptr_t) dt_bias) & 15u) == 0) {
+        kda_prep_fast_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
+            q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);
+    } else
+#endif
     kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
                                                                          n_head);
 #ifdef STRATA_USE_MUSA
@@ -2690,6 +2762,13 @@ void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
         kda_rec_split_kernel<16><<<dim3((unsigned) n_head, 8), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
     else
         kda_rec_split_kernel<32><<<dim3((unsigned) n_head, 4), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
+#ifdef STRATA_USE_MUSA
+    if ((((uintptr_t) v) & 15u) == 0 && (((uintptr_t) g2_raw) & 15u) == 0 &&
+        (((uintptr_t) norm_w) & 15u) == 0 && (((uintptr_t) out16) & 7u) == 0) {
+        kda_out_fast_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
+            v, g2_raw, norm_w, eps, n_head, T, (__half*) out16);
+    } else
+#endif
     kda_out_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(v, g2_raw, norm_w, eps, n_head, (__half*) out16);
     check("kda_rec_split");
 }

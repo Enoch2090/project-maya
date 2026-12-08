@@ -2136,7 +2136,7 @@ struct MusaFusedMvBatch {
     MusaFusedMvJob j[8];
 };
 
-__global__ void __launch_bounds__(512)
+__global__ void __launch_bounds__(256)
 mv_q6u8_bf16_musa_kernel(const MusaFusedMvBatch b) {
     if (b.skip != nullptr && *b.skip) return;
     const int bid = blockIdx.x;
@@ -2150,18 +2150,23 @@ mv_q6u8_bf16_musa_kernel(const MusaFusedMvBatch b) {
     const int local_bid = bid - (ji > 0 ? b.blk_end[ji - 1] : 0);
 
     if (J.type == kTypeQ6_U8) {
-        constexpr int KT_BLK = 8;
+        // WPB=8, KT_BLK=16, NR=2 (16 rows/block, 256 thr/block, 5.5 KB smem):
+        // K <= 4096 executes in a single tile with ONE __syncthreads().
+        constexpr int KT_BLK = 16;
         constexpr int KT_Q8 = KT_BLK * 8;
         constexpr int KT_G = KT_BLK * 16;
         __shared__ unsigned s_wu[KT_G][4];
         __shared__ int s_sw16[KT_G];
         __shared__ float s_xd[KT_Q8];
 
-        const int row = local_bid * 16 + warp;
+        const int r0 = (local_bid * 8 + warp) * 2;
+        const int r1 = (r0 + 1 < J.n_out) ? r0 + 1 : r0;
         const int nb = J.n_in >> 8;
-        float acc = 0.0f;
-        const block_q6_u8_musa* __restrict__ wrow =
-            (const block_q6_u8_musa*) J.w + (size_t) (row < J.n_out ? row : 0) * nb;
+        const block_q6_u8_musa* __restrict__ wr0 =
+            (const block_q6_u8_musa*) J.w + (size_t) (r0 < J.n_out ? r0 : 0) * nb;
+        const block_q6_u8_musa* __restrict__ wr1 =
+            (const block_q6_u8_musa*) J.w + (size_t) (r1 < J.n_out ? r1 : 0) * nb;
+        float a0 = 0.0f, a1 = 0.0f;
 
         for (int b0 = 0; b0 < nb; b0 += KT_BLK) {
             const int b_lim = min(KT_BLK, nb - b0);
@@ -2185,33 +2190,46 @@ mv_q6u8_bf16_musa_kernel(const MusaFusedMvBatch b) {
             }
             __syncthreads();
 
-            if (row < J.n_out) {
+            if (r0 < J.n_out) {
                 const int ng_tile = b_lim * 16;
                 for (int gg = lane; gg < ng_tile; gg += 32) {
                     const int bi = b0 + (gg >> 4);
                     const int g = gg & 15;
-                    const block_q6_u8_musa* blk = wrow + bi;
-                    const uint4 qw = *(const uint4*) (blk->qs + 16 * g);
-                    const unsigned sq = __dp4a(qw.x + qw.y + qw.z + qw.w, 0x01010101u, 0u);
-                    const int sq128 = (int) sq << 7;
-                    const float ds = __half2float(blk->d) * (float) blk->scales[g];
-                    const int q8_i = gg >> 1;
-                    unsigned dot = 0u;
-                    dot = __dp4a(qw.x, s_wu[gg][0], dot);
-                    dot = __dp4a(qw.y, s_wu[gg][1], dot);
-                    dot = __dp4a(qw.z, s_wu[gg][2], dot);
-                    dot = __dp4a(qw.w, s_wu[gg][3], dot);
-                    const int sumi = (int) dot - sq128 - s_sw16[gg];
-                    acc += ds * s_xd[q8_i] * (float) sumi;
+                    const unsigned u0 = s_wu[gg][0], u1 = s_wu[gg][1], u2 = s_wu[gg][2], u3 = s_wu[gg][3];
+                    const int sw = s_sw16[gg];
+                    const float xd = s_xd[gg >> 1];
+
+                    const block_q6_u8_musa* bp0 = wr0 + bi;
+                    const uint4 q0 = *(const uint4*) (bp0->qs + 16 * g);
+                    const unsigned sq0 = __dp4a(q0.x + q0.y + q0.z + q0.w, 0x01010101u, 0u);
+                    const float ds0 = __half2float(bp0->d) * (float) bp0->scales[g];
+                    unsigned d0 = 0u;
+                    d0 = __dp4a(q0.x, u0, d0);
+                    d0 = __dp4a(q0.y, u1, d0);
+                    d0 = __dp4a(q0.z, u2, d0);
+                    d0 = __dp4a(q0.w, u3, d0);
+                    a0 += ds0 * xd * (float) ((int) d0 - ((int) sq0 << 7) - sw);
+
+                    const block_q6_u8_musa* bp1 = wr1 + bi;
+                    const uint4 q1 = *(const uint4*) (bp1->qs + 16 * g);
+                    const unsigned sq1 = __dp4a(q1.x + q1.y + q1.z + q1.w, 0x01010101u, 0u);
+                    const float ds1 = __half2float(bp1->d) * (float) bp1->scales[g];
+                    unsigned d1 = 0u;
+                    d1 = __dp4a(q1.x, u0, d1);
+                    d1 = __dp4a(q1.y, u1, d1);
+                    d1 = __dp4a(q1.z, u2, d1);
+                    d1 = __dp4a(q1.w, u3, d1);
+                    a1 += ds1 * xd * (float) ((int) d1 - ((int) sq1 << 7) - sw);
                 }
             }
-            __syncthreads();
+            if (b0 + KT_BLK < nb) __syncthreads();
         }
-        if (row < J.n_out) {
-            const float sum = res_warp_sum(acc);
+        if (r0 < J.n_out) {
+            a0 = res_warp_sum(a0);
+            a1 = res_warp_sum(a1);
             if (lane == 0) {
-                const float bv = J.bias ? J.bias[row] : 0.0f;
-                J.y[row] = J.alpha * sum + bv;
+                J.y[r0] = J.alpha * a0 + (J.bias ? J.bias[r0] : 0.0f);
+                if (r0 + 1 < J.n_out) J.y[r0 + 1] = J.alpha * a1 + (J.bias ? J.bias[r0 + 1] : 0.0f);
             }
         }
         return;
@@ -2221,10 +2239,11 @@ mv_q6u8_bf16_musa_kernel(const MusaFusedMvBatch b) {
     const float4* __restrict__ x4 = (const float4*) J.xf;
     const int n8 = J.n_in >> 3;
     if (b.bf16_wide) {
-        __shared__ float sp[4][4];
+        // 2 rows/block (128 threads = 1 physical wave per row!)
+        __shared__ float sp[2][4];
         const int r_in_blk = tid >> 7;
         const int t_in_row = tid & 127;
-        const int row = local_bid * 4 + r_in_blk;
+        const int row = local_bid * 2 + r_in_blk;
         float s0 = 0.0f, s1 = 0.0f;
         if (row < J.n_out) {
             const uint4* __restrict__ w8 = (const uint4*) ((const uint16_t*) J.w + (size_t) row * J.n_in);
@@ -2243,27 +2262,35 @@ mv_q6u8_bf16_musa_kernel(const MusaFusedMvBatch b) {
         __syncthreads();
         if (t_in_row == 0 && row < J.n_out) {
             const float tot = sp[r_in_blk][0] + sp[r_in_blk][1] + sp[r_in_blk][2] + sp[r_in_blk][3];
-            const float bv = J.bias ? J.bias[row] : 0.0f;
-            J.y[row] = J.alpha * tot + bv;
+            J.y[row] = J.alpha * tot + (J.bias ? J.bias[row] : 0.0f);
         }
     } else {
-        const int row = local_bid * 16 + warp;
-        if (row >= J.n_out) return;
-        const uint4* __restrict__ w8 = (const uint4*) ((const uint16_t*) J.w + (size_t) row * J.n_in);
-        float s0 = 0.0f, s1 = 0.0f;
+        // 16 rows/block (2 rows/warp x 8 warps, reusing x4 loads across 2 rows!)
+        const int r0 = (local_bid * 8 + warp) * 2;
+        if (r0 >= J.n_out) return;
+        const int r1 = (r0 + 1 < J.n_out) ? r0 + 1 : r0;
+        const uint4* __restrict__ w0 = (const uint4*) ((const uint16_t*) J.w + (size_t) r0 * J.n_in);
+        const uint4* __restrict__ w1 = (const uint4*) ((const uint16_t*) J.w + (size_t) r1 * J.n_in);
+        float a0 = 0.0f, a1 = 0.0f;
         for (int i = lane; i < n8; i += 32) {
-            const uint4 v = w8[i];
             const float4 xa = x4[2 * i];
             const float4 xb = x4[2 * i + 1];
-            s0 += __uint_as_float(v.x << 16) * xa.x + __uint_as_float(v.x & 0xffff0000u) * xa.y
-                + __uint_as_float(v.y << 16) * xa.z + __uint_as_float(v.y & 0xffff0000u) * xa.w;
-            s1 += __uint_as_float(v.z << 16) * xb.x + __uint_as_float(v.z & 0xffff0000u) * xb.y
-                + __uint_as_float(v.w << 16) * xb.z + __uint_as_float(v.w & 0xffff0000u) * xb.w;
+            const uint4 v0 = w0[i];
+            const uint4 v1 = w1[i];
+            a0 += __uint_as_float(v0.x << 16) * xa.x + __uint_as_float(v0.x & 0xffff0000u) * xa.y
+                + __uint_as_float(v0.y << 16) * xa.z + __uint_as_float(v0.y & 0xffff0000u) * xa.w
+                + __uint_as_float(v0.z << 16) * xb.x + __uint_as_float(v0.z & 0xffff0000u) * xb.y
+                + __uint_as_float(v0.w << 16) * xb.z + __uint_as_float(v0.w & 0xffff0000u) * xb.w;
+            a1 += __uint_as_float(v1.x << 16) * xa.x + __uint_as_float(v1.x & 0xffff0000u) * xa.y
+                + __uint_as_float(v1.y << 16) * xa.z + __uint_as_float(v1.y & 0xffff0000u) * xa.w
+                + __uint_as_float(v1.z << 16) * xb.x + __uint_as_float(v1.z & 0xffff0000u) * xb.y
+                + __uint_as_float(v1.w << 16) * xb.z + __uint_as_float(v1.w & 0xffff0000u) * xb.w;
         }
-        const float sw = res_warp_sum(s0 + s1);
+        a0 = res_warp_sum(a0);
+        a1 = res_warp_sum(a1);
         if (lane == 0) {
-            const float bv = J.bias ? J.bias[row] : 0.0f;
-            J.y[row] = J.alpha * sw + bv;
+            J.y[r0] = J.alpha * a0 + (J.bias ? J.bias[r0] : 0.0f);
+            if (r0 + 1 < J.n_out) J.y[r0 + 1] = J.alpha * a1 + (J.bias ? J.bias[r0 + 1] : 0.0f);
         }
     }
 }
@@ -2349,11 +2376,11 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
     for (int i = 0; i < n; ++i) {
         const MvJob& J = jobs[i];
         b.j[i] = {J.w, J.xq, J.xf, J.y, J.bias, J.alpha, J.type, J.n_in, J.n_out};
-        const int rpb = (J.type == kTypeQ6_U8) ? 16 : (b.bf16_wide ? 4 : 16);
+        const int rpb = (J.type == kTypeQ6_U8) ? 16 : (b.bf16_wide ? 2 : 16);
         blks += (J.n_out + rpb - 1) / rpb;
         b.blk_end[i] = blks;
     }
-    mv_q6u8_bf16_musa_kernel<<<blks, 512, 0, s>>>(b);
+    mv_q6u8_bf16_musa_kernel<<<blks, 256, 0, s>>>(b);
     return cudaGetLastError() == cudaSuccess;
 #else
     (void) jobs; (void) n; (void) skip; (void) s;

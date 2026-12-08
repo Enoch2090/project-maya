@@ -383,6 +383,66 @@ __device__ __forceinline__ float pf_warp_sum(float v) {
     for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
     return v;
 }
+// Direct FP32-accumulate BF16 GEMM for mHC mix (M=24, K=4*E=16384, N=T):
+// 4 tokens/block, 256 threads (8 warps x 3 rows = 24 rows), 16B uint4 weight + 16B float4 R loads.
+// 2.57x faster than mublasSgemm(24, 5504, 16384) on MTT S4000, zero bf16_to_f32 pass.
+__global__ void __launch_bounds__(256)
+pf_hc_mix_4tok_kernel(const uint16_t* __restrict__ W, const float* __restrict__ R,
+                      float* __restrict__ mix, int T, int K) {
+    const int t0 = (int) blockIdx.x * 4;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    __shared__ float sR[4][256];
+    float acc[3][4];
+#pragma unroll
+    for (int r = 0; r < 3; ++r)
+#pragma unroll
+        for (int tk = 0; tk < 4; ++tk) acc[r][tk] = 0.0f;
+
+    const int nt = min(4, T - t0);
+    for (int k0 = 0; k0 < K; k0 += 256) {
+        const int tk_ld = tid >> 6;
+        const int c4 = tid & 63;
+        if (tk_ld < nt) {
+            ((float4*) sR[tk_ld])[c4] = ((const float4*) (R + (size_t) (t0 + tk_ld) * K + k0))[c4];
+        }
+        __syncthreads();
+        const int k_off = lane * 8;
+        const float4 x0[4] = {
+            *(const float4*) (sR[0] + k_off), *(const float4*) (sR[1] + k_off),
+            *(const float4*) (sR[2] + k_off), *(const float4*) (sR[3] + k_off)
+        };
+        const float4 x1[4] = {
+            *(const float4*) (sR[0] + k_off + 4), *(const float4*) (sR[1] + k_off + 4),
+            *(const float4*) (sR[2] + k_off + 4), *(const float4*) (sR[3] + k_off + 4)
+        };
+#pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            const int m = warp + 8 * r;
+            const uint4 w = *(const uint4*) (W + (size_t) m * K + k0 + k_off);
+            const float w0 = __uint_as_float(w.x << 16), w1 = __uint_as_float(w.x & 0xffff0000u);
+            const float w2 = __uint_as_float(w.y << 16), w3 = __uint_as_float(w.y & 0xffff0000u);
+            const float w4 = __uint_as_float(w.z << 16), w5 = __uint_as_float(w.z & 0xffff0000u);
+            const float w6 = __uint_as_float(w.w << 16), w7 = __uint_as_float(w.w & 0xffff0000u);
+#pragma unroll
+            for (int tk = 0; tk < 4; ++tk) {
+                acc[r][tk] += w0 * x0[tk].x + w1 * x0[tk].y + w2 * x0[tk].z + w3 * x0[tk].w
+                            + w4 * x1[tk].x + w5 * x1[tk].y + w6 * x1[tk].z + w7 * x1[tk].w;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < 3; ++r) {
+        const int m = warp + 8 * r;
+#pragma unroll
+        for (int tk = 0; tk < 4; ++tk) {
+            const float sv = pf_warp_sum(acc[r][tk]);
+            if (lane == 0 && tk < nt) mix[(size_t) (t0 + tk) * 24 + m] = sv;
+        }
+    }
+}
+
 // Transpose [bn, 64, 512] F32 -> [bn, 512, 64] F16 (16x16 smem tile) for QK NN GEMM (M=64, N=ns, K=512).
 __global__ void __launch_bounds__(256)
 pf_q_to_f16_t(const float* __restrict__ src, __half* __restrict__ dst, int bn) {
@@ -2820,6 +2880,15 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         if (block_out != nullptr) ablate(const_cast<float*>(block_out), (int) T, s);
         if (!g.mhc()) { glmpf::res_read(pio, block_out, norm, err); return; }   // glm-dsa B9.1: plain residual
         gb::hc_update(block_out, S->R, S->post, S->comb, S->ss, T, E, s);
+#ifdef STRATA_USE_MUSA
+        static const bool pf_hc_mix_fast = [] {
+            const char* v = getenv("MAYA_GLM_PF_HC_MIX");
+            return v == nullptr || v[0] == 0 || std::atoi(v) != 0;
+        }();
+        if (pf_hc_mix_fast && ((4 * E) & 255) == 0 && (((uintptr_t) fn) & 15u) == 0 && (((uintptr_t) S->R) & 15u) == 0) {
+            pf_hc_mix_4tok_kernel<<<(unsigned) ((T + 3) / 4), 256, 0, s>>>(fn, S->R, S->mix, (int) T, (int) (4 * E));
+        } else
+#endif
         sgemm_bf16(fn, 24, 4 * E, S->R, 4 * E, S->mix, 24, T, 1.0f);
         gb::HcFinishArgs h;
         h.mix = S->mix;
@@ -3544,8 +3613,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 const float prescale = 1.0f / std::sqrt((float) (g.idx_key * g.idx_heads));
                 hgemm_q(Ly.q_a, g.q_lora, E, x16, E, B.qr_raw, g.q_lora, tn, 0.0f);
                 hgemm_q(Ly.kv_a, g.kv_lora, E, x16, E, B.kv_raw, g.kv_lora, tn, 0.0f);
+#ifdef STRATA_USE_MUSA
+                if (env_opt_in("MAYA_GLM_PF_BF16_TC")) {
+                    WSlot wk{}; wk.q = Ly.idx_k; wk.type = gf::kTypeBF16;
+                    WSlot wg{}; wg.q = Ly.idx_gate; wg.type = gf::kTypeBF16;
+                    hgemm_q(wk, g.idx_key, E, x16, E, B.ik_raw, g.idx_key, tn, 0.0f);
+                    hgemm_q(wg, g.idx_key, E, x16, E, B.ig_raw, g.idx_key, tn, 0.0f);
+                } else
+#endif
+                {
                 sgemm_bf16(Ly.idx_k, g.idx_key, E, xs, E, B.ik_raw, g.idx_key, tn, 1.0f);
                 sgemm_bf16(Ly.idx_gate, g.idx_key, E, xs, E, B.ig_raw, g.idx_key, tn, 1.0f);
+                }
                 sgemm_bf16(Ly.idx_proj, g.idx_heads, E, xs, E, B.iw, g.idx_heads, tn, prescale);
                 gb::DsaPrepArgs d;
                 d.qr_raw = B.qr_raw;
