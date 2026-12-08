@@ -235,6 +235,21 @@ struct BatchRows {
     __device__ int rows(int e) const { return hb[e + 1] - hb[e]; }
 };
 // the swiglu over the batch's exact rows, reading/writing the expert-strided staging (stride 2 nff in, nff out)
+__global__ void rows_f16_batch_vec4(const float* __restrict__ x, const int* __restrict__ row_tok_base,
+                                    uint16_t* __restrict__ out, BatchRows b, int E_) {
+    const int e = (int) (blockIdx.y / (unsigned) b.maxr), r = (int) (blockIdx.y % (unsigned) b.maxr);
+    if (e >= b.nb || r >= b.rows(e)) return;
+    const int tok = row_tok_base[b.start(e) + r];
+    const float4* src = (const float4*) (x + (size_t) tok * (size_t) E_);
+    uint2* dst = (uint2*) (out + ((size_t) e * (size_t) b.maxr + (size_t) r) * (size_t) E_);
+    const int n4 = E_ >> 2;
+    for (int c = (int) (blockIdx.x * blockDim.x + threadIdx.x); c < n4; c += (int) (gridDim.x * blockDim.x)) {
+        const float4 v = src[c];
+        const __half2 h0 = __floats2half2_rn(v.x, v.y);
+        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        dst[c] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+    }
+}
 __global__ void swiglu_rows_batch(const float* __restrict__ gu, uint16_t* __restrict__ h16, BatchRows b, int nff,
                                   float cap) {
     const int e = (int) (blockIdx.y / (unsigned) b.maxr), r = (int) (blockIdx.y % (unsigned) b.maxr);
@@ -242,8 +257,27 @@ __global__ void swiglu_rows_batch(const float* __restrict__ gu, uint16_t* __rest
     const size_t row = (size_t) e * (size_t) b.maxr + (size_t) r;
     const float* g = gu + row * (size_t) (2 * nff);
     uint16_t* o = h16 + row * (size_t) nff;
+#ifdef STRATA_USE_MUSA
+    if ((nff & 3) == 0) {
+        const float4* g4 = (const float4*) g;
+        const float4* u4 = (const float4*) (g + nff);
+        uint2* o2 = (uint2*) o;
+        const int n4 = nff >> 2;
+        for (int j = (int) (blockIdx.x * blockDim.x + threadIdx.x); j < n4; j += (int) (gridDim.x * blockDim.x)) {
+            const float4 gv = g4[j];
+            const float4 uv = u4[j];
+            const float gx = fminf(gv.x, cap), ux = fminf(fmaxf(uv.x, -cap), cap);
+            const float gy = fminf(gv.y, cap), uy = fminf(fmaxf(uv.y, -cap), cap);
+            const float gz = fminf(gv.z, cap), uz = fminf(fmaxf(uv.z, -cap), cap);
+            const float gw = fminf(gv.w, cap), uw = fminf(fmaxf(uv.w, -cap), cap);
+            const __half2 h0 = __floats2half2_rn((gx / (1.0f + __expf(-gx))) * ux, (gy / (1.0f + __expf(-gy))) * uy);
+            const __half2 h1 = __floats2half2_rn((gz / (1.0f + __expf(-gz))) * uz, (gw / (1.0f + __expf(-gw))) * uw);
+            o2[j] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+        }
+        return;
+    }
+#endif
     for (int j = blockIdx.x * blockDim.x + threadIdx.x; j < nff; j += gridDim.x * blockDim.x) {
-        // (exactly glm_batch.cu:2160's swiglu_rows_kernel: clamp g and u individually, then multiply)
         const float gv = fminf(g[j], cap);
         const float uv = fminf(fmaxf(g[nff + j], -cap), cap);
         o[j] = __half_as_ushort(__float2half_rn((gv / (1.0f + expf(-gv))) * uv));
@@ -256,6 +290,16 @@ __global__ void copyout_batch(const float* __restrict__ y, float* __restrict__ o
     if (e >= b.nb || r >= b.rows(e)) return;
     const float* src = y + ((size_t) e * (size_t) b.maxr + (size_t) r) * (size_t) E_;
     float* dst = outp + (size_t) (dst_base + b.start(e) + r) * (size_t) E_;
+#ifdef STRATA_USE_MUSA
+    if ((E_ & 3) == 0) {
+        const float4* s4 = (const float4*) src;
+        float4* d4 = (float4*) dst;
+        const int n4 = E_ >> 2;
+        for (int c = (int) (blockIdx.x * blockDim.x + threadIdx.x); c < n4; c += (int) (gridDim.x * blockDim.x))
+            d4[c] = s4[c];
+        return;
+    }
+#endif
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < E_; c += gridDim.x * blockDim.x) dst[c] = src[c];
 }
 // MAYA_GLM_ROWS_F16=0: the EXL3 kernels' own rows_f16 (the MUSA build's stub, which writes nothing) - the A/B
@@ -4955,6 +4999,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 // (the gather keeps the per-expert form: research/r40/exact.mu verified the swiglu and the copyout
                 // bit-identical to their per-expert originals but could not settle the gather's own reference, so
                 // only the two verified kernels are merged.  It is 2 launches a batch either way.)
+#ifdef STRATA_USE_MUSA
+                if (one_d_a_batch && !rows_f16_stub() && (E & 3) == 0) {
+                    rows_f16_batch_vec4<<<dim3((unsigned) (((E >> 2) + 255) / 256),
+                                               (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
+                        S->x, M.row_tok + r0 + batch[0].a, b.x16, brows, (int) E);
+                } else
+#endif
                 for (int k = 0; k < nb; ++k)
                     rows_f16_portable(S->x, (int) E, M.row_tok + r0 + batch[(size_t) k].a, batch[(size_t) k].nrows,
                                       (int) E, b.x16 + (size_t) k * xstride, s);
@@ -4970,9 +5021,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     // R40: the swiglu AND the F32->F16 of its result in one launch over the batch's exact rows
                     // (the per-expert form was two launches an expert; here it is one a batch, and the FP16
                     // h16 is written directly instead of the F32 written and re-read)
-                    swiglu_rows_batch<<<dim3((unsigned) ((nff + 255) / 256),
-                                             (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
-                        b.gu, b.h16, brows, (int) nff, g.swiglu_exp);
+                    {
+#ifdef STRATA_USE_MUSA
+                        const unsigned gx = (nff & 3) == 0 ? (unsigned) (((nff >> 2) + 255) / 256)
+                                                           : (unsigned) ((nff + 255) / 256);
+#else
+                        const unsigned gx = (unsigned) ((nff + 255) / 256);
+#endif
+                        swiglu_rows_batch<<<dim3(gx, (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
+                            b.gu, b.h16, brows, (int) nff, g.swiglu_exp);
+                    }
                 else {
                     for (int k = 0; k < nb; ++k)   // the swiglu over each expert's own rows (its padded rows stay unused)
                         gb::swiglu_rows(b.gu + (size_t) k * gustride, b.gu + (size_t) k * gustride,
@@ -4991,9 +5049,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         "gemm batch down (merged)");
                 rmark("res_gemm_dn");
                 if (one_d_a_batch)
-                    copyout_batch<<<dim3((unsigned) ((E + 255) / 256),
-                                         (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
-                        b.y, M.OUTP, brows, off[0], (int) E);
+                    {
+#ifdef STRATA_USE_MUSA
+                        const unsigned gx = (E & 3) == 0 ? (unsigned) (((E >> 2) + 255) / 256)
+                                                         : (unsigned) ((E + 255) / 256);
+#else
+                        const unsigned gx = (unsigned) ((E + 255) / 256);
+#endif
+                        copyout_batch<<<dim3(gx, (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
+                            b.y, M.OUTP, brows, off[0], (int) E);
+                    }
                 else
                     for (int k = 0; k < nb; ++k)   // the batch's valid rows into their OUTP window
                         cudaMemcpyAsync(M.OUTP + (size_t) off[(size_t) k] * (size_t) E, b.y + (size_t) k * xstride,

@@ -35,6 +35,8 @@ export MAYA_GLM_MV_SHAPE="${MAYA_GLM_MV_SHAPE:-2,1,4,-1}"
 export MAYA_GLM_ROUTE_RESIDENT="${MAYA_GLM_ROUTE_RESIDENT:-1}"
 export MAYA_GLM_KDA_FUSED="${MAYA_GLM_KDA_FUSED:-1}"
 export MAYA_GLM_DOWN_FAST="${MAYA_GLM_DOWN_FAST:-1}"
+export MAYA_GLM_DSA_FAST="${MAYA_GLM_DSA_FAST:-1}"
+export MAYA_GLM_MLA_WMMA="${MAYA_GLM_MLA_WMMA:-1}"
 
 # Prefill kernels: wide dequant CTAs, band-packed merged GEMMs, BF16 TC
 # KDA/DSA projections, DSA indexer score TC (deadlock fixed), and DSA sub-batch
