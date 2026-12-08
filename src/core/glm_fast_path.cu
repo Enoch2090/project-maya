@@ -1691,6 +1691,12 @@ bool Glm5Model::fast_setup(std::string& err) {
             prefill_drop_gbuf();
         }
         if (F->complete && !F->unified_memory && g.n_embd == 4096) {
+            // Complete pool holds all g.n_expert experts in main slots -> 0 misses/evictions, so 0 spares needed.
+            const int comp_spares = 0;
+            const size_t borrow_b = pf_ != nullptr ? prefill_borrow_bytes() : 0;
+            const auto calc_tail = [](size_t need_b, size_t ssum) -> int {
+                return (need_b > 0 && ssum > 0) ? (int) ((need_b + ssum - 1) / ssum) : 0;
+            };
             static const bool exp4_on = [] {
                 const char* ev = getenv("MAYA_GLM_IQ3_EXP4");
                 return ev == nullptr || ev[0] == 0 || std::atoi(ev) != 0;
@@ -1700,10 +1706,8 @@ bool Glm5Model::fast_setup(std::string& err) {
                     const char* ev = getenv("MAYA_GLM_EXP4_RESERVE_MB");
                     return ev != nullptr && ev[0] ? (size_t) std::max(192LL, std::atoll(ev)) : (size_t) 2800;
                 }();
-                const size_t base_k_extra = pf_ != nullptr ? tail_slots(prefill_borrow_bytes()) : 0;
-                const size_t base_pool = (size_t) (g.n_expert + gf::kSpares + (int) base_k_extra) * stride_sum;
-                const size_t free_after = free_b > base_pool ? (free_b - base_pool) : 0;
-                const size_t budget = free_after > (keep_mib << 20) ? (free_after - (keep_mib << 20)) : 0;
+                const size_t keep_b = keep_mib << 20;
+                size_t cur_ssum = stride_sum;
                 size_t extra_used = 0;
                 int n_exp4 = 0, n_moe = 0;
                 const size_t new_gu_bytes = (size_t) g.n_ff_exp * (size_t) (g.n_embd / 256) * 134;
@@ -1715,28 +1719,31 @@ bool Glm5Model::fast_setup(std::string& err) {
                     const size_t old_st = slot_stride(il);
                     const size_t new_blob = 2 * new_gu_bytes + Ly.dn_bytes;
                     const size_t new_st = glmfast::expert_stride(new_blob, gf::kTypeIQ3S_EXP4, Ly.d_type);
-                    const size_t delta = (size_t) (g.n_expert + gf::kSpares) * (new_st - old_st);
-                    if (extra_used + delta <= budget) {
+                    const size_t trial_ssum = cur_ssum - old_st + new_st;
+                    const int trial_k = calc_tail(borrow_b, trial_ssum);
+                    const size_t trial_pool = (size_t) (g.n_expert + comp_spares + trial_k) * trial_ssum;
+                    if (trial_pool + keep_b <= free_b) {
                         Ly.gu_type = gf::kTypeIQ3S_EXP4;
                         Ly.gu_bytes = new_gu_bytes;
                         Ly.down_off = 2 * new_gu_bytes;
                         Ly.blob = new_blob;
-                        extra_used += delta;
+                        cur_ssum = trial_ssum;
+                        extra_used += (size_t) g.n_expert * (new_st - old_st);
                         ++n_exp4;
                     }
                 }
+                stride_sum = 0;
+                stride_max = 0;
+                for (int il = l0_; il < lt_; ++il)
+                    if (F->L[(size_t) il].moe) {
+                        stride_sum += slot_stride(il);
+                        stride_max = std::max(stride_max, slot_stride(il));
+                    }
+                const int new_k_extra = calc_tail(borrow_b, stride_sum);
+                per = g.n_expert + comp_spares + new_k_extra;
                 if (n_exp4 > 0) {
-                    stride_sum = 0;
-                    stride_max = 0;
-                    for (int il = l0_; il < lt_; ++il)
-                        if (F->L[(size_t) il].moe) {
-                            stride_sum += slot_stride(il);
-                            stride_max = std::max(stride_max, slot_stride(il));
-                        }
-                    const int new_k_extra = pf_ != nullptr ? tail_slots(prefill_borrow_bytes()) : 0;
-                    per = g.n_expert + gf::kSpares + new_k_extra;
-                    std::fprintf(stderr, "glm fast: CUDA%d in-place IQ3_S->EXP4-SoA (134 B): %d/%d MoE layers (+%.2f GB, reserve %zu MiB)\n",
-                                 dev_, n_exp4, n_moe, (double) extra_used / 1073741824.0, keep_mib);
+                    std::fprintf(stderr, "glm fast: CUDA%d in-place IQ3_S->EXP4-SoA (134 B): %d/%d MoE layers (+%.2f GB, 0 spares, borrow %zu MiB, reserve %zu MiB)\n",
+                                 dev_, n_exp4, n_moe, (double) extra_used / 1073741824.0, borrow_b >> 20, keep_mib);
                 }
             }
         }
@@ -6533,7 +6540,7 @@ bool Glm5Model::fast_boundary(std::string& err) {
             // A full unified pool needs spares only in empty slots (e.g. after
             // prompt lending). Never evict an expert just to reserve a spare.
             // (A complete pool's main slots hold every expert and the spares: none to find means none is needed.)
-            if (glmfast::full_unified_pool(F->unified_memory, P.n, g.n_expert) ||
+            if (F->complete || glmfast::full_unified_pool(F->unified_memory, P.n, g.n_expert) ||
                 glmfast::complete_pool(P.n_main, g.n_expert, gf::kSpares))
                 break;
             // the least recently used resident of this layer goes (the engine's own rule now).  It is kept

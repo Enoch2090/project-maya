@@ -50,6 +50,9 @@ void kda_conv(const float* const proj[3], const float* const conv_w[3], const fl
               int T, int d_inner, int d_conv, cudaStream_t s);
 /// The history slides to the chunk's last d_conv - 1 inputs.
 void kda_conv_state(const float* const proj[3], float* conv_state, int T, int d_inner, int d_conv, cudaStream_t s);
+void kda_conv_1ch(const float* proj, const float* conv_w, const float* conv_state_role, float* out,
+                  int T, int d_inner, int d_conv, cudaStream_t s);
+void kda_conv_state_1ch(const float* proj, float* conv_state_role, int T, int d_inner, int d_conv, cudaStream_t s);
 /// The gated delta recurrence over the chunk, per head with its state in registers: q/k l2-normalised,
 /// g1 = lb * sigmoid(-(g1_raw + dt_bias) * ssm_a[h]), beta = sigmoid(beta_raw), the output gate
 /// rms_norm(o) * norm_w * sigmoid(g2_raw) -> out16 (FP16, T x d_inner).  head_dim 128.

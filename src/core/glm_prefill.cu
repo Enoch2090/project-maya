@@ -171,15 +171,30 @@ struct KdaBufs {
 KdaBufs carve_kda(Carve& c, size_t T, const Glm5Geometry& g) {
     KdaBufs b{};
     const size_t DI = (size_t) g.d_inner();
+#ifdef STRATA_USE_MUSA
+    // 1 shared proj buffer (converted one channel at a time into conv[0..2]), then reused for g1;
+    // out16 aliases conv[0] (kda_rec_out runs after kda_rec_bt8_s2 finishes reading conv[0]).
+    // Shrinks carve_kda(5504) from 1032 MiB -> 865 MiB (-167 MiB).
+    b.proj[0] = c.take<float>(T * DI);
+    b.proj[1] = b.proj[0];
+    b.proj[2] = b.proj[0];
+    for (int i = 0; i < 3; ++i) b.conv[i] = c.take<float>(T * DI);
+    b.g1 = b.proj[0];
+    b.g2 = c.take<float>(T * DI);
+    b.out16 = (uint16_t*) b.conv[0];
+    b.fa = c.take<float>(T * (size_t) g.kda_head_dim);
+    b.ga = c.take<float>(T * (size_t) g.kda_head_dim);
+    b.beta = c.take<float>(T * (size_t) g.n_head);
+#else
     for (int i = 0; i < 3; ++i) b.proj[i] = c.take<float>(T * DI);
     for (int i = 0; i < 3; ++i) b.conv[i] = c.take<float>(T * DI);
     b.fa = c.take<float>(T * (size_t) g.kda_head_dim);
     b.ga = c.take<float>(T * (size_t) g.kda_head_dim);
     b.beta = c.take<float>(T * (size_t) g.n_head);
-    // proj[0..2] are dead right after kda_conv/kda_conv_state, before g1/g2/out16 are written.
     b.g1 = b.proj[0];
     b.g2 = b.proj[1];
     b.out16 = (uint16_t*) b.proj[2];
+#endif
     return b;
 }
 
@@ -881,6 +896,33 @@ struct DsaBufs {
 DsaBufs carve_dsa(Carve& c, size_t T, const Glm5Geometry& g, int max_pools) {
     if (g.arch == GlmArch::GlmDsa) { c.take<uint8_t>(glmpf::scratch_bytes(g, T, max_pools)); return DsaBufs{}; }   // glm-dsa B9.1
     DsaBufs b{};
+    b.score_ld = std::max(1, max_pools);
+#ifdef STRATA_USE_MUSA
+    // Place buffers live during dsa_attn (cells, n_sel, q_abs, ctx = 528 MiB) first,
+    // then q (96 MiB, aliased with attn16 64 MiB after dsa_attn), then qr_raw..score (84 MiB,
+    // aliased with attn 128 MiB which is only written as hp_q during q_abs and by uv after dsa_attn).
+    // Shrinks carve_dsa(2048) from 900 -> 752 MiB while keeping [b.q .. S->uni_end) contiguous (~339 MiB -> bn=120+)!
+    b.cells = c.take<int>(T * (size_t) g.n_sel_max());
+    b.n_sel = c.take<int>(T);
+    b.q_abs = c.take<float>(T * (size_t) g.n_head * g.kv_lora);
+    b.ctx = c.take<float>(T * (size_t) g.n_head * g.kv_lora);
+    Carve c_q = c;
+    b.q = c.take<float>(T * (size_t) g.n_head * g.qk_nope);
+    b.attn16 = c_q.take<uint16_t>(T * (size_t) g.n_head * g.v_head);
+    if (c_q.off > c.off) c.off = c_q.off;
+    Carve c_attn = c;
+    b.qr_raw = c.take<float>(T * g.q_lora);
+    b.qr = c.take<float>(T * g.q_lora);
+    b.qr16 = c.take<uint16_t>(T * g.q_lora);
+    b.kv_raw = c.take<float>(T * g.kv_lora);
+    b.ik_raw = c.take<float>(T * g.idx_key);
+    b.ig_raw = c.take<float>(T * g.idx_key);
+    b.iw = c.take<float>(T * g.idx_heads);
+    b.iq = c.take<float>(T * (size_t) g.idx_heads * g.idx_key);
+    b.score = c.take<float>(T * (size_t) b.score_ld);
+    b.attn = c_attn.take<float>(T * (size_t) g.n_head * g.v_head);
+    if (c_attn.off > c.off) c.off = c_attn.off;
+#else
     b.qr_raw = c.take<float>(T * g.q_lora);
     b.qr = c.take<float>(T * g.q_lora);
     b.qr16 = c.take<uint16_t>(T * g.q_lora);
@@ -892,12 +934,12 @@ DsaBufs carve_dsa(Carve& c, size_t T, const Glm5Geometry& g, int max_pools) {
     b.iq = c.take<float>(T * (size_t) g.idx_heads * g.idx_key);
     b.cells = c.take<int>(T * (size_t) g.n_sel_max());
     b.n_sel = c.take<int>(T);
-    b.score_ld = std::max(1, max_pools);
     b.score = c.take<float>(T * (size_t) b.score_ld);
     b.q_abs = c.take<float>(T * (size_t) g.n_head * g.kv_lora);
     b.ctx = c.take<float>(T * (size_t) g.n_head * g.kv_lora);
     b.attn = c.take<float>(T * (size_t) g.n_head * g.v_head);
     b.attn16 = c.take<uint16_t>(T * (size_t) g.n_head * g.v_head);
+#endif
     return b;
 }
 
@@ -929,14 +971,16 @@ int moe_window_rows(size_t T, const Glm5Geometry& g) {
     // 658 tok/s (32K) and 877 -> 884 (128K).  Every other sub-phase moves +9% at most: it absorbs the rows the
     // fallback used to take.  The arena is floored by the layout either way, so the footprint is unchanged.
     // (MAYA_GLM_PREFILL_WINDOW=<rows> still overrides, at least the structural floor.)
-    const size_t all = T * (size_t) g.n_exp_used, floor = std::max(T, (size_t) kLightMax * kLightRows);
+    const size_t all = T * (size_t) g.n_exp_used;
+    const size_t light_cap = (size_t) std::min(kLightMax, g.n_expert) * (size_t) kLightRows;
+    const size_t floor = prefill_stable() ? T : std::max(T, light_cap);
     static const long long env = [] {
         const char* v = getenv("MAYA_GLM_PREFILL_WINDOW");
         return v ? std::atoll(v) : -1LL;
     }();
     if (env == 0) return (int) all;
 #ifdef STRATA_USE_MUSA
-    const size_t def_w = std::max(floor, (size_t) 16384);
+    const size_t def_w = std::max(floor, (size_t) 8192);
     return (int) std::min(all, env > 0 ? std::max(floor, (size_t) env) : def_w);
 #else
     return (int) std::min(all, env > 0 ? std::max(floor, (size_t) env) : all);
@@ -1790,7 +1834,11 @@ void Glm5Model::prefill_settle(double pinned_share) {
 static std::pair<int64_t, int64_t> weight_scratch(const Glm5Geometry& g, bool has_dsa) {
     const int64_t E = g.n_embd;
     int64_t w32 = 2 << 20;
-    if (has_dsa)
+    if (has_dsa
+#ifdef STRATA_USE_MUSA
+        && !mla_f16_on()
+#endif
+    )
         w32 = std::max<int64_t>({w32, (int64_t) g.n_head * g.kv_lora * g.qk_nope, (int64_t) g.n_head * g.v_head * g.kv_lora});
     int64_t w16 = std::max<int64_t>((int64_t) g.d_inner() * E, (int64_t) 2048 * E);
 #if (defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))
@@ -2249,10 +2297,19 @@ size_t Glm5Model::prefill_trim_prestage(size_t max_borrow) {
 
 size_t Glm5Model::prefill_drop_gbuf() {
     PrefillState* S = pf_;
-    if (S == nullptr || S->gbuf_bytes == 0) return S ? S->borrow_bytes : 0;
-    const size_t gb = (S->gbuf_bytes + 255u) & ~(size_t) 255u;
+    if (S == nullptr) return 0;
     S->gbuf_bytes = 0;
-    if (S->borrow_bytes >= gb) S->borrow_bytes -= gb;
+    S->compact_outpc = true;
+    const auto pu = prefill_bytes_for((size_t) S->T);
+    S->arena_bytes = pu.first + pu.second;
+    Carve c;
+    c.take<uint8_t>(S->arena_bytes);
+    c.take<uint16_t>((size_t) S->w16_elems);
+    c.take<float>((size_t) S->w32_elems);
+    c.take<uint8_t>(S->ws_bytes);
+    c.take<uint8_t>(S->gbuf_bytes);
+    c.take<uint8_t>(S->pbuf_bytes);
+    S->borrow_bytes = c.off;
     return S->borrow_bytes;
 }
 
@@ -2299,7 +2356,19 @@ static std::pair<size_t, size_t> chunk_bytes(const Glm5Geometry& g, size_t T, bo
     if (has_kda) { Carve k; carve_kda(k, ts, g); uni = std::max(uni, k.off); }
     if (has_dsa) { Carve d; carve_dsa(d, ts_dsa, g, max_pools); uni = std::max(uni, d.off); }
     if (has_dense) { Carve d; carve_dense(d, ts, g); uni = std::max(uni, d.off); }
-    if (has_moe) { Carve m; carve_moe(m, T, (size_t) shexp_sub(sub_env), g, need_moe_xq, compact_outpc); uni = std::max(uni, m.off); }
+    if (has_moe) {
+        Carve m;
+        MoeBufs mb = carve_moe(m, T, (size_t) shexp_sub(sub_env), g, need_moe_xq, compact_outpc);
+        uni = std::max(uni, m.off);
+#ifdef STRATA_USE_MUSA
+        if ((int64_t) 2 * g.n_ff_exp <= (int64_t) g.n_embd && T >= 2048) {
+            const size_t sh_off = (size_t) ((uintptr_t) mb.sh_g);
+            const size_t stage_b = (size_t) 14 * 2 * g.n_ff_exp * g.n_embd * 2 +
+                                   (size_t) 4096 * g.n_embd * 2 + (size_t) 4096 * g.n_embd * 4 + 4096;
+            uni = std::max(uni, sh_off + stage_b);
+        }
+#endif
+    }
     // the NextN block's cache fill (the last half) carves 4 n_embd + 1.5 n_embd rows of its own
     if (mtp) uni = std::max(uni, T * (size_t) (6 * g.n_embd + g.kv_lora + 2 * g.idx_key) * 4 + 8 * 256);
     return {a.off, uni};
@@ -3593,21 +3662,23 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             if (Ly.recr) {
                 Carve c{S->uni};
                 KdaBufs B = carve_kda(c, (size_t) tn, g);
-                hgemm_q(Ly.q, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
-                hgemm_q(Ly.k, DI, E, x16, E, B.proj[1], DI, tn, 0.0f);
-                hgemm_q(Ly.v, DI, E, x16, E, B.proj[2], DI, tn, 0.0f);
 #ifdef STRATA_USE_MUSA
+                {
+                    float* cst = state_ + kda_conv_[(size_t) il];
+                    const size_t cstride = (size_t) DI * (size_t) (g.d_conv - 1);
+                    const WSlot qkv_w[3] = {Ly.q, Ly.k, Ly.v};
+                    for (int ch = 0; ch < 3; ++ch) {
+                        hgemm_q(qkv_w[ch], DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
+                        gb::kda_conv_1ch(B.proj[0], Ly.conv[ch], cst + (size_t) ch * cstride, B.conv[ch], tn, DI, g.d_conv, s);
+                        gb::kda_conv_state_1ch(B.proj[0], cst + (size_t) ch * cstride, tn, DI, g.d_conv, s);
+                    }
+                }
                 static const bool bf16_tc = env_opt_in("MAYA_GLM_PF_BF16_TC");
                 if (bf16_tc && (size_t) S->w16_elems >= (size_t) DI * HD + (size_t) tn * HD + 256) {
                     const auto bf16_w = [](const uint16_t* p) { WSlot w{}; w.q = p; w.type = gf::kTypeBF16; return w; };
                     hgemm_q(bf16_w(Ly.f_a), HD, E, x16, E, B.fa, HD, tn, 0.0f);
                     hgemm_q(bf16_w(Ly.g_a), HD, E, x16, E, B.ga, HD, tn, 0.0f);
                     hgemm_q(bf16_w(Ly.beta), g.n_head, E, x16, E, B.beta, g.n_head, tn, 0.0f);
-                    const float* pr[3] = {B.proj[0], B.proj[1], B.proj[2]};
-                    float* cv[3] = {B.conv[0], B.conv[1], B.conv[2]};
-                    float* cst = state_ + kda_conv_[(size_t) il];
-                    gb::kda_conv(pr, Ly.conv, cst, cv, tn, DI, g.d_conv, s);
-                    gb::kda_conv_state(pr, cst, tn, DI, g.d_conv, s);
                     uint16_t* const x_tmp = S->w16 + (((size_t) DI * HD + 127u) & ~(size_t) 127u);
                     const size_t fn4 = (size_t) tn * HD / 4;
                     pf_f32_to_f16_vec4<<<(unsigned) ((fn4 + 255) / 256), 256, 0, s>>>(B.fa, (__half*) x_tmp, fn4);
@@ -3626,11 +3697,16 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 sgemm_bf16(Ly.f_a, HD, E, xs, E, B.fa, HD, tn, 1.0f);
                 sgemm_bf16(Ly.g_a, HD, E, xs, E, B.ga, HD, tn, 1.0f);
                 sgemm_bf16(Ly.beta, g.n_head, E, xs, E, B.beta, g.n_head, tn, 1.0f);
+#ifndef STRATA_USE_MUSA
+                hgemm_q(Ly.q, DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
+                hgemm_q(Ly.k, DI, E, x16, E, B.proj[1], DI, tn, 0.0f);
+                hgemm_q(Ly.v, DI, E, x16, E, B.proj[2], DI, tn, 0.0f);
                 const float* pr[3] = {B.proj[0], B.proj[1], B.proj[2]};
                 float* cv[3] = {B.conv[0], B.conv[1], B.conv[2]};
                 float* cst = state_ + kda_conv_[(size_t) il];
                 gb::kda_conv(pr, Ly.conv, cst, cv, tn, DI, g.d_conv, s);
                 gb::kda_conv_state(pr, cst, tn, DI, g.d_conv, s);
+#endif
                 sgemm_bf16(Ly.f_b, DI, HD, B.fa, HD, B.g1, DI, tn, 1.0f);
                 sgemm_bf16(Ly.g_b, DI, HD, B.ga, HD, B.g2, DI, tn, 1.0f);
                 }
@@ -3833,7 +3909,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 bool ran_mublas_attn = false;
                 bool ran_mublas_attn_t = false;
                 if (use_mublas_attn && !use_f16q && !use_wmma2 && !lat_q8_ && g.kv_lora == 512 && tn >= 4) {
-                    const size_t dead_dsa = (cb_dir == nullptr || !cb_dir[0])
+                    const size_t dead_dsa = ((cb_dir == nullptr || !cb_dir[0]) && (const uint8_t*) B.cells > (const uint8_t*) B.qr_raw)
                                                 ? (size_t) ((const uint8_t*) B.cells - (const uint8_t*) B.qr_raw)
                                                 : 0;
                     const size_t dead_w16 = (size_t) S->w16_elems * 2;
@@ -3842,8 +3918,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     size_t scr_bytes = dead_w16;
                     if (dead_dsa > scr_bytes) { scr = (uint8_t*) B.qr_raw; scr_bytes = dead_dsa; }
                     if (dead_score > scr_bytes) { scr = (uint8_t*) B.score; scr_bytes = dead_score; }
-                    if (S->uni != nullptr && B.attn != nullptr && (cb_dir == nullptr || !cb_dir[0])) {
-                        uintptr_t a_p = ((uintptr_t) B.attn + 255u) & ~(uintptr_t) 255u;
+                    if (S->uni != nullptr && B.q != nullptr && (cb_dir == nullptr || !cb_dir[0])) {
+                        uintptr_t a_p = ((uintptr_t) B.q + 255u) & ~(uintptr_t) 255u;
                         uintptr_t e_p = (uintptr_t) (S->uni + S->uni_bytes);
                         if (a_p < e_p && (size_t) (e_p - a_p) > scr_bytes) {
                             scr = (uint8_t*) a_p;

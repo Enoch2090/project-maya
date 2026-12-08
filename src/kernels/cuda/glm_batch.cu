@@ -307,6 +307,20 @@ __global__ void __launch_bounds__(256) kda_conv_kernel(Ptr3 proj, Ptr3 w, const 
     }
 }
 
+__global__ void kda_conv_state_1ch_kernel(const float* __restrict__ proj, float* __restrict__ conv_state_role,
+                                          int T, int DI, int dconv) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= DI) return;
+    const int hist = dconv - 1;
+    float* st = conv_state_role + (size_t) hist * c;
+    float old[8];
+    for (int j = 0; j < hist && j < 8; ++j) old[j] = st[j];
+    for (int j = 0; j < hist && j < 8; ++j) {
+        const int tt = T - hist + j;
+        st[j] = tt >= 0 ? proj[(size_t) tt * DI + c] : old[hist + tt];
+    }
+}
+
 __global__ void kda_conv_state_kernel(Ptr3 proj, float* __restrict__ conv_state, int T, int DI, int dconv) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= 3 * DI) return;
@@ -2453,9 +2467,153 @@ void embed_rows(const float* emb, float* R, int T, int n_embd, cudaStream_t s) {
     check("embed_rows");
 }
 
+#ifdef STRATA_USE_MUSA
+__global__ void __launch_bounds__(256)
+hc_update_fast_musa_kernel(const float* __restrict__ block_out, float* __restrict__ R,
+                           const float* __restrict__ post, const float* __restrict__ comb,
+                           float* __restrict__ ss) {
+    constexpr int E = 4096, E4 = 1024;
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x;
+    float4* R4 = (float4*) (R + (size_t) t * 4 * E);
+    __shared__ float sp[4], sc[16], sred[8];
+    if (tid < 4) sp[tid] = post[t * 4 + tid];
+    if (tid < 16) sc[tid] = comb[t * 16 + tid];
+    __syncthreads();
+    const float p0 = sp[0], p1 = sp[1], p2 = sp[2], p3 = sp[3];
+    const float c0 = sc[0], c1 = sc[1], c2 = sc[2], c3 = sc[3];
+    const float c4 = sc[4], c5 = sc[5], c6 = sc[6], c7 = sc[7];
+    const float c8 = sc[8], c9 = sc[9], c10 = sc[10], c11 = sc[11];
+    const float c12 = sc[12], c13 = sc[13], c14 = sc[14], c15 = sc[15];
+    const float4* B4 = (const float4*) (block_out + (size_t) t * E);
+    float acc = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 256;
+        const float4 r0 = R4[idx], r1 = R4[E4 + idx], r2 = R4[2 * E4 + idx], r3 = R4[3 * E4 + idx];
+        const float4 b = B4[idx];
+        const float4 n0 = make_float4(b.x * p0 + c0 * r0.x + c1 * r1.x + c2 * r2.x + c3 * r3.x,
+                                      b.y * p0 + c0 * r0.y + c1 * r1.y + c2 * r2.y + c3 * r3.y,
+                                      b.z * p0 + c0 * r0.z + c1 * r1.z + c2 * r2.z + c3 * r3.z,
+                                      b.w * p0 + c0 * r0.w + c1 * r1.w + c2 * r2.w + c3 * r3.w);
+        const float4 n1 = make_float4(b.x * p1 + c4 * r0.x + c5 * r1.x + c6 * r2.x + c7 * r3.x,
+                                      b.y * p1 + c4 * r0.y + c5 * r1.y + c6 * r2.y + c7 * r3.y,
+                                      b.z * p1 + c4 * r0.z + c5 * r1.z + c6 * r2.z + c7 * r3.z,
+                                      b.w * p1 + c4 * r0.w + c5 * r1.w + c6 * r2.w + c7 * r3.w);
+        const float4 n2 = make_float4(b.x * p2 + c8 * r0.x + c9 * r1.x + c10 * r2.x + c11 * r3.x,
+                                      b.y * p2 + c8 * r0.y + c9 * r1.y + c10 * r2.y + c11 * r3.y,
+                                      b.z * p2 + c8 * r0.z + c9 * r1.z + c10 * r2.z + c11 * r3.z,
+                                      b.w * p2 + c8 * r0.w + c9 * r1.w + c10 * r2.w + c11 * r3.w);
+        const float4 n3 = make_float4(b.x * p3 + c12 * r0.x + c13 * r1.x + c14 * r2.x + c15 * r3.x,
+                                      b.y * p3 + c12 * r0.y + c13 * r1.y + c14 * r2.y + c15 * r3.y,
+                                      b.z * p3 + c12 * r0.z + c13 * r1.z + c14 * r2.z + c15 * r3.z,
+                                      b.w * p3 + c12 * r0.w + c13 * r1.w + c14 * r2.w + c15 * r3.w);
+        R4[idx] = n0;
+        R4[E4 + idx] = n1;
+        R4[2 * E4 + idx] = n2;
+        R4[3 * E4 + idx] = n3;
+        acc += n0.x * n0.x + n0.y * n0.y + n0.z * n0.z + n0.w * n0.w
+             + n1.x * n1.x + n1.y * n1.y + n1.z * n1.z + n1.w * n1.w
+             + n2.x * n2.x + n2.y * n2.y + n2.z * n2.z + n2.w * n2.w
+             + n3.x * n3.x + n3.y * n3.y + n3.z * n3.z + n3.w * n3.w;
+    }
+    if (ss == nullptr) return;
+    acc = warp_sum(acc);
+    if ((tid & 31) == 0) sred[tid >> 5] = acc;
+    __syncthreads();
+    if (tid == 0) ss[t] = sred[0] + sred[1] + sred[2] + sred[3] + sred[4] + sred[5] + sred[6] + sred[7];
+}
+
+__global__ void __launch_bounds__(256)
+hc_finish_fast_musa_kernel(const HcFinishArgs a) {
+    constexpr int hc = 4, E = 4096, E4 = 1024, hc_dim = hc * E;
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
+    __shared__ float smix[25], s_pre[4], sred[8];
+    if (tid < 24) smix[tid] = a.mix[(size_t) t * 24 + tid];
+    if (tid == 24) smix[24] = a.ss[t];
+    __syncthreads();
+    const float inv = rsqrtf(smix[24] / (float) hc_dim + a.norm_eps);
+    if (warp == 0) {
+        if (lane < hc) {
+            const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
+            s_pre[lane] = pre_v;
+            a.pre[t * 4 + lane] = pre_v;
+            a.post[t * 4 + lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
+        }
+        const int l = lane & 15, d = l >> 2, s = l & 3;
+        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
+        float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
+        mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
+        const float ex = __expf(c - mx);
+        float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
+        den += __shfl_xor_sync(0xffffffffu, den, 8);
+        c = ex * __frcp_rn(den) + a.hc_eps;
+        {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c * __frcp_rn(a.hc_eps + sm);
+        }
+        for (int it = 1; it < a.iters; ++it) {
+            float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 8);
+            c = c * __frcp_rn(a.hc_eps + sm);
+            sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
+            sm += __shfl_xor_sync(0xffffffffu, sm, 2);
+            c = c * __frcp_rn(a.hc_eps + sm);
+        }
+        if (lane < 16) a.comb[t * 16 + d * hc + s] = c;
+    }
+    __syncthreads();
+    const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
+    const float4* R4 = (const float4*) (a.R + (size_t) t * hc * E);
+    float4 m[4];
+    float ss2 = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 256;
+        const float4 r0 = R4[idx], r1 = R4[E4 + idx], r2 = R4[2 * E4 + idx], r3 = R4[3 * E4 + idx];
+        const float4 acc = make_float4(p0 * r0.x + p1 * r1.x + p2 * r2.x + p3 * r3.x,
+                                       p0 * r0.y + p1 * r1.y + p2 * r2.y + p3 * r3.y,
+                                       p0 * r0.z + p1 * r1.z + p2 * r2.z + p3 * r3.z,
+                                       p0 * r0.w + p1 * r1.w + p2 * r2.w + p3 * r3.w);
+        m[i] = acc;
+        ss2 += acc.x * acc.x + acc.y * acc.y + acc.z * acc.z + acc.w * acc.w;
+    }
+    ss2 = warp_sum(ss2);
+    if (lane == 0) sred[warp] = ss2;
+    __syncthreads();
+    const float tot = sred[0] + sred[1] + sred[2] + sred[3] + sred[4] + sred[5] + sred[6] + sred[7];
+    const float inv2 = rsqrtf(tot / (float) E + a.norm_eps);
+    const float4* nw4 = (const float4*) a.norm_w;
+    float4* x4 = (float4*) (a.x + (size_t) t * E);
+    uint2* x16_4 = (uint2*) ((__half*) a.x16 + (size_t) t * E);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const int idx = tid + i * 256;
+        const float4 nw = nw4[idx];
+        const float4 v = make_float4(m[i].x * inv2 * nw.x, m[i].y * inv2 * nw.y,
+                                     m[i].z * inv2 * nw.z, m[i].w * inv2 * nw.w);
+        x4[idx] = v;
+        const half2 h0 = __floats2half2_rn(v.x, v.y);
+        const half2 h1 = __floats2half2_rn(v.z, v.w);
+        uint2 u;
+        u.x = *(const unsigned*) &h0;
+        u.y = *(const unsigned*) &h1;
+        x16_4[idx] = u;
+    }
+}
+#endif
+
 void hc_update(const float* block_out, float* R, const float* post, const float* comb, float* ss, int T, int n_embd,
                cudaStream_t s) {
     if (T <= 0) return;
+#ifdef STRATA_USE_MUSA
+    if (block_out != nullptr && n_embd == 4096 &&
+        (((uintptr_t) block_out) & 15u) == 0 && (((uintptr_t) R) & 15u) == 0) {
+        hc_update_fast_musa_kernel<<<T, 256, 0, s>>>(block_out, R, post, comb, ss);
+        check("hc_update_fast");
+        return;
+    }
+#endif
     hc_update_kernel<<<T, 256, 0, s>>>(block_out, R, post, comb, ss, n_embd);
     check("hc_update");
 }
@@ -2467,6 +2625,14 @@ void hc_finish(const HcFinishArgs& a, cudaStream_t s) {
         g_errors.fetch_add(1, std::memory_order_relaxed);
         return;
     }
+#ifdef STRATA_USE_MUSA
+    if (a.n_embd == 4096 && (((uintptr_t) a.R) & 15u) == 0 && (((uintptr_t) a.norm_w) & 15u) == 0 &&
+        (((uintptr_t) a.x) & 15u) == 0 && (((uintptr_t) a.x16) & 7u) == 0) {
+        hc_finish_fast_musa_kernel<<<a.T, 256, 0, s>>>(a);
+        check("hc_finish_fast");
+        return;
+    }
+#endif
     hc_finish_kernel<<<a.T, 256, 0, s>>>(a);
     check("hc_finish");
 }
@@ -2499,6 +2665,35 @@ void kda_conv_state(const float* const proj[3], float* conv_state, int T, int d_
     Ptr3 p{{proj[0], proj[1], proj[2]}};
     kda_conv_state_kernel<<<nblk(3 * (int64_t) d_inner), 256, 0, s>>>(p, conv_state, T, d_inner, d_conv);
     check("kda_conv_state");
+}
+
+void kda_conv_1ch(const float* proj, const float* conv_w, const float* conv_state_role, float* out,
+                  int T, int d_inner, int d_conv, cudaStream_t s) {
+    if (T <= 0) return;
+    Ptr3 p{{proj, proj, proj}}, w{{conv_w, conv_w, conv_w}};
+    WPtr3 o{{out, out, out}};
+    const dim3 grid(nblk(d_inner), (unsigned) ((T + kConvRun - 1) / kConvRun), 1);
+    switch (d_conv - 1) {
+        case 0: kda_conv_kernel<0><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        case 1: kda_conv_kernel<1><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        case 2: kda_conv_kernel<2><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        case 3: kda_conv_kernel<3><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        case 4: kda_conv_kernel<4><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        case 5: kda_conv_kernel<5><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        case 6: kda_conv_kernel<6><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        case 7: kda_conv_kernel<7><<<grid, 256, 0, s>>>(p, w, conv_state_role, o, T, d_inner); break;
+        default:
+            std::fprintf(stderr, "glm batch: kda_conv_1ch: d_conv %d unsupported (1..8)\n", d_conv);
+            g_errors.fetch_add(1, std::memory_order_relaxed);
+            break;
+    }
+    check("kda_conv_1ch");
+}
+
+void kda_conv_state_1ch(const float* proj, float* conv_state_role, int T, int d_inner, int d_conv, cudaStream_t s) {
+    if (T <= 0) return;
+    kda_conv_state_1ch_kernel<<<nblk((int64_t) d_inner), 256, 0, s>>>(proj, conv_state_role, T, d_inner, d_conv);
+    check("kda_conv_state_1ch");
 }
 
 void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw, const float* dt_bias,
