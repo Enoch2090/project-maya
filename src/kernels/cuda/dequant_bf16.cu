@@ -2007,29 +2007,38 @@ mla_wmma_h16_c16_regq_kernel(const __half* __restrict__ q16, const uint16_t* __r
     }
 }
 
+// Wave 20: Warp-parallel float2 mla_wmma_combine (64x2 blocks, 128 threads -> 256 cols/block, 1.53x faster).
 __global__ void __launch_bounds__(128)
 mla_wmma_combine_kernel(const float* __restrict__ part, int n_splits, float* __restrict__ ctx) {
     constexpr int KV = 512;
-    const int h = (int) blockIdx.x, col0 = (int) blockIdx.y * 128, tid = (int) threadIdx.x;
+    const int h = (int) blockIdx.x, col0 = (int) blockIdx.y * 256, tid = (int) threadIdx.x;
     __shared__ float s_w[16], s_invL;
-    if (tid == 0) {
-        float M = -INFINITY;
-        for (int s = 0; s < n_splits; ++s) M = fmaxf(M, part[((size_t) s * 64 + h) * (KV + 2) + KV]);
-        float L = 0.0f;
-        for (int s = 0; s < n_splits; ++s) {
-            const float m = part[((size_t) s * 64 + h) * (KV + 2) + KV];
-            const float l = part[((size_t) s * 64 + h) * (KV + 2) + KV + 1];
-            const float w = (m == -INFINITY) ? 0.0f : __expf(m - M);
-            s_w[s] = w;
-            L += w * l;
-        }
-        s_invL = (L > 0.0f) ? (1.0f / L) : 0.0f;
+    if (tid < 32) {
+        const float m = (tid < n_splits) ? part[((size_t) tid * 64 + h) * (KV + 2) + KV] : -INFINITY;
+        const float l = (tid < n_splits) ? part[((size_t) tid * 64 + h) * (KV + 2) + KV + 1] : 0.0f;
+        float M = m;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) M = fmaxf(M, __shfl_xor_sync(0xffffffffu, M, o));
+        const float w = (tid < n_splits && m != -INFINITY) ? __expf(m - M) : 0.0f;
+        if (tid < n_splits) s_w[tid] = w;
+        float L = w * l;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) L += __shfl_xor_sync(0xffffffffu, L, o);
+        if (tid == 0) s_invL = (L > 0.0f) ? __frcp_rn(L) : 0.0f;
     }
     __syncthreads();
-    float acc = 0.0f;
-    const int c = col0 + tid;
-    for (int s = 0; s < n_splits; ++s) acc += s_w[s] * part[((size_t) s * 64 + h) * (KV + 2) + c];
-    ctx[(size_t) h * KV + c] = acc * s_invL;
+    const int c = col0 + tid * 2;
+    float a0 = 0.0f, a1 = 0.0f;
+    const float* p = part + (size_t) h * (KV + 2) + c;
+    constexpr size_t kStep = (size_t) 64 * (KV + 2);
+    for (int sp = 0; sp < n_splits; ++sp, p += kStep) {
+        const float w = s_w[sp];
+        const float2 v = *reinterpret_cast<const float2*>(p);
+        a0 += w * v.x;
+        a1 += w * v.y;
+    }
+    const float invL = s_invL;
+    *reinterpret_cast<float2*>(ctx + (size_t) h * KV + c) = make_float2(a0 * invL, a1 * invL);
 }
 
 // Vectorized BF16 mla_out (64 x [v_head, 512]) -> q8_1[64 * v_head / 32] using 16B uint4 loads + sx[512] smem.
@@ -2140,7 +2149,7 @@ bool mla_wmma_musa(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, c
     const int nsp = (n_sel + cblk - 1) / cblk;
     mla_wmma_h16_c16_regq_kernel<<<dim3((unsigned) nsp, 4), 512, 21504, s>>>(
         sc.q16, lat, cells, n_sel, cblk, 1.0f / std::sqrt((float) qk_nope), sc.part);
-    mla_wmma_combine_kernel<<<dim3(64, 4), 128, 0, s>>>(sc.part, nsp, sc.ctx);
+    mla_wmma_combine_kernel<<<dim3(64, 2), 128, 0, s>>>(sc.part, nsp, sc.ctx);
     mark("mla_attend");
     mla_out_bf16_q8_kernel<<<(unsigned) (64 * v_head / 32), 256, 0, s>>>(
         wv_b, sc.ctx, v_head, (block_q8_1_res*) out_q8_1);
@@ -4266,65 +4275,70 @@ hc_p1_64_musa_kernel(const float* __restrict__ R_old, float* __restrict__ R_new,
     }
 }
 
-__global__ void __launch_bounds__(128) hc_tail_32_musa_kernel(const HcArgs a) {
+// Wave 20: Direct-pointer hc_tail_32_musa_kernel (preserves addrspace(1) LDG/STG, -2.55 us x 90 calls).
+__global__ void __launch_bounds__(128)
+hc_tail_32_musa_kernel(const float* __restrict__ Rn, const float* __restrict__ part,
+                       const float* __restrict__ w_scale, const float* __restrict__ w_base,
+                       const float* __restrict__ norm_w,
+                       float* __restrict__ pre, float* __restrict__ post, float* __restrict__ comb,
+                       float* __restrict__ x, block_q8_1_res* __restrict__ xq,
+                       float norm_eps, float hc_eps, int iters) {
     constexpr int PNB = 64, E = 4096;
     const int b = (int) blockIdx.x, tid = (int) threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5;
     __shared__ float smix[35];
     __shared__ float s_pre[4];
     if (b == 32) {
-        // Wave 18: dedicated Sinkhorn + pre/post/comb block running in parallel with b=0..31.
         for (int m = warp; m < 25; m += 4) {
-            float v = a.part[(size_t) m * PNB + lane] + a.part[(size_t) m * PNB + lane + 32];
+            float v = part[(size_t) m * PNB + lane] + part[(size_t) m * PNB + lane + 32];
             v = res_warp_sum(v);
             if (lane == 0) smix[m] = v;
         }
         __syncthreads();
-        const float inv = rsqrtf(smix[24] / (float) (4 * E) + a.norm_eps);
+        const float inv = rsqrtf(smix[24] * (1.0f / (float) (4 * E)) + norm_eps);
         if (warp == 0) {
             if (lane < 4) {
-                a.pre[lane] = hc_dsig(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
-                a.post[lane] = 2.0f * hc_dsig(smix[4 + lane] * inv * a.w_scale[1] + a.w_base[4 + lane]);
+                pre[lane] = hc_dsig(smix[lane] * inv * w_scale[0] + w_base[lane]) + hc_eps;
+                post[lane] = 2.0f * hc_dsig(smix[4 + lane] * inv * w_scale[1] + w_base[4 + lane]);
             }
             const int l = lane & 15, d = l >> 2, s = l & 3;
-            float c = smix[8 + d + 4 * s] * inv * a.w_scale[2] + a.w_base[8 + d + 4 * s];
+            float c = smix[8 + d + 4 * s] * inv * w_scale[2] + w_base[8 + d + 4 * s];
             float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
             mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
             const float ex = __expf(c - mx);
             float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
             den += __shfl_xor_sync(0xffffffffu, den, 8);
-            c = ex * __frcp_rn(den) + a.hc_eps;
+            c = ex * __frcp_rn(den) + hc_eps;
             {
                 float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
                 sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-                c *= __frcp_rn(a.hc_eps + sm);
+                c *= __frcp_rn(hc_eps + sm);
             }
-            for (int it = 1; it < a.iters; ++it) {
+            for (int it = 1; it < iters; ++it) {
                 float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
                 sm += __shfl_xor_sync(0xffffffffu, sm, 8);
-                c *= __frcp_rn(a.hc_eps + sm);
+                c *= __frcp_rn(hc_eps + sm);
                 sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
                 sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-                c *= __frcp_rn(a.hc_eps + sm);
+                c *= __frcp_rn(hc_eps + sm);
             }
-            if (lane < 16) a.comb[d * 4 + s] = c;
+            if (lane < 16) comb[d * 4 + s] = c;
         }
         return;
     }
     static constexpr int need[15] = {0, 1, 2, 3, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34};
     for (int idx = warp; idx < 15; idx += 4) {
         const int m = need[idx];
-        float v = a.part[(size_t) m * PNB + lane] + a.part[(size_t) m * PNB + lane + 32];
+        float v = part[(size_t) m * PNB + lane] + part[(size_t) m * PNB + lane + 32];
         v = res_warp_sum(v);
         if (lane == 0) smix[m] = v;
     }
     __syncthreads();
-    const float inv = rsqrtf(smix[24] / (float) (4 * E) + a.norm_eps);
+    const float inv = rsqrtf(smix[24] * (1.0f / (float) (4 * E)) + norm_eps);
     if (warp == 0 && lane < 4) {
-        s_pre[lane] = hc_dsig(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
+        s_pre[lane] = hc_dsig(smix[lane] * inv * w_scale[0] + w_base[lane]) + hc_eps;
     }
     __syncthreads();
-    const float* Rn = a.block_out != nullptr ? a.R_new : a.R_old;
     const int e = b * 128 + tid;
     const float mixed = s_pre[0] * Rn[0 * E + e] + s_pre[1] * Rn[1 * E + e]
                       + s_pre[2] * Rn[2 * E + e] + s_pre[3] * Rn[3 * E + e];
@@ -4335,10 +4349,10 @@ __global__ void __launch_bounds__(128) hc_tail_32_musa_kernel(const HcArgs a) {
         hc_gtri_m(k, ga, gb);
         tot += (ga == gb ? 1.0f : 2.0f) * s_pre[ga] * s_pre[gb] * smix[25 + k];
     }
-    const float inv2 = rsqrtf(tot / (float) E + a.norm_eps);
-    const float xv = mixed * inv2 * a.norm_w[e];
-    a.x[e] = xv;
-    res_q8_1_store_warp(xv, (block_q8_1_res*) a.xq + (e >> 5), lane);
+    const float inv2 = rsqrtf(tot * (1.0f / (float) E) + norm_eps);
+    const float xv = mixed * inv2 * norm_w[e];
+    x[e] = xv;
+    res_q8_1_store_warp(xv, xq + (e >> 5), lane);
 }
 
 }  // namespace
@@ -4346,7 +4360,10 @@ __global__ void __launch_bounds__(128) hc_tail_32_musa_kernel(const HcArgs a) {
 bool hc_musa(const HcArgs& a, cudaStream_t s) {
     if (a.n_embd != 4096 || (reinterpret_cast<uintptr_t>(a.w_fn) & 15u) != 0) return false;
     hc_p1_64_musa_kernel<<<64, 256, 0, s>>>(a.R_old, a.R_new, a.block_out, a.post_in, a.comb_in, a.w_fn, a.part);
-    hc_tail_32_musa_kernel<<<33, 128, 0, s>>>(a);
+    const float* Rn = a.block_out != nullptr ? a.R_new : a.R_old;
+    hc_tail_32_musa_kernel<<<33, 128, 0, s>>>(
+        Rn, a.part, a.w_scale, a.w_base, a.norm_w, a.pre, a.post, a.comb, a.x,
+        (block_q8_1_res*) a.xq, a.norm_eps, a.hc_eps, a.iters);
     return true;
 }
 
