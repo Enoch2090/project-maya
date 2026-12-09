@@ -173,14 +173,15 @@ KdaBufs carve_kda(Carve& c, size_t T, const Glm5Geometry& g) {
     const size_t DI = (size_t) g.d_inner();
 #ifdef STRATA_USE_MUSA
     // 1 shared proj buffer (converted one channel at a time into conv[0..2]), then reused for g1;
-    // out16 aliases conv[0] (kda_rec_out runs after kda_rec_bt8_s2 finishes reading conv[0]).
-    // Shrinks carve_kda(5504) from 1032 MiB -> 865 MiB (-167 MiB).
+    // g2 aliases conv[1] (computed after kda_rec_bt8_s2 finishes reading conv[1]);
+    // out16 aliases conv[0] (written by kda_out after kda_rec_bt8_s2).
+    // Shrinks carve_kda(5504) from 1032 MiB -> 695 MiB (-337 MiB).
     b.proj[0] = c.take<float>(T * DI);
     b.proj[1] = b.proj[0];
     b.proj[2] = b.proj[0];
     for (int i = 0; i < 3; ++i) b.conv[i] = c.take<float>(T * DI);
     b.g1 = b.proj[0];
-    b.g2 = c.take<float>(T * DI);
+    b.g2 = b.conv[1];
     b.out16 = (uint16_t*) b.conv[0];
     b.fa = c.take<float>(T * (size_t) g.kda_head_dim);
     b.ga = c.take<float>(T * (size_t) g.kda_head_dim);
@@ -283,6 +284,17 @@ struct BatchRows {
     __device__ int rows(int e) const { return hb[e + 1] - hb[e]; }
 };
 // the swiglu over the batch's exact rows, reading/writing the expert-strided staging (stride 2 nff in, nff out)
+__global__ void rows_f16_batch_from_x16_vec8(const uint16_t* __restrict__ x16, const int* __restrict__ row_tok_base,
+                                             uint16_t* __restrict__ out, BatchRows b, int E_) {
+    const int e = (int) (blockIdx.y / (unsigned) b.maxr), r = (int) (blockIdx.y % (unsigned) b.maxr);
+    if (e >= b.nb || r >= b.rows(e)) return;
+    const int tok = row_tok_base[b.start(e) + r];
+    const uint4* src = (const uint4*) (x16 + (size_t) tok * (size_t) E_);
+    uint4* dst = (uint4*) (out + ((size_t) e * (size_t) b.maxr + (size_t) r) * (size_t) E_);
+    const int n8 = E_ >> 3;
+    for (int c = (int) (blockIdx.x * blockDim.x + threadIdx.x); c < n8; c += (int) (gridDim.x * blockDim.x))
+        dst[c] = src[c];
+}
 __global__ void rows_f16_batch_vec4(const float* __restrict__ x, const int* __restrict__ row_tok_base,
                                     uint16_t* __restrict__ out, BatchRows b, int E_) {
     const int e = (int) (blockIdx.y / (unsigned) b.maxr), r = (int) (blockIdx.y % (unsigned) b.maxr);
@@ -1036,8 +1048,8 @@ MoeBufs carve_moe(Carve& c, size_t T, size_t sub, const Glm5Geometry& g,
     b.Hq = h_bytes ? c.take<uint8_t>(h_bytes) : nullptr;
     // each set's gate/up rows live in its own OUTP rows until the down product, the swiglu over their gate halves
     b.OUTP = c.take<float>(W * g.n_embd);
-    b.outpc_rows = compact_outpc ? T : W;
-    b.OUTPc = c.take<float>(b.outpc_rows * g.n_embd);
+    b.outpc_rows = compact_outpc ? 0 : W;
+    b.OUTPc = b.outpc_rows > 0 ? c.take<float>(b.outpc_rows * g.n_embd) : nullptr;
     const size_t ts = std::min(T, sub);   // the shared expert's sub-batch
     b.sh_g = c.take<float>(ts * FF);
     b.sh_u = c.take<float>(ts * FF);
@@ -2362,9 +2374,12 @@ static std::pair<size_t, size_t> chunk_bytes(const Glm5Geometry& g, size_t T, bo
         uni = std::max(uni, m.off);
 #ifdef STRATA_USE_MUSA
         if ((int64_t) 2 * g.n_ff_exp <= (int64_t) g.n_embd && T >= 2048) {
+            const int bp_env = getenv("MAYA_GLM_PREFILL_BAND_P") ? std::atoi(getenv("MAYA_GLM_PREFILL_BAND_P")) : 0;
+            const size_t bp_n = (size_t) (bp_env > 0 ? std::min(bp_env, 32) : 12);
+            const size_t mr = std::max<size_t>(bp_n * 256, 2048);
             const size_t sh_off = (size_t) ((uintptr_t) mb.sh_g);
-            const size_t stage_b = (size_t) 14 * 2 * g.n_ff_exp * g.n_embd * 2 +
-                                   (size_t) 4096 * g.n_embd * 2 + (size_t) 4096 * g.n_embd * 4 + 4096;
+            const size_t stage_b = bp_n * 2 * g.n_ff_exp * g.n_embd * 2 +
+                                   mr * g.n_embd * 2 + mr * g.n_embd * 4 + 4096;
             uni = std::max(uni, sh_off + stage_b);
         }
 #endif
@@ -3674,7 +3689,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     }
                 }
                 static const bool bf16_tc = env_opt_in("MAYA_GLM_PF_BF16_TC");
-                if (bf16_tc && (size_t) S->w16_elems >= (size_t) DI * HD + (size_t) tn * HD + 256) {
+                const bool use_bf16_tc = bf16_tc && (size_t) S->w16_elems >= (size_t) DI * HD + (size_t) tn * HD + 256;
+                if (use_bf16_tc) {
                     const auto bf16_w = [](const uint16_t* p) { WSlot w{}; w.q = p; w.type = gf::kTypeBF16; return w; };
                     hgemm_q(bf16_w(Ly.f_a), HD, E, x16, E, B.fa, HD, tn, 0.0f);
                     hgemm_q(bf16_w(Ly.g_a), HD, E, x16, E, B.ga, HD, tn, 0.0f);
@@ -3686,11 +3702,6 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, DI, tn, HD, &one, S->w16, CUDA_R_16F, HD,
                                          x_tmp, CUDA_R_16F, HD, &zero, B.g1, CUDA_R_32F, DI, CUBLAS_COMPUTE_32F,
                                          CUBLAS_GEMM_DEFAULT_TENSOR_OP), "f_b f16");
-                    pf_f32_to_f16_vec4<<<(unsigned) ((fn4 + 255) / 256), 256, 0, s>>>(B.ga, (__half*) x_tmp, fn4);
-                    gb::bf16_to_f16(Ly.g_b, S->w16, (int64_t) DI * HD, s);
-                    blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, DI, tn, HD, &one, S->w16, CUDA_R_16F, HD,
-                                         x_tmp, CUDA_R_16F, HD, &zero, B.g2, CUDA_R_32F, DI, CUBLAS_COMPUTE_32F,
-                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP), "g_b f16");
                 } else
 #endif
                 {
@@ -3708,7 +3719,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 gb::kda_conv_state(pr, cst, tn, DI, g.d_conv, s);
 #endif
                 sgemm_bf16(Ly.f_b, DI, HD, B.fa, HD, B.g1, DI, tn, 1.0f);
+#ifndef STRATA_USE_MUSA
                 sgemm_bf16(Ly.g_b, DI, HD, B.ga, HD, B.g2, DI, tn, 1.0f);
+#endif
                 }
                 S->mark("kda_proj", s);
                 // the recurrence over n_head x 4 blocks (kda_rec_split: the value columns are independent) instead of
@@ -3732,8 +3745,27 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                         gb::kda_rec(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, rs,
                                     B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, ro, s);
                     }
+#ifdef STRATA_USE_MUSA
+                    // Deferred B.g2 (= B.conv[1]): run prep+rec first, then g_b GEMM, then kda_out.
+                    gb::kda_rec_split(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, Sl,
+                                      nullptr, Ly.ssm_norm, g.norm_eps, g.n_head, tn, nullptr, s, kda_split);
+                    if (use_bf16_tc) {
+                        uint16_t* const x_tmp = S->w16 + (((size_t) DI * HD + 127u) & ~(size_t) 127u);
+                        const size_t fn4 = (size_t) tn * HD / 4;
+                        pf_f32_to_f16_vec4<<<(unsigned) ((fn4 + 255) / 256), 256, 0, s>>>(B.ga, (__half*) x_tmp, fn4);
+                        gb::bf16_to_f16(Ly.g_b, S->w16, (int64_t) DI * HD, s);
+                        blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, DI, tn, HD, &one, S->w16, CUDA_R_16F, HD,
+                                             x_tmp, CUDA_R_16F, HD, &zero, B.g2, CUDA_R_32F, DI, CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP), "g_b f16");
+                    } else {
+                        sgemm_bf16(Ly.g_b, DI, HD, B.ga, HD, B.g2, DI, tn, 1.0f);
+                    }
+                    gb::kda_rec_split(nullptr, nullptr, B.conv[2], nullptr, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, Sl,
+                                      B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s, kda_split);
+#else
                     gb::kda_rec_split(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, Sl,
                                       B.g2, Ly.ssm_norm, g.norm_eps, g.n_head, tn, B.out16, s, kda_split);
+#endif
                     if (rs != nullptr && ro != nullptr) {
                         std::vector<float> a1(sn), a2(sn);
                         std::vector<__half> o1(on), o2(on);
@@ -4244,7 +4276,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         static const int band_pan = [] {   // the merged call's row-panel target inside a band
             const char* v = getenv("MAYA_GLM_PREFILL_BAND_P");
             const int n = v != nullptr ? std::atoi(v) : 0;
+#ifdef STRATA_USE_MUSA
+            return n > 0 ? std::min(n, 32) : 12;   // 12x16 = 192 CTAs = 4.000 exact waves on 48-SM S4000
+#else
             return n > 0 ? std::min(n, 32) : 14;
+#endif
         }();
         std::vector<int> rperm;   // (band_pack) the resident row space's slot order, see pass 2
         {
@@ -5140,7 +5176,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         const int bn_alloc = kBatchCap > 0 ? kBatchCap : (batch_merged ? (band_pack ? band_pan : 16) : kB);
 #ifdef STRATA_USE_MUSA
         const bool compact_stage = batch_merged && ((int64_t) 2 * nff <= (int64_t) E);
-        const size_t max_stage_rows = compact_stage ? (size_t) std::max(4096, kRowCap) : (size_t) bn_alloc * (size_t) kRowCap;
+        const size_t max_stage_rows = compact_stage ? (size_t) std::max(bn_alloc * 256, kRowCap) : (size_t) bn_alloc * (size_t) kRowCap;
 #else
         const bool compact_stage = false;
         const size_t max_stage_rows = (size_t) bn_alloc * (size_t) kRowCap;
@@ -5498,7 +5534,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 // bit-identical to their per-expert originals but could not settle the gather's own reference, so
                 // only the two verified kernels are merged.  It is 2 launches a batch either way.)
 #ifdef STRATA_USE_MUSA
-                if (one_d_a_batch && !rows_f16_stub() && (E & 3) == 0) {
+                if (one_d_a_batch && !rows_f16_stub() && g.arch != GlmArch::GlmDsa && (E & 7) == 0) {
+                    rows_f16_batch_from_x16_vec8<<<dim3((unsigned) (((E >> 3) + 255) / 256),
+                                                        (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
+                        S->x16, M.row_tok + r0 + batch[0].a, b.x16, brows, (int) E);
+                } else if (one_d_a_batch && !rows_f16_stub() && (E & 3) == 0) {
                     rows_f16_batch_vec4<<<dim3((unsigned) (((E >> 2) + 255) / 256),
                                                (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
                         S->x, M.row_tok + r0 + batch[0].a, b.x16, brows, (int) E);
@@ -6048,7 +6088,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         // the other part's sum: its pieces up into the last T rows of OUTPc as each lands (after the CPU rows' upload on
         // this copy stream), added below after the combine
-        float* const calc_sum = M.OUTPc + (size_t) (M.outpc_rows - T) * E;
+        float* const calc_sum = (calc_run && M.OUTPc != nullptr && M.outpc_rows >= (size_t) T) ? (M.OUTPc + (size_t) (M.outpc_rows - T) * E) : nullptr;
         if (calc_run) {
             calc_th.join();
             if (!calc_ok) {

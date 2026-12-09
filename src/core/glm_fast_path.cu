@@ -6342,6 +6342,10 @@ static const char* const kQDigName[QDig::kN] = {
 }  // namespace
 
 bool Glm5Model::spec_bnd_due() {
+    if (fast_ != nullptr && fast_->complete && !fast_->bg_hold &&
+        fast_->draining.empty() && fast_->bg.empty() &&
+        fast_->expected == fast_->processed.load(std::memory_order_acquire))
+        return false;
     static const int every = [] {
         const char* v = getenv("MAYA_GLM_SPEC_BOUNDARY_N");
         return v != nullptr ? std::max(1, std::atoi(v)) : 1;
@@ -6353,6 +6357,9 @@ bool Glm5Model::spec_bnd_due() {
 bool Glm5Model::fast_boundary(std::string& err) {
     FastState* F = fast_;
     if (F == nullptr || F->lp.empty() || F->rc.empty()) return true;
+    if (F->complete && !F->bg_hold && F->draining.empty() && F->bg.empty() &&
+        F->expected == F->processed.load(std::memory_order_acquire))
+        return F->route_ok(err);
     // Also catches an asynchronous failure before waiting for routes that may never have been published.
     if (!glmfast::cuda_ok(cudaStreamSynchronize(F->cs), "glm boundary compute", err) || !F->route_ok(err))
         return false;

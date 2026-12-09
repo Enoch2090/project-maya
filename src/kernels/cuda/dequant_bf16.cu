@@ -954,9 +954,10 @@ moe_down_iq4xs_se64_musa_kernel(const MoeDev d, int k, int n_embd, int n_ff, siz
                 sum_a  = __dp4a(p1, 0x01010101u, sum_a);
             }
             const int sumi = (int) sum_ab - 128 * (int) sum_a - 128 * sw + 524288;
-            const int ls = ((bq4->scales_l[ki >> 1] >> ((ki & 1) << 2)) & 0x0F) |
-                           (((bq4->scales_h >> (2 * ki)) & 0x03) << 4);
-            acc[r] += __half2float(bq4->d) * wxd * (float) (sumi * (ls - 32));
+            const uint2 hdr = *(const uint2*) bq4;
+            const int ls = (int) (((hdr.y >> (4 * ki)) & 0x0Fu) |
+                                  ((((hdr.x >> 16) >> (2 * ki)) & 0x03u) << 4));
+            acc[r] += __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu))) * wxd * (float) (sumi * (ls - 32));
         }
     }
     const int subw = l64 >> 5, lane = l64 & 31;
@@ -1063,6 +1064,97 @@ moe_down_q5k_musa_kernel(const MoeDev d, int k, int n_embd, int n_ff, size_t dow
     }
 }
 
+// Same-expert 128-lane coherent Q5_K moe_down: BS=256 (2 groups x 128 lanes, NR=4 -> 8 rows/block).
+// 128 lanes cover all 8 superblocks of n_ff=2048 in 1 pass (16 lanes/superblock).
+__global__ void __launch_bounds__(256)
+moe_down_q5k_se128_musa_kernel(const MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
+                               const block_q8_1_res* __restrict__ hq,
+                               const float* __restrict__ sh_out, float* __restrict__ out,
+                               const uint8_t* __restrict__ gbase = nullptr) {
+    if (d.skip != nullptr && *d.skip) return;
+    constexpr int NR = 4;
+    constexpr int NG = 2;
+    __shared__ unsigned long long s_ptr[8];
+    __shared__ float s_w[8];
+    __shared__ float s_red[NG][NR][4];
+
+    const int tid = (int) threadIdx.x;
+    if (tid < 8) {
+        s_ptr[tid] = tid < k ? d.plan_ptr[tid] : 0ull;
+        s_w[tid] = tid < k ? d.plan_w[tid] : 0.0f;
+    }
+    __syncthreads();
+
+    const int grp = tid >> 7, l128 = tid & 127;
+    const int kbx = l128 >> 4, l16 = l128 & 15;
+    const int j = l16 >> 2, qoff = l16 & 3;
+    const int bq8_offset = j * 2;
+    const int jm = j & 1;
+    const uint32_t hi = uint32_t(-int32_t(j >= 2));
+    const int r0 = ((int) blockIdx.x * NG + grp) * NR;
+    const size_t drb = (size_t) (n_ff >> 8) * sizeof(block_q5_K_m);
+    float acc[NR] = {0.0f, 0.0f, 0.0f, 0.0f};
+
+    for (int e = 0; e < k; ++e) {
+        const unsigned long long ptr = s_ptr[e];
+        if (ptr == 0ull) continue;
+        const uint8_t* base = gbase + (size_t) ptr + down_off;
+        const float we = s_w[e];
+        const block_q8_1_res* xbase = hq + (size_t) e * 64 + kbx * 8 + bq8_offset;
+        unsigned wu[4];
+        float d8[2];
+        int dot2[2];
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            d8[i] = we * __low2float(xbase[i].ds);
+            const int* q8 = (const int*) xbase[i].qs + qoff;
+            wu[2 * i] = (unsigned) q8[0] ^ 0x80808080u;
+            wu[2 * i + 1] = (unsigned) q8[4] ^ 0x80808080u;
+            dot2[i] = (int) __dp4a(0x01010101u, wu[2 * i], __dp4a(0x01010101u, wu[2 * i + 1], 0u)) - 1024;
+        }
+#pragma unroll
+        for (int r = 0; r < NR; ++r) {
+            const block_q5_K_m* bq5 = (const block_q5_K_m*) (base + (size_t) (r0 + r) * drb) + kbx;
+            const int* ql = (const int*) (bq5->qs + 16 * bq8_offset + 4 * qoff);
+            const int* qh = (const int*) (bq5->qh + 4 * qoff);
+            const int vl0 = ql[0], vl1 = ql[4];
+            const int vh0 = qh[0] >> bq8_offset, vh1 = qh[4] >> bq8_offset;
+            const uint16_t* scales = (const uint16_t*) bq5->scales;
+            const uint32_t s0 = scales[jm], s2 = scales[jm + 2], s4 = scales[jm + 4];
+            uint16_t aux[2];
+            aux[0] = uint16_t(((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+            aux[1] = uint16_t(((s2 & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi));
+            const uint8_t* sc = (const uint8_t*) aux;
+            const uint8_t* m = sc + 2;
+            float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const unsigned uv0 = (unsigned) (((vl0 >> (4 * i)) & 0x0f0f0f0f) | (((vh0 >> i) << 4) & 0x10101010));
+                const unsigned uv1 = (unsigned) (((vl1 >> (4 * i)) & 0x0f0f0f0f) | (((vh1 >> i) << 4) & 0x10101010));
+                const int dot1 = (int) __dp4a(uv0, wu[2 * i], __dp4a(uv1, wu[2 * i + 1], 0u)) -
+                                 128 * (int) __dp4a(uv0 + uv1, 0x01010101u, 0u);
+                sumf_d += d8[i] * (dot1 * sc[i]);
+                sumf_m += d8[i] * (dot2[i] * m[i]);
+            }
+            const float2 dmf = __half22float2(bq5->dm);
+            acc[r] += dmf.x * sumf_d - dmf.y * sumf_m;
+        }
+    }
+    const int subw = l128 >> 5, lane = l128 & 31;
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        const float v = res_warp_sum(acc[r]);
+        if (lane == 0) s_red[grp][r][subw] = v;
+    }
+    __syncthreads();
+    if (l128 < NR) {
+        const int r = r0 + l128;
+        float m = s_red[grp][l128][0] + s_red[grp][l128][1] + s_red[grp][l128][2] + s_red[grp][l128][3];
+        if (*d.cpu_flag) m += d.cpu_part[r];
+        out[r] = m + (sh_out != nullptr ? sh_out[r] : 0.0f);
+    }
+}
+
 }  // namespace
 
 bool moe_down_musa(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, size_t down_off,
@@ -1081,8 +1173,13 @@ bool moe_down_musa(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, 
         return true;
     }
     if (d_type == 13) {
-        moe_down_q5k_musa_kernel<<<(unsigned) (n_embd / 2), 256, 0, s>>>(
-            d, k, n_embd, n_ff, down_off, (const block_q8_1_res*) hq, sh_out, out);
+        if (n_ff == 2048 && (n_embd & 7) == 0 && k <= 8) {
+            moe_down_q5k_se128_musa_kernel<<<(unsigned) (n_embd / 8), 256, 0, s>>>(
+                d, k, n_embd, n_ff, down_off, (const block_q8_1_res*) hq, sh_out, out);
+        } else {
+            moe_down_q5k_musa_kernel<<<(unsigned) (n_embd / 2), 256, 0, s>>>(
+                d, k, n_embd, n_ff, down_off, (const block_q8_1_res*) hq, sh_out, out);
+        }
         return true;
     }
     return false;

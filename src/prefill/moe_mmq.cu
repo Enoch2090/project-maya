@@ -1176,8 +1176,11 @@ __global__ void __launch_bounds__(512) deq_iq4xs_multi_ssrc_kernel(DeqSrcs srcs,
     const int t16 = tid & 15;
     const int ib = t16 >> 1, hi_p = t16 & 1;
     const block_iq4_xs* x = (const block_iq4_xs*) (gbase + (size_t) srcs.p[k]) + sb;
-    const float d = __half2float(x->d) *
-                    (float) ((((x->scales_l[ib >> 1] >> (4 * (ib & 1))) & 0xf) | (((x->scales_h >> (2 * ib)) & 3) << 4)) - 32);
+    const uint2 hdr = *(const uint2*) x;
+    const uint16_t d16 = (uint16_t) (hdr.x & 0xFFFFu);
+    const uint32_t sh = hdr.x >> 16, sl = hdr.y;
+    const float d = __half2float(__ushort_as_half(d16)) *
+                    (float) ((int) (((sl >> (4 * ib)) & 0xFu) | (((sh >> (2 * ib)) & 3u) << 4)) - 32);
     const uint2 ww = ((const uint2*) (x->qs + 16 * ib))[hi_p];
     half2 lo[4], hi[4];
     const uint32_t w0 = ww.x, w1 = ww.y;

@@ -3017,46 +3017,45 @@ void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
                    float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split) {
     if (T <= 0) return;
+    if (q != nullptr) {
 #ifdef STRATA_USE_MUSA
-    if ((((uintptr_t) q) & 15u) == 0 && (((uintptr_t) k) & 15u) == 0 &&
-        (((uintptr_t) g1_raw) & 15u) == 0 && (((uintptr_t) dt_bias) & 15u) == 0) {
-        kda_prep_fast_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
-            q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);
-    } else
+        if ((((uintptr_t) q) & 15u) == 0 && (((uintptr_t) k) & 15u) == 0 &&
+            (((uintptr_t) g1_raw) & 15u) == 0 && (((uintptr_t) dt_bias) & 15u) == 0) {
+            kda_prep_fast_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
+                q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);
+        } else
 #endif
-    kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
-                                                                         n_head);
+        kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
+                                                                             n_head);
 #ifdef STRATA_USE_MUSA
-    static const int kda_fast = [] {
-        const char* ev = std::getenv("MAYA_GLM_KDA_FAST");
-        if (ev == nullptr || ev[0] == 0) return 2;
-        return std::atoi(ev);
-    }();
-    if (kda_fast >= 2) {
-        #ifdef STRATA_USE_MUSA
-        kda_rec_bt8_s2_musa_kernel<<<dim3((unsigned) n_head, 2), 256, 0, s>>>(
-            q, k, v, g1_raw, beta_raw, state, n_head, T);
-#else
-        kda_rec_l16_r4_musa_kernel<<<dim3((unsigned) n_head, 4), 128, 0, s>>>(
-            q, k, v, g1_raw, beta_raw, state, n_head, T);
+        static const int kda_fast = [] {
+            const char* ev = std::getenv("MAYA_GLM_KDA_FAST");
+            if (ev == nullptr || ev[0] == 0) return 2;
+            return std::atoi(ev);
+        }();
+        if (kda_fast >= 2) {
+            kda_rec_bt8_s2_musa_kernel<<<dim3((unsigned) n_head, 2), 256, 0, s>>>(
+                q, k, v, g1_raw, beta_raw, state, n_head, T);
+        } else if (kda_fast == 1) {
+            kda_rec_split_musa_kernel<512, 16, 8><<<dim3((unsigned) n_head, 8), 512, 0, s>>>(
+                q, k, v, g1_raw, beta_raw, state, n_head, T);
+        } else
 #endif
-    } else if (kda_fast == 1) {
-        kda_rec_split_musa_kernel<512, 16, 8><<<dim3((unsigned) n_head, 8), 512, 0, s>>>(
-            q, k, v, g1_raw, beta_raw, state, n_head, T);
-    } else
-#endif
-    if (kv_split == 8)
-        kda_rec_split_kernel<16><<<dim3((unsigned) n_head, 8), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
-    else
-        kda_rec_split_kernel<32><<<dim3((unsigned) n_head, 4), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
+        if (kv_split == 8)
+            kda_rec_split_kernel<16><<<dim3((unsigned) n_head, 8), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
+        else
+            kda_rec_split_kernel<32><<<dim3((unsigned) n_head, 4), 256, 0, s>>>(q, k, v, g1_raw, beta_raw, state, n_head, T);
+    }
+    if (g2_raw != nullptr && out16 != nullptr) {
 #ifdef STRATA_USE_MUSA
-    if ((((uintptr_t) v) & 15u) == 0 && (((uintptr_t) g2_raw) & 15u) == 0 &&
-        (((uintptr_t) norm_w) & 15u) == 0 && (((uintptr_t) out16) & 7u) == 0) {
-        kda_out_fast_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
-            v, g2_raw, norm_w, eps, n_head, T, (__half*) out16);
-    } else
+        if ((((uintptr_t) v) & 15u) == 0 && (((uintptr_t) g2_raw) & 15u) == 0 &&
+            (((uintptr_t) norm_w) & 15u) == 0 && (((uintptr_t) out16) & 7u) == 0) {
+            kda_out_fast_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
+                v, g2_raw, norm_w, eps, n_head, T, (__half*) out16);
+        } else
 #endif
-    kda_out_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(v, g2_raw, norm_w, eps, n_head, (__half*) out16);
+        kda_out_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(v, g2_raw, norm_w, eps, n_head, (__half*) out16);
+    }
     check("kda_rec_split");
 }
 
