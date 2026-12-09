@@ -4607,13 +4607,11 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             std::vector<int> bperm;
             if (band_pack) {
                 bperm.reserve((size_t) std::max(0, P.n_main));
-                for (int band = 1; band <= 8; ++band)
-                    for (int sl = 0; sl < P.n_main; ++sl) {
-                        const int c = scnt[(size_t) sl];
-                        if (c <= 0) continue;
-                        const int p = (c + 255) / 256, b = std::min(p, 8);
-                        if (b == band) bperm.push_back(sl);
-                    }
+                for (int sl = 0; sl < P.n_main; ++sl)
+                    if (scnt[(size_t) sl] > 0) bperm.push_back(sl);
+                std::stable_sort(bperm.begin(), bperm.end(), [&](int a, int b) {
+                    return scnt[(size_t) a] < scnt[(size_t) b];
+                });
                 for (int sl = 0; sl < P.n_main; ++sl)
                     if (scnt[(size_t) sl] <= 0) bperm.push_back(sl);
             }

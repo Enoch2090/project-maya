@@ -3871,6 +3871,16 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
         if (same_q6) {
             const MvJob& J0 = jobs[q6_idx[0]];
             const MvJob& J1 = jobs[q6_idx[1]];
+            if (n_q6 == 2 && n_bf == 0 && J0.n_out >= 32768 && J0.n_in == 4096) {
+                // Wave 15: NR=2 (16 rows/blk, 688 GB/s) for large 2-way Q6_U8 (MTP sub-vocab head_mv)
+                mv_q6u8_single_kt_512_kernel<2, 16, 2><<<(unsigned) ((J0.n_out + 15) / 16), 512, 0, s>>>(
+                    (const block_q6_u8_musa*) J0.w, (const block_q8_1_res*) J0.xq, J0.y, nullptr, J0.alpha,
+                    J0.n_out, J0.n_in, skip);
+                mv_q6u8_single_kt_512_kernel<2, 16, 1><<<(unsigned) ((J1.n_out + 7) / 8), 512, 0, s>>>(
+                    (const block_q6_u8_musa*) J1.w, (const block_q8_1_res*) J1.xq, J1.y, nullptr, J1.alpha,
+                    J1.n_out, J1.n_in, skip);
+                return cudaGetLastError() == cudaSuccess;
+            }
             if (n_q6 == 2) {
                 const int blks = (J0.n_out + 7) / 8 + (J1.n_out + 7) / 8;
                 mv_q6u8_nway_ksp2_512_kernel<2><<<(unsigned) blks, 512, 0, s>>>(

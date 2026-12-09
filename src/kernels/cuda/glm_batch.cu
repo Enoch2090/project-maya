@@ -3013,9 +3013,9 @@ kda_rec_l16_r4_musa_kernel(const float* __restrict__ qn, const float* __restrict
 }
 
 #ifdef STRATA_USE_MUSA
-// Shared-memory token-batched KDA recurrence (BT=8, 2 splits/head, BS=256, 12 KB smem):
-// 2x fewer global q/k/d reads, coalesced float4 bursts, precomputed beta sigmoid, 1.56x faster and bit-exact.
-__global__ void __launch_bounds__(256)
+// Wave 15: Shared-memory token-batched KDA recurrence (BT=8, 2 splits/head, BS=512, R=2, 12 KB smem):
+// Half the register pressure per thread vs R=4/BS=256 (1.09x faster: 10.54 -> 9.67 ms, bit-exact).
+__global__ void __launch_bounds__(512)
 kda_rec_bt8_s2_musa_kernel(const float* __restrict__ qn, const float* __restrict__ kn,
                            float* __restrict__ v, const float* __restrict__ dec,
                            const float* __restrict__ beta_raw, float* __restrict__ state,
@@ -3023,7 +3023,7 @@ kda_rec_bt8_s2_musa_kernel(const float* __restrict__ qn, const float* __restrict
     constexpr int HD = 128, BT = 8, J_PER_BLK = 64;
     const int h = (int) blockIdx.x, tid = (int) threadIdx.x;
     const int grp = tid >> 4, gi = tid & 15;
-    const int j0 = (int) blockIdx.y * J_PER_BLK + grp * 4;
+    const int j0 = (int) blockIdx.y * J_PER_BLK + grp * 2;
     const int DI = n_head * HD;
     float* Sh = state + (size_t) h * HD * HD;
     const int i0 = gi * 8;
@@ -3031,9 +3031,9 @@ kda_rec_bt8_s2_musa_kernel(const float* __restrict__ qn, const float* __restrict
     __shared__ float4 sq[BT][32], sk[BT][32], sd[BT][32];
     __shared__ float sb[BT];
 
-    float reg[4][8];
+    float reg[2][8];
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < 2; ++r) {
 #pragma unroll
         for (int ii = 0; ii < 8; ++ii) reg[r][ii] = Sh[(i0 + ii) * HD + (j0 + r)];
     }
@@ -3057,11 +3057,11 @@ kda_rec_bt8_s2_musa_kernel(const float* __restrict__ qn, const float* __restrict
             const float4 k0 = sk[lt][gi * 2 + 0], k1 = sk[lt][gi * 2 + 1];
             const float4 d0 = sd[lt][gi * 2 + 0], d1 = sd[lt][gi * 2 + 1];
             const size_t voff = (size_t) (t0 + lt) * DI + (size_t) h * HD + j0;
-            const float4 v4 = *(const float4*) (v + voff);
-            const float vj[4] = {v4.x, v4.y, v4.z, v4.w};
-            float A[4];
+            const float2 v2 = *(const float2*) (v + voff);
+            const float vj[2] = {v2.x, v2.y};
+            float A[2];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 2; ++r) {
                 reg[r][0]*=d0.x; reg[r][1]*=d0.y; reg[r][2]*=d0.z; reg[r][3]*=d0.w;
                 reg[r][4]*=d1.x; reg[r][5]*=d1.y; reg[r][6]*=d1.z; reg[r][7]*=d1.w;
                 A[r] = reg[r][0]*k0.x + reg[r][1]*k0.y + reg[r][2]*k0.z + reg[r][3]*k0.w
@@ -3070,11 +3070,11 @@ kda_rec_bt8_s2_musa_kernel(const float* __restrict__ qn, const float* __restrict
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) A[r] += __shfl_xor_sync(0xffffffffu, A[r], o);
+                for (int r = 0; r < 2; ++r) A[r] += __shfl_xor_sync(0xffffffffu, A[r], o);
             }
-            float O[4];
+            float O[2];
 #pragma unroll
-            for (int r = 0; r < 4; ++r) {
+            for (int r = 0; r < 2; ++r) {
                 const float dl = b * (vj[r] - A[r]);
                 reg[r][0]+=k0.x*dl; reg[r][1]+=k0.y*dl; reg[r][2]+=k0.z*dl; reg[r][3]+=k0.w*dl;
                 reg[r][4]+=k1.x*dl; reg[r][5]+=k1.y*dl; reg[r][6]+=k1.z*dl; reg[r][7]+=k1.w*dl;
@@ -3084,15 +3084,15 @@ kda_rec_bt8_s2_musa_kernel(const float* __restrict__ qn, const float* __restrict
 #pragma unroll
             for (int o = 8; o > 0; o >>= 1) {
 #pragma unroll
-                for (int r = 0; r < 4; ++r) O[r] += __shfl_xor_sync(0xffffffffu, O[r], o);
+                for (int r = 0; r < 2; ++r) O[r] += __shfl_xor_sync(0xffffffffu, O[r], o);
             }
-            if (gi == 0) *(float4*) (v + voff) = make_float4(O[0], O[1], O[2], O[3]);
+            if (gi == 0) *(float2*) (v + voff) = make_float2(O[0], O[1]);
         }
         __syncthreads();
     }
 
 #pragma unroll
-    for (int r = 0; r < 4; ++r) {
+    for (int r = 0; r < 2; ++r) {
 #pragma unroll
         for (int ii = 0; ii < 8; ++ii) Sh[(i0 + ii) * HD + (j0 + r)] = reg[r][ii];
     }
@@ -3185,7 +3185,7 @@ void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_
             return std::atoi(ev);
         }();
         if (kda_fast >= 2) {
-            kda_rec_bt8_s2_musa_kernel<<<dim3((unsigned) n_head, 2), 256, 0, s>>>(
+            kda_rec_bt8_s2_musa_kernel<<<dim3((unsigned) n_head, 2), 512, 0, s>>>(
                 q, k, v, g1_raw, beta_raw, state, n_head, T);
         } else if (kda_fast == 1) {
             kda_rec_split_musa_kernel<512, 16, 8><<<dim3((unsigned) n_head, 8), 512, 0, s>>>(
