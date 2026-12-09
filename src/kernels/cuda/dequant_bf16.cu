@@ -593,11 +593,142 @@ moe_route_resident_kernel(const ResidentRouteArgs a) {
     }
 }
 
+// Wave 19: Direct-pointer 3-way parallel moe_route_resident (4x864 for E=288, k<=8):
+// Preserves addrspace(1) global loads and cuts O(288) rank scan from 72 -> 24 float4 iters (-0.42 ms/tok, bit-exact).
+__global__ void __launch_bounds__(864)
+moe_route_resident_pway3_musa_kernel(const float* __restrict__ logits, const float* __restrict__ bias,
+                                     int k, float w_scale, int norm_w, int layer, int norm_mode,
+                                     const float* __restrict__ sh_gate, const float* __restrict__ sh_up,
+                                     float sh_limit, int n_ff_sh, block_q8_1_res* __restrict__ sh_hq,
+                                     const unsigned long long* __restrict__ tab,
+                                     unsigned long long* __restrict__ plan_ptr,
+                                     float* __restrict__ plan_w, int* __restrict__ plan_id,
+                                     unsigned long long* __restrict__ exp_ptr,
+                                     const unsigned long long* __restrict__ exp_table,
+                                     int* __restrict__ cpu_flag, volatile int* __restrict__ route_error,
+                                     int* __restrict__ route_err_d, const int* __restrict__ skip) {
+    if (skip != nullptr && *skip) return;
+    constexpr int E = 288, BS = 864, P = 3, Q_PER = 24;
+    const int tid = (int) threadIdx.x, lane = tid & 31;
+    if (blockIdx.x > 0) {
+        const int i = ((int) blockIdx.x - 1) * BS + tid;
+        if (i >= n_ff_sh) return;
+        const float g = fminf(sh_gate[i], sh_limit);
+        const float u = fminf(fmaxf(sh_up[i], -sh_limit), sh_limit);
+        res_q8_1_store_warp((g / (1.0f + __expf(-g))) * u, sh_hq + (i >> 5), lane);
+        return;
+    }
+    __shared__ float s_p[E];
+    __shared__ __align__(16) float s_sel[E];
+    __shared__ uint16_t s_rk[P][E];
+    __shared__ int s_ids[8];
+    __shared__ int bad;
+    if (tid == 0) {
+        bad = (route_err_d != nullptr && *route_err_d != 0) ? 1 : 0;
+        if (cpu_flag != nullptr) *cpu_flag = 0;
+    }
+    if (tid < k) s_ids[tid] = -1;
+    __syncthreads();
+    if (tid < E) {
+        const float lg = logits[tid];
+        const float p = 1.0f / (1.0f + expf(-lg));
+        const float sel = bias != nullptr ? p + bias[tid] : p;
+        s_p[tid] = p;
+        s_sel[tid] = sel;
+        if (!isfinite(lg) || !isfinite(sel)) atomicMax(&bad, 1);
+    }
+    __syncthreads();
+    if (bad == 0) {
+        const int part = tid / E;
+        const int e = tid - part * E;
+        const float v = s_sel[e];
+        const int q0 = part * Q_PER, q1 = q0 + Q_PER;
+        const int e_q = e >> 2;
+        int r0 = 0, r1 = 0, r2 = 0, r3 = 0;
+        const float4* s4 = (const float4*) s_sel;
+        if (e_q < q0) {
+#pragma unroll 4
+            for (int q = q0; q < q1; ++q) {
+                const float4 f = s4[q];
+                r0 += (f.x > v); r1 += (f.y > v); r2 += (f.z > v); r3 += (f.w > v);
+            }
+        } else if (e_q >= q1) {
+#pragma unroll 4
+            for (int q = q0; q < q1; ++q) {
+                const float4 f = s4[q];
+                r0 += (f.x >= v); r1 += (f.y >= v); r2 += (f.z >= v); r3 += (f.w >= v);
+            }
+        } else {
+            for (int q = q0; q < e_q; ++q) {
+                const float4 f = s4[q];
+                r0 += (f.x >= v); r1 += (f.y >= v); r2 += (f.z >= v); r3 += (f.w >= v);
+            }
+            const int j0 = e_q * 4;
+            for (int j = j0; j < j0 + 4; ++j) {
+                const float o = s_sel[j];
+                r0 += (o > v) || (o == v && j < e);
+            }
+            for (int q = e_q + 1; q < q1; ++q) {
+                const float4 f = s4[q];
+                r0 += (f.x > v); r1 += (f.y > v); r2 += (f.z > v); r3 += (f.w > v);
+            }
+        }
+        s_rk[part][e] = (uint16_t) (r0 + r1 + r2 + r3);
+        __syncthreads();
+        if (tid < E) {
+            const int tot = (int) s_rk[0][tid] + (int) s_rk[1][tid] + (int) s_rk[2][tid];
+            if (tot < k) s_ids[tot] = tid;
+        }
+    }
+    __syncthreads();
+    if (tid >= 32) return;
+    const int my_id = (lane < k) ? s_ids[lane] : 0;
+    const unsigned int bad_id = __ballot_sync(0xffffffffu, lane < k && (my_id < 0 || my_id >= E));
+    if (bad != 0 || bad_id != 0u) {
+        if (lane == 0) {
+            if (route_error != nullptr && *route_error == 0) *route_error = 4 * layer + 1;
+            if (route_err_d != nullptr && *route_err_d == 0) *route_err_d = 4 * layer + 1;
+            __threadfence_system();
+        }
+        if (lane < k) {
+            plan_ptr[lane] = 0ull;
+            plan_w[lane] = 0.0f;
+            plan_id[lane] = -1;
+            if (exp_ptr != nullptr) exp_ptr[lane] = 0ull;
+        }
+        return;
+    }
+    if (lane < k) {
+        double sum = 0.0;
+        for (int i = 0; i < k; ++i) sum += (double) s_p[s_ids[i]];
+        const float inv_w = (float) (!norm_w ? 1.0
+                                             : norm_mode == kRouteNormHf ? 1.0 / (sum + 1e-20)
+                                             : 1.0 / (sum > 6.103515625e-5 ? sum : 6.103515625e-5));
+        const size_t key = (size_t) layer * (size_t) E + (size_t) my_id;
+        plan_ptr[lane] = tab[key];
+        plan_w[lane] = (float) ((double) s_p[my_id] * inv_w * w_scale);
+        plan_id[lane] = my_id;
+        if (exp_ptr != nullptr)
+            exp_ptr[lane] = exp_table != nullptr ? exp_table[key] : 0ull;
+    }
+}
+
 }  // namespace
 
 void moe_route_resident(const float* logits, const float* bias, int n_expert, int k, float w_scale, bool norm_w,
                         int layer, const MoeDev& d, const float* sh_gate, const float* sh_up, float sh_limit,
                         int n_ff_sh, void* sh_hq, int norm_mode, const int* skip, cudaStream_t s) {
+#ifdef STRATA_USE_MUSA
+    if (n_expert == 288 && k <= 8) {
+        const int nb = 1 + (n_ff_sh > 0 && sh_hq != nullptr ? (n_ff_sh + 863) / 864 : 0);
+        moe_route_resident_pway3_musa_kernel<<<nb, 864, 0, s>>>(
+            logits, bias, k, w_scale, norm_w ? 1 : 0, layer, norm_mode,
+            sh_gate, sh_up, sh_limit, n_ff_sh, (block_q8_1_res*) sh_hq,
+            d.tab, d.plan_ptr, d.plan_w, d.plan_id, d.exp_ptr, d.exp_table,
+            d.cpu_flag, d.route_error, d.route_err_d, skip);
+        return;
+    }
+#endif
     ResidentRouteArgs a{logits, bias, n_expert, k, w_scale, norm_w ? 1 : 0, layer, d,
                         sh_gate, sh_up, sh_limit, n_ff_sh, (block_q8_1_res*) sh_hq, norm_mode, skip};
     const int nb = 1 + (n_ff_sh > 0 && sh_hq != nullptr ? (n_ff_sh + kResRouteThreads - 1) / kResRouteThreads : 0);
@@ -3886,14 +4017,20 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
         if (same_q6) {
             const MvJob& J0 = jobs[q6_idx[0]];
             const MvJob& J1 = jobs[q6_idx[1]];
-            if (n_q6 == 2 && n_bf == 0 && J0.n_out >= 32768 && J0.n_in == 4096) {
-                // Wave 15: NR=2 (16 rows/blk, 688 GB/s) for large 2-way Q6_U8 (MTP sub-vocab head_mv)
+            if (n_q6 == 2 && n_bf == 0 && J0.n_out >= 8192 && J0.n_in == 4096) {
+                // Wave 15/19: NR=2 uint4 contiguous-K (688 GB/s) for large 2-way Q6_U8 (MTP head_mv & dense_gu_mv)
                 mv_q6u8_single_kt_512_kernel<2, 16, 2><<<(unsigned) ((J0.n_out + 15) / 16), 512, 0, s>>>(
                     (const block_q6_u8_musa*) J0.w, (const block_q8_1_res*) J0.xq, J0.y, nullptr, J0.alpha,
                     J0.n_out, J0.n_in, skip);
-                mv_q6u8_single_kt_512_kernel<2, 16, 1><<<(unsigned) ((J1.n_out + 7) / 8), 512, 0, s>>>(
-                    (const block_q6_u8_musa*) J1.w, (const block_q8_1_res*) J1.xq, J1.y, nullptr, J1.alpha,
-                    J1.n_out, J1.n_in, skip);
+                if (J1.n_out >= 8192) {
+                    mv_q6u8_single_kt_512_kernel<2, 16, 2><<<(unsigned) ((J1.n_out + 15) / 16), 512, 0, s>>>(
+                        (const block_q6_u8_musa*) J1.w, (const block_q8_1_res*) J1.xq, J1.y, nullptr, J1.alpha,
+                        J1.n_out, J1.n_in, skip);
+                } else {
+                    mv_q6u8_single_kt_512_kernel<2, 16, 1><<<(unsigned) ((J1.n_out + 7) / 8), 512, 0, s>>>(
+                        (const block_q6_u8_musa*) J1.w, (const block_q8_1_res*) J1.xq, J1.y, nullptr, J1.alpha,
+                        J1.n_out, J1.n_in, skip);
+                }
                 return cudaGetLastError() == cudaSuccess;
             }
             if (n_q6 == 2) {
