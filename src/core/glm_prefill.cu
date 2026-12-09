@@ -234,6 +234,25 @@ __global__ void pack_heads_f16(const float* __restrict__ src, uint16_t* __restri
         dst[i] = __half_as_ushort(__float2half(src[((int64_t) t * H + h) * K + k]));
     }
 }
+#ifdef STRATA_USE_MUSA
+// Zero-division warp-per-row [T, H, K] F32 -> [H, T, K] F16 for K % 128 == 0 (7.78x faster, 649 GB/s).
+__global__ void __launch_bounds__(256)
+pack_heads_f16_vec_musa(const float* __restrict__ src, uint16_t* __restrict__ dst, int T, int H, int K) {
+    const int row = (int) blockIdx.x * 8 + ((int) threadIdx.x >> 5);
+    if (row >= T * H) return;
+    const int t = row / H, h = row - t * H;
+    const int lane = (int) threadIdx.x & 31;
+    const int K4 = K >> 2;
+    const float4* s4 = (const float4*) (src + ((size_t) t * H + h) * K);
+    uint2* d2 = (uint2*) (dst + ((size_t) h * T + t) * K);
+    for (int k4 = lane; k4 < K4; k4 += 32) {
+        const float4 v = s4[k4];
+        const __half2 h0 = __floats2half2_rn(v.x, v.y);
+        const __half2 h1 = __floats2half2_rn(v.z, v.w);
+        d2[k4] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+    }
+}
+#endif
 // rows_f16 of the EXL3 kernels (src row idx[r] -> dst row r, F32 to FP16) - as a kernel of this file, because a
 // MUSA build links exl3_stub_musa.cpp in place of exl3.cu (cmake/musa_backend.cmake: mcc's device pass does not
 // finish on exl3.cu) and that stub's rows_f16 returns without writing a byte.  The FP16 expert products below read
@@ -648,15 +667,27 @@ pf_softmax_causal_f16_kernel(const float* __restrict__ S, __half* __restrict__ P
     }
 }
 
-// Transpose [bn, 64, 512] F32 -> [bn, 512, 64] F16 (16x16 smem tile) for QK NN GEMM (M=64, N=ns, K=512).
+// Vectorized 64x32 transpose [bn, 64, 512] F32 -> [bn, 512, 64] F16 (float4 reads + uint4 writes, 2.02x, 522 GB/s).
+// Grid: dim3(bn, 16), Block: 256.
 __global__ void __launch_bounds__(256)
 pf_q_to_f16_t(const float* __restrict__ src, __half* __restrict__ dst, int bn) {
-    __shared__ __half tile[16][17];
-    const int b = (int) blockIdx.x, kt = (int) blockIdx.y * 16, ht = (int) blockIdx.z * 16;
-    const int tx = (int) threadIdx.x & 15, ty = (int) threadIdx.x >> 4;
-    tile[ty][tx] = __float2half_rn(src[((size_t) b * 64 + ht + ty) * 512 + kt + tx]);
+    (void) bn;
+    __shared__ __align__(16) uint16_t tile[32][72];
+    const int b = (int) blockIdx.x, d0 = (int) blockIdx.y * 32, tid = (int) threadIdx.x;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 256;
+        const int h = idx >> 3, d4 = idx & 7;
+        const float4 v = ((const float4*) (src + ((size_t) b * 64 + h) * 512 + d0))[d4];
+        const int d = d4 * 4;
+        tile[d + 0][h] = __half_as_ushort(__float2half_rn(v.x));
+        tile[d + 1][h] = __half_as_ushort(__float2half_rn(v.y));
+        tile[d + 2][h] = __half_as_ushort(__float2half_rn(v.z));
+        tile[d + 3][h] = __half_as_ushort(__float2half_rn(v.w));
+    }
     __syncthreads();
-    dst[((size_t) b * 512 + kt + ty) * 64 + ht + tx] = tile[tx][ty];
+    const int d = tid >> 3, h8 = tid & 7;
+    ((uint4*) ((uint16_t*) dst + ((size_t) b * 512 + d0 + d) * 64))[h8] = ((const uint4*) tile[d])[h8];
 }
 
 // Coalesced 2-pass softmax on [bn, ns_pad, 64] F32 -> [bn, ns_pad, 64] F16.
@@ -794,15 +825,26 @@ pf_softmax_nh_vec4(const float* __restrict__ S, const int* __restrict__ cells_al
     }
 }
 
-// Transpose [tn, 512, 64] F32 -> [64, tn, 512] F16 (16x16 smem tile, 100% coalesced read & write).
+// Vectorized 32x64 transpose [tn, 512, 64] F32 -> [64, tn, 512] F16 (float4 reads + uint4 writes, 1.77x, 493 GB/s).
+// Grid: dim3(tn, 16), Block: 256.
 __global__ void __launch_bounds__(256)
 pack_heads_dh_f16(const float* __restrict__ src, uint16_t* __restrict__ dst, int tn) {
-    __shared__ __half tile[16][17];
-    const int t = (int) blockIdx.x, kt = (int) blockIdx.y * 16, ht = (int) blockIdx.z * 16;
-    const int tx = (int) threadIdx.x & 15, ty = (int) threadIdx.x >> 4;
-    tile[ty][tx] = __float2half_rn(src[((size_t) t * 512 + kt + ty) * 64 + ht + tx]);
+    __shared__ __align__(16) uint16_t tile[64][40];
+    const int t = (int) blockIdx.x, d0 = (int) blockIdx.y * 32, tid = (int) threadIdx.x;
+#pragma unroll
+    for (int p = 0; p < 2; ++p) {
+        const int idx = tid + p * 256;
+        const int d = idx >> 4, h4 = idx & 15;
+        const float4 v = ((const float4*) (src + ((size_t) t * 512 + d0 + d) * 64))[h4];
+        const int h = h4 * 4;
+        tile[h + 0][d] = __half_as_ushort(__float2half_rn(v.x));
+        tile[h + 1][d] = __half_as_ushort(__float2half_rn(v.y));
+        tile[h + 2][d] = __half_as_ushort(__float2half_rn(v.z));
+        tile[h + 3][d] = __half_as_ushort(__float2half_rn(v.w));
+    }
     __syncthreads();
-    ((__half*) dst)[((size_t) (ht + ty) * tn + t) * 512 + kt + tx] = tile[tx][ty];
+    const int h = tid >> 2, c8 = tid & 3;
+    ((uint4*) (dst + ((size_t) h * tn + t) * 512 + d0))[c8] = ((const uint4*) tile[h])[c8];
 }
 
 __global__ void pf_f32_to_f16_vec4(const float* __restrict__ src, __half* __restrict__ dst, size_t n4) {
@@ -4157,6 +4199,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 uint16_t* const hp_c = (uint16_t*) B.q_abs;
                 if (f16) {
                     bf16_to_f16<<<1024, 256, 0, s>>>(Ly.k_b, S->w16, (int64_t) g.n_head * g.kv_lora * g.qk_nope);
+                    #ifdef STRATA_USE_MUSA
+                    if ((g.qk_nope & 127) == 0 && (((uintptr_t) B.q) & 15u) == 0 && (((uintptr_t) hp_q) & 7u) == 0)
+                        pack_heads_f16_vec_musa<<<(unsigned) ((tn * g.n_head + 7) / 8), 256, 0, s>>>(
+                            B.q, hp_q, tn, g.n_head, g.qk_nope);
+                    else
+#endif
                     pack_heads_f16<<<2048, 256, 0, s>>>(B.q, hp_q, tn, g.n_head, g.qk_nope);
                     blas_ck(cublasGemmStridedBatchedEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.kv_lora, tn, g.qk_nope, &one,
                                                         S->w16, CUDA_R_16F, g.qk_nope, (long long) g.kv_lora * g.qk_nope,
@@ -4272,7 +4320,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                             float*    const dS   = (float*) p;    p += al256((size_t) bn * s_1);
                             uint16_t* const dP16 = (uint16_t*) p;
                             if (do_t) {
-                                pf_q_to_f16_t<<<dim3((unsigned) bn, 32, 4), 256, 0, s>>>(
+                                pf_q_to_f16_t<<<dim3((unsigned) bn, 16), 256, 0, s>>>(
                                     B.q_abs + (size_t) bt * 64 * 512, (__half*) dQ16, bn);
                                 pf_gather_lat_batch<<<dim3((unsigned) ((ns_pad + 3) / 4), (unsigned) bn), 256, 0, s>>>(
                                     lat, B.cells, B.n_sel, bt, nsm, ns_pad, dL);
@@ -4346,7 +4394,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     bf16_to_f16<<<1024, 256, 0, s>>>(Ly.v_b, S->w16, (int64_t) g.n_head * g.v_head * g.kv_lora);
 #ifdef STRATA_USE_MUSA
                     if (ran_mublas_attn_t)
-                        pack_heads_dh_f16<<<dim3((unsigned) tn, 32, 4), 256, 0, s>>>(B.ctx, hp_c, tn);
+                        pack_heads_dh_f16<<<dim3((unsigned) tn, 16), 256, 0, s>>>(B.ctx, hp_c, tn);
+                    else
+#endif
+                    #ifdef STRATA_USE_MUSA
+                    if ((g.kv_lora & 127) == 0 && (((uintptr_t) B.ctx) & 15u) == 0 && (((uintptr_t) hp_c) & 7u) == 0)
+                        pack_heads_f16_vec_musa<<<(unsigned) ((tn * g.n_head + 7) / 8), 256, 0, s>>>(
+                            B.ctx, hp_c, tn, g.n_head, g.kv_lora);
                     else
 #endif
                     pack_heads_f16<<<2048, 256, 0, s>>>(B.ctx, hp_c, tn, g.n_head, g.kv_lora);

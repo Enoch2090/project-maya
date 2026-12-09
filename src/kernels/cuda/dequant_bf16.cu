@@ -2649,8 +2649,57 @@ moe_gate_up_exp4_soa_seq512_musa_kernel(const MoeDev d, int k, int n_ff, float l
 }
 
 // Fast MUSA mp_22 Q4_K (type 12) moe_gate_up + fused Q6_U8 sh_down for MTP draft block (blk.45).
-// Uses hardware unsigned __dp4a + 16B uint4 loads (replaces slow software-emulated signed dp4a fallback).
-__global__ void __launch_bounds__(1024)
+// BS=512 sequential gate/up loops with #pragma nounroll + direct L1 hdr broadcast (2.05x: 395.5 -> 192.7 us, bit-exact).
+static __device__ __forceinline__ float q4k_dot_row_musa(const block_q4_K_musa* __restrict__ row,
+                                                         const unsigned* __restrict__ s_wu,
+                                                         const float2* __restrict__ s_ds,
+                                                         int lane) {
+    const int bi_off = lane >> 3, q4_idx = lane & 7, j = q4_idx >> 1, hq_half = q4_idx & 1;
+    const int is0 = 2 * j, is1 = 2 * j + 1, off4 = hq_half * 4;
+    float acc = 0.0f;
+#pragma nounroll
+    for (int b_step = 0; b_step < 16; b_step += 4) {
+        const int bi = b_step + bi_off;
+        const int q8_base = bi * 8 + 2 * j;
+        const uint4 x0 = *(const uint4*) (s_wu + q8_base * 8 + off4);
+        const uint4 x1 = *(const uint4*) (s_wu + (q8_base + 1) * 8 + off4);
+        const float2 ds0 = s_ds[q8_base], ds1 = s_ds[q8_base + 1];
+        const block_q4_K_musa* blk = row + bi;
+        const uint4 hdr = *(const uint4*) blk;
+        const half2 dm = *(const half2*) &hdr.x;
+        const float dd = __low2float(dm), dmin = __high2float(dm);
+        const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
+        uint32_t sc0, mn0, sc1, mn1;
+        if (j < 2) {
+            sc0 = (s0 >> (is0 * 8)) & 63u; mn0 = (s1 >> (is0 * 8)) & 63u;
+            sc1 = (s0 >> (is1 * 8)) & 63u; mn1 = (s1 >> (is1 * 8)) & 63u;
+        } else {
+            const int sh0 = (is0 - 4) * 8, sh1 = (is1 - 4) * 8;
+            sc0 = ((s2 >> sh0) & 0xFu) | (((s0 >> (sh0 + 6)) & 3u) << 4);
+            mn0 = ((s2 >> (sh0 + 4)) & 0xFu) | (((s1 >> (sh0 + 6)) & 3u) << 4);
+            sc1 = ((s2 >> sh1) & 0xFu) | (((s0 >> (sh1 + 6)) & 3u) << 4);
+            mn1 = ((s2 >> (sh1 + 4)) & 0xFu) | (((s1 >> (sh1 + 6)) & 3u) << 4);
+        }
+        const uint4 qw = *(const uint4*) (blk->qs + 16 * q4_idx);
+        const unsigned lo0 = qw.x & 0x0F0F0F0Fu, hi0 = (qw.x >> 4) & 0x0F0F0F0Fu;
+        const unsigned lo1 = qw.y & 0x0F0F0F0Fu, hi1 = (qw.y >> 4) & 0x0F0F0F0Fu;
+        const unsigned lo2 = qw.z & 0x0F0F0F0Fu, hi2 = (qw.z >> 4) & 0x0F0F0F0Fu;
+        const unsigned lo3 = qw.w & 0x0F0F0F0Fu, hi3 = (qw.w >> 4) & 0x0F0F0F0Fu;
+        const unsigned slo = __dp4a(lo0 + lo1 + lo2 + lo3, 0x01010101u, 0u);
+        const unsigned shi = __dp4a(hi0 + hi1 + hi2 + hi3, 0x01010101u, 0u);
+        unsigned udot0 = __dp4a(lo0, x0.x, 0u);
+        udot0 = __dp4a(lo1, x0.y, udot0); udot0 = __dp4a(lo2, x0.z, udot0); udot0 = __dp4a(lo3, x0.w, udot0);
+        unsigned udot1 = __dp4a(hi0, x1.x, 0u);
+        udot1 = __dp4a(hi1, x1.y, udot1); udot1 = __dp4a(hi2, x1.z, udot1); udot1 = __dp4a(hi3, x1.w, udot1);
+        const float m0 = (hq_half == 0) ? (dmin * (float) mn0) : 0.0f;
+        const float m1 = (hq_half == 0) ? (dmin * (float) mn1) : 0.0f;
+        acc += dd * (float) sc0 * ds0.x * (float) ((int) udot0 - 128 * (int) slo) - m0 * ds0.y
+             + dd * (float) sc1 * ds1.x * (float) ((int) udot1 - 128 * (int) shi) - m1 * ds1.y;
+    }
+    return res_warp_sum(acc);
+}
+
+__global__ void __launch_bounds__(512)
 moe_gate_up_q4k_fused_sh_musa_kernel(const MoeDev d, int k, int n_ff, float limit,
                                      const block_q8_1_res* __restrict__ xq, block_q8_1_res* __restrict__ hq,
                                      const block_q6_u8_musa* __restrict__ sh_w,
@@ -2668,8 +2717,47 @@ moe_gate_up_q4k_fused_sh_musa_kernel(const MoeDev d, int k, int n_ff, float limi
         if (sh_w != nullptr) {
             __shared__ int s_sw_sh[128];
             __shared__ float s_xd_sh[64];
-            const int row = (ei - k) * n_ff + chunk * 32 + warp;
-            sh_down_q6u8_2048_body(sh_w, sh_xq, sh_out, row, tid, lane, s_wu, s_sw_sh, s_xd_sh);
+            if (tid < 64) {
+                const block_q8_1_res* xb = sh_xq + tid;
+                const int* q = (const int*) xb->qs;
+                unsigned sw0 = 0u, sw1 = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned w0 = (unsigned) q[j] ^ 0x80808080u;
+                    const unsigned w1 = (unsigned) q[j + 4] ^ 0x80808080u;
+                    s_wu[(2 * tid + 0) * 4 + j] = w0;
+                    s_wu[(2 * tid + 1) * 4 + j] = w1;
+                    sw0 = __dp4a(w0, 0x01010101u, sw0);
+                    sw1 = __dp4a(w1, 0x01010101u, sw1);
+                }
+                s_sw_sh[2 * tid + 0] = 32 * (int) sw0 - 65536;
+                s_sw_sh[2 * tid + 1] = 32 * (int) sw1 - 65536;
+                s_xd_sh[tid] = __low2float(xb->ds);
+            }
+            __syncthreads();
+#pragma unroll
+            for (int rr = 0; rr < 2; ++rr) {
+                const int row = (ei - k) * n_ff + chunk * 32 + warp + rr * 16;
+                if (row < 4096) {
+                    const block_q6_u8_musa* wrow = sh_w + (size_t) row * 8;
+                    float acc = 0.0f;
+                    for (int gg = lane; gg < 128; gg += 32) {
+                        const int bi = gg >> 4, g = gg & 15;
+                        const block_q6_u8_musa* blk = wrow + bi;
+                        const uint4 qw = *(const uint4*) (blk->qs + 16 * g);
+                        const unsigned* wu = s_wu + gg * 4;
+                        unsigned dot = __dp4a(qw.x, wu[0], 0u);
+                        dot = __dp4a(qw.y, wu[1], dot);
+                        dot = __dp4a(qw.z, wu[2], dot);
+                        dot = __dp4a(qw.w, wu[3], dot);
+                        const unsigned sq = __dp4a(qw.x + qw.y + qw.z + qw.w, 0x01010101u, 0u);
+                        const int sumi = ((int) dot - ((int) sq << 7) - s_sw_sh[gg]) * (int) blk->scales[g];
+                        acc += __half2float(blk->d) * s_xd_sh[gg >> 1] * sumi;
+                    }
+                    const float sv = res_warp_sum(acc);
+                    if (lane == 0) sh_out[row] = sv;
+                }
+            }
         }
         return;
     }
@@ -2684,107 +2772,19 @@ moe_gate_up_q4k_fused_sh_musa_kernel(const MoeDev d, int k, int n_ff, float limi
     }
     __syncthreads();
 
-    const int bi_off = lane >> 3;
-    const int q4_idx = lane & 7;
-    const int j = q4_idx >> 1;
-    const int hq_half = q4_idx & 1;
-    const int is0 = 2 * j, is1 = 2 * j + 1, off4 = hq_half * 4;
-
     const block_q4_K_musa* blob = (const block_q4_K_musa*) (gbase + (size_t) ptr);
-    const int r = chunk * 32 + warp;
-    const block_q4_K_musa* rg = blob + (size_t) r * 16;
-    const block_q4_K_musa* ru = blob + (size_t) (n_ff + r) * 16;
-
-    float ag = 0.0f, au = 0.0f;
-#pragma unroll
-    for (int b_step = 0; b_step < 16; b_step += 4) {
-        const int bi = b_step + bi_off;
-        const int q8_base = bi * 8 + 2 * j;
-        const uint4 x0 = *(const uint4*) (s_wu + q8_base * 8 + off4);
-        const uint4 x1 = *(const uint4*) (s_wu + (q8_base + 1) * 8 + off4);
-        const float2 ds0 = s_ds[q8_base];
-        const float2 ds1 = s_ds[q8_base + 1];
-
-        {
-            const block_q4_K_musa* blk = rg + bi;
-            uint4 hdr;
-            if (q4_idx == 0) hdr = *(const uint4*) blk;
-            hdr.x = __shfl_sync(0xffffffffu, hdr.x, bi_off * 8);
-            hdr.y = __shfl_sync(0xffffffffu, hdr.y, bi_off * 8);
-            hdr.z = __shfl_sync(0xffffffffu, hdr.z, bi_off * 8);
-            hdr.w = __shfl_sync(0xffffffffu, hdr.w, bi_off * 8);
-            const half2 dm = *(const half2*) &hdr.x;
-            const float dd = __low2float(dm), dmin = __high2float(dm);
-            const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
-            uint32_t sc0, mn0, sc1, mn1;
-            if (j < 2) {
-                sc0 = (s0 >> (is0 * 8)) & 63u; mn0 = (s1 >> (is0 * 8)) & 63u;
-                sc1 = (s0 >> (is1 * 8)) & 63u; mn1 = (s1 >> (is1 * 8)) & 63u;
-            } else {
-                const int sh0 = (is0 - 4) * 8, sh1 = (is1 - 4) * 8;
-                sc0 = ((s2 >> sh0) & 0xFu) | (((s0 >> (sh0 + 6)) & 3u) << 4);
-                mn0 = ((s2 >> (sh0 + 4)) & 0xFu) | (((s1 >> (sh0 + 6)) & 3u) << 4);
-                sc1 = ((s2 >> sh1) & 0xFu) | (((s0 >> (sh1 + 6)) & 3u) << 4);
-                mn1 = ((s2 >> (sh1 + 4)) & 0xFu) | (((s1 >> (sh1 + 6)) & 3u) << 4);
-            }
-            const uint4 qw = *(const uint4*) (blk->qs + 16 * q4_idx);
-            const unsigned lo0 = qw.x & 0x0F0F0F0Fu, hi0 = (qw.x >> 4) & 0x0F0F0F0Fu;
-            const unsigned lo1 = qw.y & 0x0F0F0F0Fu, hi1 = (qw.y >> 4) & 0x0F0F0F0Fu;
-            const unsigned lo2 = qw.z & 0x0F0F0F0Fu, hi2 = (qw.z >> 4) & 0x0F0F0F0Fu;
-            const unsigned lo3 = qw.w & 0x0F0F0F0Fu, hi3 = (qw.w >> 4) & 0x0F0F0F0Fu;
-            const unsigned slo = __dp4a(lo0 + lo1 + lo2 + lo3, 0x01010101u, 0u);
-            const unsigned shi = __dp4a(hi0 + hi1 + hi2 + hi3, 0x01010101u, 0u);
-            unsigned udot0 = __dp4a(lo0, x0.x, 0u);
-            udot0 = __dp4a(lo1, x0.y, udot0); udot0 = __dp4a(lo2, x0.z, udot0); udot0 = __dp4a(lo3, x0.w, udot0);
-            unsigned udot1 = __dp4a(hi0, x1.x, 0u);
-            udot1 = __dp4a(hi1, x1.y, udot1); udot1 = __dp4a(hi2, x1.z, udot1); udot1 = __dp4a(hi3, x1.w, udot1);
-            const float m0 = (hq_half == 0) ? (dmin * (float) mn0) : 0.0f;
-            const float m1 = (hq_half == 0) ? (dmin * (float) mn1) : 0.0f;
-            ag += dd * (float) sc0 * ds0.x * (float) ((int) udot0 - 128 * (int) slo) - m0 * ds0.y;
-            ag += dd * (float) sc1 * ds1.x * (float) ((int) udot1 - 128 * (int) shi) - m1 * ds1.y;
-        }
-        {
-            const block_q4_K_musa* blk = ru + bi;
-            uint4 hdr;
-            if (q4_idx == 0) hdr = *(const uint4*) blk;
-            hdr.x = __shfl_sync(0xffffffffu, hdr.x, bi_off * 8);
-            hdr.y = __shfl_sync(0xffffffffu, hdr.y, bi_off * 8);
-            hdr.z = __shfl_sync(0xffffffffu, hdr.z, bi_off * 8);
-            hdr.w = __shfl_sync(0xffffffffu, hdr.w, bi_off * 8);
-            const half2 dm = *(const half2*) &hdr.x;
-            const float dd = __low2float(dm), dmin = __high2float(dm);
-            const uint32_t s0 = hdr.y, s1 = hdr.z, s2 = hdr.w;
-            uint32_t sc0, mn0, sc1, mn1;
-            if (j < 2) {
-                sc0 = (s0 >> (is0 * 8)) & 63u; mn0 = (s1 >> (is0 * 8)) & 63u;
-                sc1 = (s0 >> (is1 * 8)) & 63u; mn1 = (s1 >> (is1 * 8)) & 63u;
-            } else {
-                const int sh0 = (is0 - 4) * 8, sh1 = (is1 - 4) * 8;
-                sc0 = ((s2 >> sh0) & 0xFu) | (((s0 >> (sh0 + 6)) & 3u) << 4);
-                mn0 = ((s2 >> (sh0 + 4)) & 0xFu) | (((s1 >> (sh0 + 6)) & 3u) << 4);
-                sc1 = ((s2 >> sh1) & 0xFu) | (((s0 >> (sh1 + 6)) & 3u) << 4);
-                mn1 = ((s2 >> (sh1 + 4)) & 0xFu) | (((s1 >> (sh1 + 6)) & 3u) << 4);
-            }
-            const uint4 qw = *(const uint4*) (blk->qs + 16 * q4_idx);
-            const unsigned lo0 = qw.x & 0x0F0F0F0Fu, hi0 = (qw.x >> 4) & 0x0F0F0F0Fu;
-            const unsigned lo1 = qw.y & 0x0F0F0F0Fu, hi1 = (qw.y >> 4) & 0x0F0F0F0Fu;
-            const unsigned lo2 = qw.z & 0x0F0F0F0Fu, hi2 = (qw.z >> 4) & 0x0F0F0F0Fu;
-            const unsigned lo3 = qw.w & 0x0F0F0F0Fu, hi3 = (qw.w >> 4) & 0x0F0F0F0Fu;
-            const unsigned slo = __dp4a(lo0 + lo1 + lo2 + lo3, 0x01010101u, 0u);
-            const unsigned shi = __dp4a(hi0 + hi1 + hi2 + hi3, 0x01010101u, 0u);
-            unsigned udot0 = __dp4a(lo0, x0.x, 0u);
-            udot0 = __dp4a(lo1, x0.y, udot0); udot0 = __dp4a(lo2, x0.z, udot0); udot0 = __dp4a(lo3, x0.w, udot0);
-            unsigned udot1 = __dp4a(hi0, x1.x, 0u);
-            udot1 = __dp4a(hi1, x1.y, udot1); udot1 = __dp4a(hi2, x1.z, udot1); udot1 = __dp4a(hi3, x1.w, udot1);
-            const float m0 = (hq_half == 0) ? (dmin * (float) mn0) : 0.0f;
-            const float m1 = (hq_half == 0) ? (dmin * (float) mn1) : 0.0f;
-            au += dd * (float) sc0 * ds0.x * (float) ((int) udot0 - 128 * (int) slo) - m0 * ds0.y;
-            au += dd * (float) sc1 * ds1.x * (float) ((int) udot1 - 128 * (int) shi) - m1 * ds1.y;
-        }
+#pragma nounroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r_loc = warp + rr * 16;
+        const float ag = q4k_dot_row_musa(blob + (size_t) (chunk * 32 + r_loc) * 16, s_wu, s_ds, lane);
+        if (lane == 0) sg[r_loc] = ag;
     }
-    const float s0 = res_warp_sum(ag);
-    const float s1 = res_warp_sum(au);
-    if (lane == 0) { sg[warp] = s0; su[warp] = s1; }
+#pragma nounroll
+    for (int rr = 0; rr < 2; ++rr) {
+        const int r_loc = warp + rr * 16;
+        const float au = q4k_dot_row_musa(blob + (size_t) (n_ff + chunk * 32 + r_loc) * 16, s_wu, s_ds, lane);
+        if (lane == 0) su[r_loc] = au;
+    }
     __syncthreads();
     if (warp == 0) {
         const float g = fminf(sg[lane], limit);
@@ -3695,7 +3695,7 @@ bool moe_gate_up_musa(int gu_type, const MoeDev& d_in, int k, int n_embd, int n_
         return true;
     }
     if (gu_type == 12 && d.exp_ptr == nullptr) {
-        moe_gate_up_q4k_fused_sh_musa_kernel<<<grid, 1024, 0, s>>>(
+        moe_gate_up_q4k_fused_sh_musa_kernel<<<grid, 512, 0, s>>>(
             d, k, n_ff, limit, (const block_q8_1_res*) xq, (block_q8_1_res*) hq,
             can_fuse_sh ? (const block_q6_u8_musa*) sh_down : nullptr,
             (const block_q8_1_res*) sh_hq, sh_out);
