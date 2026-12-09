@@ -727,48 +727,66 @@ pf_softmax_nh_vec4(const float* __restrict__ S, const int* __restrict__ cells_al
     const int r = tid >> 4;
     const float4* Sb = (const float4*) (S + (size_t) b * ns_pad * 64) + h4;
     uint2* Pb = (uint2*) (P16 + (size_t) b * ns_pad * 64) + h4;
-    __shared__ float4 s_mx[32][16];
-    __shared__ float4 s_sm[32][16];
-    float mx0 = -INFINITY, mx1 = -INFINITY, mx2 = -INFINITY, mx3 = -INFINITY;
-    float sm0 = 0.0f, sm1 = 0.0f, sm2 = 0.0f, sm3 = 0.0f;
+
+    __shared__ uint8_t s_ok[2144];
+    const int ok_lim = ns_pad < 2144 ? ns_pad : 2144;
+    for (int i = tid; i < ok_lim; i += 512) s_ok[i] = (i < ns && cl[i] >= 0) ? 1u : 0u;
+    __syncthreads();
+    auto is_ok = [&](int j) -> bool { return j < 2144 ? (s_ok[j] != 0u) : (j < ns && cl[j] >= 0); };
+
+    float4 mx = make_float4(-INFINITY, -INFINITY, -INFINITY, -INFINITY);
     for (int j = r; j < ns; j += 32) {
-        if (cl[j] >= 0) {
+        if (is_ok(j)) {
             const float4 v = Sb[(size_t) j * 16];
-            if (v.x > mx0) { sm0 = sm0 * (isfinite(mx0) ? __expf(mx0 - v.x) : 0.0f) + 1.0f; mx0 = v.x; } else sm0 += __expf(v.x - mx0);
-            if (v.y > mx1) { sm1 = sm1 * (isfinite(mx1) ? __expf(mx1 - v.y) : 0.0f) + 1.0f; mx1 = v.y; } else sm1 += __expf(v.y - mx1);
-            if (v.z > mx2) { sm2 = sm2 * (isfinite(mx2) ? __expf(mx2 - v.z) : 0.0f) + 1.0f; mx2 = v.z; } else sm2 += __expf(v.z - mx2);
-            if (v.w > mx3) { sm3 = sm3 * (isfinite(mx3) ? __expf(mx3 - v.w) : 0.0f) + 1.0f; mx3 = v.w; } else sm3 += __expf(v.w - mx3);
+            mx.x = fmaxf(mx.x, v.x); mx.y = fmaxf(mx.y, v.y);
+            mx.z = fmaxf(mx.z, v.z); mx.w = fmaxf(mx.w, v.w);
         }
     }
-    s_mx[r][h4] = make_float4(mx0, mx1, mx2, mx3);
-    s_sm[r][h4] = make_float4(sm0, sm1, sm2, sm3);
+    __shared__ float4 s_buf[32][16];
+    s_buf[r][h4] = mx;
     __syncthreads();
-    if (tid < 64) {
-        const int hi = tid >> 2, c = tid & 3;
-        float m = -INFINITY;
-#pragma unroll
-        for (int k = 0; k < 32; ++k) {
-            const float* mp = &s_mx[k][hi].x;
-            m = fmaxf(m, mp[c]);
+    for (int step = 16; step > 0; step >>= 1) {
+        if (r < step) {
+            const float4 a = s_buf[r][h4], c = s_buf[r + step][h4];
+            s_buf[r][h4] = make_float4(fmaxf(a.x, c.x), fmaxf(a.y, c.y), fmaxf(a.z, c.z), fmaxf(a.w, c.w));
         }
-        float tot = 0.0f;
-#pragma unroll
-        for (int k = 0; k < 32; ++k) {
-            const float* mp = &s_mx[k][hi].x;
-            const float* sp = &s_sm[k][hi].x;
-            if (isfinite(mp[c])) tot += sp[c] * __expf(mp[c] - m);
-        }
-        (&s_mx[0][hi].x)[c] = m;
-        (&s_sm[0][hi].x)[c] = (tot > 0.0f && isfinite(m)) ? (1.0f / tot) : 0.0f;
+        __syncthreads();
     }
+    const float4 gm = s_buf[0][h4];
+    constexpr float LOG2E = 1.4426950408889634f;
+    float4 lsum = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int j = r; j < ns; j += 32) {
+        if (is_ok(j)) {
+            const float4 v = Sb[(size_t) j * 16];
+            lsum.x += exp2f((v.x - gm.x) * LOG2E);
+            lsum.y += exp2f((v.y - gm.y) * LOG2E);
+            lsum.z += exp2f((v.z - gm.z) * LOG2E);
+            lsum.w += exp2f((v.w - gm.w) * LOG2E);
+        }
+    }
+    s_buf[r][h4] = lsum;
     __syncthreads();
-    const float4 mx = s_mx[0][h4], inv = s_sm[0][h4];
+    for (int step = 16; step > 0; step >>= 1) {
+        if (r < step) {
+            const float4 a = s_buf[r][h4], c = s_buf[r + step][h4];
+            s_buf[r][h4] = make_float4(a.x + c.x, a.y + c.y, a.z + c.z, a.w + c.w);
+        }
+        __syncthreads();
+    }
+    const float4 ls = s_buf[0][h4];
+    const float4 inv = make_float4(
+        (ls.x > 0.0f && isfinite(gm.x)) ? 1.0f / ls.x : 0.0f,
+        (ls.y > 0.0f && isfinite(gm.y)) ? 1.0f / ls.y : 0.0f,
+        (ls.z > 0.0f && isfinite(gm.z)) ? 1.0f / ls.z : 0.0f,
+        (ls.w > 0.0f && isfinite(gm.w)) ? 1.0f / ls.w : 0.0f);
     for (int j = r; j < ns_pad; j += 32) {
         uint2 out2 = {0u, 0u};
-        if (j < ns && cl[j] >= 0) {
+        if (is_ok(j)) {
             const float4 v = Sb[(size_t) j * 16];
-            const __half2 h01 = __floats2half2_rn(__expf(v.x - mx.x) * inv.x, __expf(v.y - mx.y) * inv.y);
-            const __half2 h23 = __floats2half2_rn(__expf(v.z - mx.z) * inv.z, __expf(v.w - mx.w) * inv.w);
+            const __half2 h01 = __floats2half2_rn(exp2f((v.x - gm.x) * LOG2E) * inv.x,
+                                                  exp2f((v.y - gm.y) * LOG2E) * inv.y);
+            const __half2 h23 = __floats2half2_rn(exp2f((v.z - gm.z) * LOG2E) * inv.z,
+                                                  exp2f((v.w - gm.w) * LOG2E) * inv.w);
             out2.x = *(const uint32_t*) &h01;
             out2.y = *(const uint32_t*) &h23;
         }
@@ -812,6 +830,38 @@ __global__ void __launch_bounds__(256) pf_reduce_dsa_score(const float* __restri
     float acc = 0.0f;
     for (int h = 0; h < idx_heads; ++h) acc += fmaxf(base[(size_t) h * max_vis], 0.0f) * s_iw[h];
     score[(size_t) t * score_ld + p] = acc;
+}
+__global__ void __launch_bounds__(256) pf_reduce_dsa_score_vec4(const float* __restrict__ dot, const float* __restrict__ iw,
+                                                                float* __restrict__ score, int score_ld, int pt, int t0,
+                                                                int kp, int idx_heads, int max_vis) {
+    const int p4 = (int) blockIdx.x * 256 + (int) threadIdx.x;
+    const int p = p4 << 2;
+    const int b = (int) blockIdx.y;
+    const int t = t0 + b;
+    const int n_vis = (pt + t + 1) / kp;
+    __shared__ float s_iw[64];
+    if ((int) threadIdx.x < idx_heads) s_iw[threadIdx.x] = iw[(size_t) t * idx_heads + threadIdx.x];
+    __syncthreads();
+    if (p >= n_vis || p >= max_vis) return;
+    const int mv4 = max_vis >> 2;
+    const float4* base4 = ((const float4*) (dot + (size_t) b * idx_heads * max_vis)) + p4;
+    float4 acc = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    for (int h = 0; h < idx_heads; ++h) {
+        const float w = s_iw[h];
+        const float4 v = base4[(size_t) h * mv4];
+        acc.x += fmaxf(v.x, 0.0f) * w;
+        acc.y += fmaxf(v.y, 0.0f) * w;
+        acc.z += fmaxf(v.z, 0.0f) * w;
+        acc.w += fmaxf(v.w, 0.0f) * w;
+    }
+    if (p + 3 < n_vis) {
+        ((float4*) (score + (size_t) t * score_ld))[p4] = acc;
+    } else {
+        float* dst = score + (size_t) t * score_ld + p;
+        dst[0] = acc.x;
+        if (p + 1 < n_vis) dst[1] = acc.y;
+        if (p + 2 < n_vis) dst[2] = acc.z;
+    }
 }
 // Coalesced 16B gather of latent rows [bn, ns_pad, 512] FP16 for muBLAS sparse MLA attention.
 __global__ void pf_gather_lat_batch(const uint16_t* __restrict__ lat, const int* __restrict__ cells_all,
@@ -4072,8 +4122,13 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                                      diq16, CUDA_R_16F, g.idx_key, &zero,
                                                      ddot, CUDA_R_32F, max_vis, CUBLAS_COMPUTE_32F,
                                                      CUBLAS_GEMM_DEFAULT_TENSOR_OP), "dsa_score tc");
-                                pf_reduce_dsa_score<<<dim3((unsigned) ((max_vis + 255) / 256), (unsigned) bn), 256, 0, s>>>(
-                                    ddot, B.iw, B.score, B.score_ld, pt, bt, kp, g.idx_heads, max_vis);
+                                if ((max_vis & 3) == 0 && (B.score_ld & 3) == 0) {
+                                    pf_reduce_dsa_score_vec4<<<dim3((unsigned) (((max_vis >> 2) + 255) / 256), (unsigned) bn), 256, 0, s>>>(
+                                        ddot, B.iw, B.score, B.score_ld, pt, bt, kp, g.idx_heads, max_vis);
+                                } else {
+                                    pf_reduce_dsa_score<<<dim3((unsigned) ((max_vis + 255) / 256), (unsigned) bn), 256, 0, s>>>(
+                                        ddot, B.iw, B.score, B.score_ld, pt, bt, kp, g.idx_heads, max_vis);
+                                }
                             }
                             ran_sc_tc = true;
                         }
@@ -4196,7 +4251,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     if (!ran_mublas_attn && scr_bytes >= per_tok_max) {
                         for (int bt = 0; bt < tn; ) {
                             const int rem = tn - bt;
-                            const int cap_bn = do_t ? 192 : 128;
+                            const int cap_bn = do_t ? 144 : 128;
                             const int ns_ub = std::min(nsm, pt + bt + std::min(rem, cap_bn));
                             const int ns_pad = std::max(16, (ns_ub + 15) & ~15);
                             const size_t q16_1 = (size_t) g.n_head * 512 * 2;
