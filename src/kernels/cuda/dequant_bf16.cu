@@ -974,6 +974,104 @@ moe_down_iq4xs_se64_musa_kernel(const MoeDev d, int k, int n_embd, int n_ff, siz
 }
 
 // Q5_K moe_down: BS=256 (1 warp/expert), NR=2, shared activation across both rows!
+// 1-warp-per-row (WPB=8, NR=2, 16 rows/block) IQ4_XS moe_down with smem-staged hq (1.07x vs se64, bit-exact).
+__global__ void __launch_bounds__(256)
+moe_down_iq4xs_w32_musa_kernel(const MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
+                               const block_q8_1_res* __restrict__ hq,
+                               const float* __restrict__ sh_out, float* __restrict__ out,
+                               const uint8_t* __restrict__ gbase = nullptr) {
+    (void) n_embd;
+    if (d.skip != nullptr && *d.skip) return;
+    __shared__ uint16_t s_tab[256];
+    __shared__ unsigned long long s_ptr[8];
+    __shared__ float s_w[8];
+    __shared__ unsigned s_wp[64][8];
+    __shared__ int s_sw[64];
+    __shared__ float s_wxd[64];
+
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    {
+        const uint32_t u0 = (uint32_t) ((uint8_t) kvalues_iq4nl_m[tid & 15] ^ 0x80u);
+        const uint32_t u1 = (uint32_t) ((uint8_t) kvalues_iq4nl_m[(tid >> 4) & 15] ^ 0x80u);
+        s_tab[tid] = (uint16_t) (u0 | (u1 << 8));
+    }
+    if (tid < 8) {
+        s_ptr[tid] = tid < k ? d.plan_ptr[tid] : 0ull;
+        s_w[tid] = tid < k ? d.plan_w[tid] : 0.0f;
+    }
+    __syncthreads();
+
+    const int r0 = ((int) blockIdx.x * 8 + warp) * 2;
+    const size_t drb = (size_t) (n_ff >> 8) * sizeof(block_iq4_xs_m);
+    float acc0 = 0.0f, acc1 = 0.0f;
+
+    for (int e = 0; e < k; ++e) {
+        const unsigned long long ptr = s_ptr[e];
+        if (ptr == 0ull) continue;
+        if (tid < 64) {
+            const block_q8_1_res* xb = hq + (size_t) e * 64 + tid;
+            const int* q = (const int*) xb->qs;
+            int sw = 0;
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const unsigned lo = (unsigned) q[j] ^ 0x80808080u;
+                const unsigned hi = (unsigned) q[j + 4] ^ 0x80808080u;
+                s_wp[tid][2 * j + 0] = (lo & 0x000000FFu) | ((hi & 0x000000FFu) << 8) |
+                                       ((lo & 0x0000FF00u) << 8) | ((hi & 0x0000FF00u) << 16);
+                s_wp[tid][2 * j + 1] = ((lo >> 16) & 0x000000FFu) | (((hi >> 16) & 0x000000FFu) << 8) |
+                                       ((lo >> 8) & 0x00FF0000u) | (hi & 0xFF000000u);
+                sw = (int) __dp4a(lo, 0x01010101u, __dp4a(hi, 0x01010101u, (unsigned) sw));
+            }
+            s_sw[tid] = sw;
+            s_wxd[tid] = s_w[e] * __low2float(xb->ds);
+        }
+        __syncthreads();
+
+        const uint8_t* base = gbase + (size_t) ptr + down_off;
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const int l64 = half * 32 + lane;
+            const int kbx = l64 >> 3, ki = l64 & 7;
+            const int sw_reg = s_sw[l64];
+            const float wxd_reg = s_wxd[l64];
+            const unsigned wp0 = s_wp[l64][0], wp1 = s_wp[l64][1], wp2 = s_wp[l64][2], wp3 = s_wp[l64][3];
+            const unsigned wp4 = s_wp[l64][4], wp5 = s_wp[l64][5], wp6 = s_wp[l64][6], wp7 = s_wp[l64][7];
+            const unsigned wps[8] = {wp0, wp1, wp2, wp3, wp4, wp5, wp6, wp7};
+#pragma unroll
+            for (int r = 0; r < 2; ++r) {
+                const block_iq4_xs_m* bq4 = (const block_iq4_xs_m*) (base + (size_t) (r0 + r) * drb) + kbx;
+                const uint2* q2 = (const uint2*) (bq4->qs + 16 * ki);
+                const uint2 v0 = q2[0], v1 = q2[1];
+                const uint32_t ws[4] = {v0.x, v0.y, v1.x, v1.y};
+                unsigned sum_ab = 0u, sum_a = 0u;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t w = ws[j];
+                    const uint32_t p0 = (uint32_t) s_tab[(w >> 0) & 0xFFu] | ((uint32_t) s_tab[(w >> 8) & 0xFFu] << 16);
+                    const uint32_t p1 = (uint32_t) s_tab[(w >> 16) & 0xFFu] | ((uint32_t) s_tab[(w >> 24) & 0xFFu] << 16);
+                    sum_ab = __dp4a(p0, wps[2 * j + 0], sum_ab);
+                    sum_ab = __dp4a(p1, wps[2 * j + 1], sum_ab);
+                    sum_a  = __dp4a(p0, 0x01010101u, sum_a);
+                    sum_a  = __dp4a(p1, 0x01010101u, sum_a);
+                }
+                const int sumi = (int) sum_ab - 128 * (int) sum_a - 128 * sw_reg + 524288;
+                const uint2 hdr = *(const uint2*) bq4;
+                const int ls = (int) (((hdr.y >> (4 * ki)) & 0x0Fu) |
+                                      ((((hdr.x >> 16) >> (2 * ki)) & 0x03u) << 4));
+                const float term = __half2float(__ushort_as_half((uint16_t) (hdr.x & 0xFFFFu))) * wxd_reg * (float) (sumi * (ls - 32));
+                if (r == 0) acc0 += term; else acc1 += term;
+            }
+        }
+        __syncthreads();
+    }
+    const float s0 = res_warp_sum(acc0);
+    const float s1 = res_warp_sum(acc1);
+    if (lane == 0) {
+        out[r0 + 0] = s0 + (sh_out != nullptr ? sh_out[r0 + 0] : 0.0f);
+        out[r0 + 1] = s1 + (sh_out != nullptr ? sh_out[r0 + 1] : 0.0f);
+    }
+}
+
 __global__ void __launch_bounds__(256)
 moe_down_q5k_musa_kernel(const MoeDev d, int k, int n_embd, int n_ff, size_t down_off,
                          const block_q8_1_res* __restrict__ hq,
@@ -1164,7 +1262,7 @@ bool moe_down_musa(int d_type, const MoeDev& d_in, int k, int n_embd, int n_ff, 
     d.skip = skip;
     if (d_type == 23) {
         if (n_ff == 2048 && (n_embd & 15) == 0 && k <= 8) {
-            moe_down_iq4xs_se64_musa_kernel<<<(unsigned) (n_embd / 16), 256, 0, s>>>(
+            moe_down_iq4xs_w32_musa_kernel<<<(unsigned) (n_embd / 16), 256, 0, s>>>(
                 d, k, n_embd, n_ff, down_off, (const block_q8_1_res*) hq, sh_out, out);
         } else {
             moe_down_iq4xs_musa_kernel<<<(unsigned) (n_embd / 2), 256, 0, s>>>(
@@ -3018,6 +3116,240 @@ mv_q6u8_nway_ksp2_512_kernel(const block_q6_u8_musa* __restrict__ w0, float* __r
     }
 }
 
+// Direct-pointer 1-launch 2-way Q6_U8 + 1-way wide BF16 (router_shexp: 39.1 us / 543 GB/s, zero struct array).
+__global__ void __launch_bounds__(256)
+mv_q6u8_2way_bf16_256_kernel(const block_q6_u8_musa* __restrict__ wg, float* __restrict__ yg, int ng,
+                             const block_q6_u8_musa* __restrict__ wu, float* __restrict__ yu, int nu,
+                             const block_q8_1_res* __restrict__ xq, float alpha_q,
+                             const uint16_t* __restrict__ wr_bf, float* __restrict__ yr, int nr,
+                             const float4* __restrict__ xf4, float alpha_b, int n_in,
+                             const int* __restrict__ skip) {
+    if (skip != nullptr && *skip) return;
+    const int bid = (int) blockIdx.x, tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int bg = (ng + 15) >> 4, bu = bg + ((nu + 15) >> 4);
+    if (bid < bu) {
+        const block_q6_u8_musa* __restrict__ w = (bid < bg) ? wg : wu;
+        float* __restrict__ y = (bid < bg) ? yg : yu;
+        const int n_out = (bid < bg) ? ng : nu;
+        const int lb = (bid < bg) ? bid : (bid - bg);
+        constexpr int KT_BLK = 16;
+        __shared__ unsigned s_wu[KT_BLK * 16][4];
+        __shared__ int s_sw16[KT_BLK * 16];
+        __shared__ float s_xd[KT_BLK * 8];
+        const int r0 = (lb * 8 + warp) * 2;
+        const int r1 = (r0 + 1 < n_out) ? r0 + 1 : r0;
+        const int nb = n_in >> 8;
+        const int q8_lim = nb * 8;
+        if (tid < q8_lim) {
+            const block_q8_1_res* xb = xq + tid;
+            const int* qp = (const int*) xb->qs;
+            unsigned sw0 = 0u, sw1 = 0u;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const unsigned u0 = (unsigned) qp[t] ^ 0x80808080u;
+                const unsigned u1 = (unsigned) qp[t + 4] ^ 0x80808080u;
+                s_wu[2 * tid + 0][t] = u0;
+                s_wu[2 * tid + 1][t] = u1;
+                sw0 = __dp4a(u0, 0x01010101u, sw0);
+                sw1 = __dp4a(u1, 0x01010101u, sw1);
+            }
+            s_sw16[2 * tid + 0] = 32 * (int) sw0 - 65536;
+            s_sw16[2 * tid + 1] = 32 * (int) sw1 - 65536;
+            s_xd[tid] = __low2float(xb->ds);
+        }
+        __syncthreads();
+        if (r0 < n_out) {
+            const block_q6_u8_musa* wr0 = w + (size_t) r0 * nb;
+            const block_q6_u8_musa* wr1 = w + (size_t) r1 * nb;
+            float a0 = 0.0f, a1 = 0.0f;
+            const int ng_tile = nb * 16;
+            for (int gg = lane; gg < ng_tile; gg += 32) {
+                const int bi = gg >> 4, g = gg & 15;
+                const unsigned u0 = s_wu[gg][0], u1 = s_wu[gg][1], u2 = s_wu[gg][2], u3 = s_wu[gg][3];
+                const int sw = s_sw16[gg];
+                const float xd = s_xd[gg >> 1];
+                const block_q6_u8_musa* bp0 = wr0 + bi;
+                const uint4 q0 = *(const uint4*) (bp0->qs + 16 * g);
+                const unsigned sq0 = __dp4a(q0.x + q0.y + q0.z + q0.w, 0x01010101u, 0u);
+                unsigned d0 = __dp4a(q0.x, u0, 0u);
+                d0 = __dp4a(q0.y, u1, d0); d0 = __dp4a(q0.z, u2, d0); d0 = __dp4a(q0.w, u3, d0);
+                a0 += __half2float(bp0->d) * (float) bp0->scales[g] * xd * (float) ((int) d0 - ((int) sq0 << 7) - sw);
+                const block_q6_u8_musa* bp1 = wr1 + bi;
+                const uint4 q1 = *(const uint4*) (bp1->qs + 16 * g);
+                const unsigned sq1 = __dp4a(q1.x + q1.y + q1.z + q1.w, 0x01010101u, 0u);
+                unsigned d1 = __dp4a(q1.x, u0, 0u);
+                d1 = __dp4a(q1.y, u1, d1); d1 = __dp4a(q1.z, u2, d1); d1 = __dp4a(q1.w, u3, d1);
+                a1 += __half2float(bp1->d) * (float) bp1->scales[g] * xd * (float) ((int) d1 - ((int) sq1 << 7) - sw);
+            }
+            a0 = res_warp_sum(a0);
+            a1 = res_warp_sum(a1);
+            if (lane == 0) {
+                y[r0] = alpha_q * a0;
+                if (r0 + 1 < n_out) y[r0 + 1] = alpha_q * a1;
+            }
+        }
+        return;
+    }
+    const int lb = bid - bu;
+    __shared__ float sp[2][4];
+    const int r_in_blk = tid >> 7, t_in_row = tid & 127, row = lb * 2 + r_in_blk;
+    const int n8 = n_in >> 3;
+    float s0 = 0.0f, s1 = 0.0f;
+    if (row < nr) {
+        const uint4* w8 = (const uint4*) (wr_bf + (size_t) row * n_in);
+        for (int i = t_in_row; i < n8; i += 128) {
+            const uint4 v = w8[i];
+            const float4 xa = xf4[2 * i], xb = xf4[2 * i + 1];
+            s0 += __uint_as_float(v.x << 16) * xa.x + __uint_as_float(v.x & 0xffff0000u) * xa.y
+                + __uint_as_float(v.y << 16) * xa.z + __uint_as_float(v.y & 0xffff0000u) * xa.w;
+            s1 += __uint_as_float(v.z << 16) * xb.x + __uint_as_float(v.z & 0xffff0000u) * xb.y
+                + __uint_as_float(v.w << 16) * xb.z + __uint_as_float(v.w & 0xffff0000u) * xb.w;
+        }
+    }
+    const float sw = res_warp_sum(s0 + s1);
+    if ((t_in_row & 31) == 0) sp[r_in_blk][t_in_row >> 5] = sw;
+    __syncthreads();
+    if (t_in_row == 0 && row < nr) {
+        yr[row] = alpha_b * (sp[r_in_blk][0] + sp[r_in_blk][1] + sp[r_in_blk][2] + sp[r_in_blk][3]);
+    }
+}
+
+// Direct-pointer 1-launch 1-way Q6_U8 + 1-way narrow BF16 (dsa_q: q_b 16384x1536 + idx_q_b 4096x1536).
+__global__ void __launch_bounds__(256)
+mv_q6u8_1way_bf16_256_kernel(const block_q6_u8_musa* __restrict__ wq, float* __restrict__ yq, int nq,
+                             const block_q8_1_res* __restrict__ xq, float alpha_q,
+                             const uint16_t* __restrict__ wb, float* __restrict__ yb, int nb_out,
+                             const float4* __restrict__ xf4, float alpha_b, int n_in,
+                             const int* __restrict__ skip) {
+    if (skip != nullptr && *skip) return;
+    const int bid = (int) blockIdx.x, tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int bq = (nq + 15) >> 4;
+    if (bid < bq) {
+        constexpr int KT_BLK = 16;
+        __shared__ unsigned s_wu[KT_BLK * 16][4];
+        __shared__ int s_sw16[KT_BLK * 16];
+        __shared__ float s_xd[KT_BLK * 8];
+        const int r0 = (bid * 8 + warp) * 2;
+        const int r1 = (r0 + 1 < nq) ? r0 + 1 : r0;
+        const int nb = n_in >> 8;
+        const int q8_lim = nb * 8;
+        if (tid < q8_lim) {
+            const block_q8_1_res* xb = xq + tid;
+            const int* qp = (const int*) xb->qs;
+            unsigned sw0 = 0u, sw1 = 0u;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const unsigned u0 = (unsigned) qp[t] ^ 0x80808080u;
+                const unsigned u1 = (unsigned) qp[t + 4] ^ 0x80808080u;
+                s_wu[2 * tid + 0][t] = u0;
+                s_wu[2 * tid + 1][t] = u1;
+                sw0 = __dp4a(u0, 0x01010101u, sw0);
+                sw1 = __dp4a(u1, 0x01010101u, sw1);
+            }
+            s_sw16[2 * tid + 0] = 32 * (int) sw0 - 65536;
+            s_sw16[2 * tid + 1] = 32 * (int) sw1 - 65536;
+            s_xd[tid] = __low2float(xb->ds);
+        }
+        __syncthreads();
+        if (r0 < nq) {
+            const block_q6_u8_musa* wr0 = wq + (size_t) r0 * nb;
+            const block_q6_u8_musa* wr1 = wq + (size_t) r1 * nb;
+            float a0 = 0.0f, a1 = 0.0f;
+            const int ng_tile = nb * 16;
+            for (int gg = lane; gg < ng_tile; gg += 32) {
+                const int bi = gg >> 4, g = gg & 15;
+                const unsigned u0 = s_wu[gg][0], u1 = s_wu[gg][1], u2 = s_wu[gg][2], u3 = s_wu[gg][3];
+                const int sw = s_sw16[gg];
+                const float xd = s_xd[gg >> 1];
+                const block_q6_u8_musa* bp0 = wr0 + bi;
+                const uint4 q0 = *(const uint4*) (bp0->qs + 16 * g);
+                const unsigned sq0 = __dp4a(q0.x + q0.y + q0.z + q0.w, 0x01010101u, 0u);
+                unsigned d0 = __dp4a(q0.x, u0, 0u);
+                d0 = __dp4a(q0.y, u1, d0); d0 = __dp4a(q0.z, u2, d0); d0 = __dp4a(q0.w, u3, d0);
+                a0 += __half2float(bp0->d) * (float) bp0->scales[g] * xd * (float) ((int) d0 - ((int) sq0 << 7) - sw);
+                const block_q6_u8_musa* bp1 = wr1 + bi;
+                const uint4 q1 = *(const uint4*) (bp1->qs + 16 * g);
+                const unsigned sq1 = __dp4a(q1.x + q1.y + q1.z + q1.w, 0x01010101u, 0u);
+                unsigned d1 = __dp4a(q1.x, u0, 0u);
+                d1 = __dp4a(q1.y, u1, d1); d1 = __dp4a(q1.z, u2, d1); d1 = __dp4a(q1.w, u3, d1);
+                a1 += __half2float(bp1->d) * (float) bp1->scales[g] * xd * (float) ((int) d1 - ((int) sq1 << 7) - sw);
+            }
+            a0 = res_warp_sum(a0);
+            a1 = res_warp_sum(a1);
+            if (lane == 0) {
+                yq[r0] = alpha_q * a0;
+                if (r0 + 1 < nq) yq[r0 + 1] = alpha_q * a1;
+            }
+        }
+        return;
+    }
+    const int lb = bid - bq;
+    const int r0 = (lb * 8 + warp) * 2;
+    if (r0 >= nb_out) return;
+    const int r1 = (r0 + 1 < nb_out) ? r0 + 1 : r0;
+    const int n8 = n_in >> 3;
+    const uint4* w0 = (const uint4*) (wb + (size_t) r0 * n_in);
+    const uint4* w1 = (const uint4*) (wb + (size_t) r1 * n_in);
+    float a0 = 0.0f, a1 = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        const float4 xa = xf4[2 * i], xb = xf4[2 * i + 1];
+        const uint4 v0 = w0[i], v1 = w1[i];
+        a0 += __uint_as_float(v0.x << 16) * xa.x + __uint_as_float(v0.x & 0xffff0000u) * xa.y
+            + __uint_as_float(v0.y << 16) * xa.z + __uint_as_float(v0.y & 0xffff0000u) * xa.w
+            + __uint_as_float(v0.z << 16) * xb.x + __uint_as_float(v0.z & 0xffff0000u) * xb.y
+            + __uint_as_float(v0.w << 16) * xb.z + __uint_as_float(v0.w & 0xffff0000u) * xb.w;
+        a1 += __uint_as_float(v1.x << 16) * xa.x + __uint_as_float(v1.x & 0xffff0000u) * xa.y
+            + __uint_as_float(v1.y << 16) * xa.z + __uint_as_float(v1.y & 0xffff0000u) * xa.w
+            + __uint_as_float(v1.z << 16) * xb.x + __uint_as_float(v1.z & 0xffff0000u) * xb.y
+            + __uint_as_float(v1.w << 16) * xb.z + __uint_as_float(v1.w & 0xffff0000u) * xb.w;
+    }
+    a0 = res_warp_sum(a0);
+    a1 = res_warp_sum(a1);
+    if (lane == 0) {
+        yb[r0] = alpha_b * a0;
+        if (r0 + 1 < nb_out) yb[r0 + 1] = alpha_b * a1;
+    }
+}
+
+// Direct-pointer 3-way wide BF16 (kda_proj f_a/g_a/beta = 320 rows, 13.7 us, zero struct array).
+__global__ void __launch_bounds__(256)
+mv_bf16_3way_wide_256_kernel(const uint16_t* __restrict__ w0, float* __restrict__ y0, int n0, float a0,
+                             const uint16_t* __restrict__ w1, float* __restrict__ y1, int n1, float a1,
+                             const uint16_t* __restrict__ w2, float* __restrict__ y2, int n2, float a2,
+                             const float4* __restrict__ xf4, int n_in, const int* __restrict__ skip) {
+    if (skip != nullptr && *skip) return;
+    const int bid = (int) blockIdx.x, tid = (int) threadIdx.x;
+    const int b0 = (n0 + 1) >> 1, b1 = b0 + ((n1 + 1) >> 1);
+    const uint16_t* __restrict__ w;
+    float* __restrict__ y;
+    int n_out, lb;
+    float alpha;
+    if (bid < b0) { w = w0; y = y0; n_out = n0; lb = bid; alpha = a0; }
+    else if (bid < b1) { w = w1; y = y1; n_out = n1; lb = bid - b0; alpha = a1; }
+    else { w = w2; y = y2; n_out = n2; lb = bid - b1; alpha = a2; }
+    __shared__ float sp[2][4];
+    const int r_in_blk = tid >> 7, t_in_row = tid & 127, row = lb * 2 + r_in_blk;
+    const int n8 = n_in >> 3;
+    float s0 = 0.0f, s1 = 0.0f;
+    if (row < n_out) {
+        const uint4* w8 = (const uint4*) (w + (size_t) row * n_in);
+        for (int i = t_in_row; i < n8; i += 128) {
+            const uint4 v = w8[i];
+            const float4 xa = xf4[2 * i], xb = xf4[2 * i + 1];
+            s0 += __uint_as_float(v.x << 16) * xa.x + __uint_as_float(v.x & 0xffff0000u) * xa.y
+                + __uint_as_float(v.y << 16) * xa.z + __uint_as_float(v.y & 0xffff0000u) * xa.w;
+            s1 += __uint_as_float(v.z << 16) * xb.x + __uint_as_float(v.z & 0xffff0000u) * xb.y
+                + __uint_as_float(v.w << 16) * xb.z + __uint_as_float(v.w & 0xffff0000u) * xb.w;
+        }
+    }
+    const float sw = res_warp_sum(s0 + s1);
+    if ((t_in_row & 31) == 0) sp[r_in_blk][t_in_row >> 5] = sw;
+    __syncthreads();
+    if (t_in_row == 0 && row < n_out) {
+        y[row] = alpha * (sp[r_in_blk][0] + sp[r_in_blk][1] + sp[r_in_blk][2] + sp[r_in_blk][3]);
+    }
+}
+
 }  // namespace
 #endif
 
@@ -3144,7 +3476,20 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
                     (const block_q6_u8_musa*) J2.w, J2.y, J2.n_out,
                     (const block_q8_1_res*) J0.xq, J0.n_in, J0.alpha, skip);
             }
-            if (n_bf > 0) {
+            if (n_bf == 3 && total_bf16_rows <= 512 &&
+                jobs[bf_idx[0]].xf == jobs[bf_idx[1]].xf && jobs[bf_idx[0]].xf == jobs[bf_idx[2]].xf &&
+                jobs[bf_idx[0]].n_in == jobs[bf_idx[1]].n_in && jobs[bf_idx[0]].n_in == jobs[bf_idx[2]].n_in &&
+                jobs[bf_idx[0]].bias == nullptr && jobs[bf_idx[1]].bias == nullptr && jobs[bf_idx[2]].bias == nullptr) {
+                const MvJob& B0 = jobs[bf_idx[0]];
+                const MvJob& B1 = jobs[bf_idx[1]];
+                const MvJob& B2 = jobs[bf_idx[2]];
+                const int bblks = (B0.n_out + 1) / 2 + (B1.n_out + 1) / 2 + (B2.n_out + 1) / 2;
+                mv_bf16_3way_wide_256_kernel<<<(unsigned) bblks, 256, 0, s>>>(
+                    (const uint16_t*) B0.w, B0.y, B0.n_out, B0.alpha,
+                    (const uint16_t*) B1.w, B1.y, B1.n_out, B1.alpha,
+                    (const uint16_t*) B2.w, B2.y, B2.n_out, B2.alpha,
+                    (const float4*) B0.xf, B0.n_in, skip);
+            } else if (n_bf > 0) {
                 MusaFusedMvBatch bb{};
                 bb.n_jobs = n_bf;
                 bb.bf16_wide = (total_bf16_rows <= 512) ? 1 : 0;
@@ -3160,6 +3505,48 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
                 mv_q6u8_bf16_musa_kernel<<<(unsigned) bblks, 256, 0, s>>>(bb);
             }
             return cudaGetLastError() == cudaSuccess;
+        }
+    }
+    // Direct-pointer 1-launch for router_shexp (2 Q6_U8 + 1 wide BF16, K<=4096) & dsa_q (1 Q6_U8 + 1 narrow BF16, K<=4096)
+    if (n == 3 && max_q6_in <= 4096 && total_bf16_rows <= 512) {
+        int q6i[3], nq6 = 0, bfi = -1;
+        for (int i = 0; i < 3; ++i) {
+            if (jobs[i].type == kTypeQ6_U8) q6i[nq6++] = i;
+            else bfi = i;
+        }
+        if (nq6 == 2 && bfi >= 0) {
+            const MvJob& G = jobs[q6i[0]];
+            const MvJob& U = jobs[q6i[1]];
+            const MvJob& R = jobs[bfi];
+            if (G.xq == U.xq && G.n_in == U.n_in && G.n_in == R.n_in && G.alpha == U.alpha &&
+                G.bias == nullptr && U.bias == nullptr && R.bias == nullptr) {
+                const int blks = (G.n_out + 15) / 16 + (U.n_out + 15) / 16 + (R.n_out + 1) / 2;
+                mv_q6u8_2way_bf16_256_kernel<<<(unsigned) blks, 256, 0, s>>>(
+                    (const block_q6_u8_musa*) G.w, G.y, G.n_out,
+                    (const block_q6_u8_musa*) U.w, U.y, U.n_out,
+                    (const block_q8_1_res*) G.xq, G.alpha,
+                    (const uint16_t*) R.w, R.y, R.n_out,
+                    (const float4*) R.xf, R.alpha, G.n_in, skip);
+                return cudaGetLastError() == cudaSuccess;
+            }
+        }
+    }
+    if (n == 2 && max_q6_in <= 4096 && total_bf16_rows > 512) {
+        int qi = -1, bi = -1;
+        for (int i = 0; i < 2; ++i) {
+            if (jobs[i].type == kTypeQ6_U8) qi = i;
+            else bi = i;
+        }
+        if (qi >= 0 && bi >= 0) {
+            const MvJob& Q = jobs[qi];
+            const MvJob& B = jobs[bi];
+            if (Q.n_in == B.n_in && Q.bias == nullptr && B.bias == nullptr) {
+                const int blks = (Q.n_out + 15) / 16 + (B.n_out + 15) / 16;
+                mv_q6u8_1way_bf16_256_kernel<<<(unsigned) blks, 256, 0, s>>>(
+                    (const block_q6_u8_musa*) Q.w, Q.y, Q.n_out, (const block_q8_1_res*) Q.xq, Q.alpha,
+                    (const uint16_t*) B.w, B.y, B.n_out, (const float4*) B.xf, B.alpha, Q.n_in, skip);
+                return cudaGetLastError() == cudaSuccess;
+            }
         }
     }
     MusaFusedMvBatch b{};
@@ -3196,7 +3583,11 @@ __device__ __forceinline__ void hc_gtri_m(int k, int& a, int& b) {
     else { a = 3; b = 3; }
 }
 
-__global__ void __launch_bounds__(256) hc_p1_64_musa_kernel(const HcArgs a) {
+__global__ void __launch_bounds__(256)
+hc_p1_64_musa_kernel(const float* __restrict__ R_old, float* __restrict__ R_new,
+                     const float* __restrict__ block_out, const float* __restrict__ post_in,
+                     const float* __restrict__ comb_in, const uint16_t* __restrict__ w_fn,
+                     float* __restrict__ part) {
     constexpr int NB = 64, EB = 64, E = 4096;
     const int b = (int) blockIdx.x, tid = (int) threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5, e0 = b * EB;
@@ -3204,15 +3595,15 @@ __global__ void __launch_bounds__(256) hc_p1_64_musa_kernel(const HcArgs a) {
     __shared__ float sred[8];
     const int d = tid >> 6, j = tid & 63, e = e0 + j;
     float r;
-    if (a.block_out != nullptr) {
-        r = a.block_out[e] * a.post_in[d]
-          + a.comb_in[d * 4 + 0] * a.R_old[0 * E + e]
-          + a.comb_in[d * 4 + 1] * a.R_old[1 * E + e]
-          + a.comb_in[d * 4 + 2] * a.R_old[2 * E + e]
-          + a.comb_in[d * 4 + 3] * a.R_old[3 * E + e];
-        a.R_new[d * E + e] = r;
+    if (block_out != nullptr) {
+        r = block_out[e] * post_in[d]
+          + comb_in[d * 4 + 0] * R_old[0 * E + e]
+          + comb_in[d * 4 + 1] * R_old[1 * E + e]
+          + comb_in[d * 4 + 2] * R_old[2 * E + e]
+          + comb_in[d * 4 + 3] * R_old[3 * E + e];
+        R_new[d * E + e] = r;
     } else {
-        r = a.R_old[d * E + e];
+        r = R_old[d * E + e];
     }
     sR[d][j] = r;
     float ss = r * r;
@@ -3224,13 +3615,13 @@ __global__ void __launch_bounds__(256) hc_p1_64_musa_kernel(const HcArgs a) {
 #pragma unroll
     for (int rr = 0; rr < 3; ++rr) {
         const int m = warp + 8 * rr;
-        const uint4 w = *(const uint4*) (a.w_fn + (size_t) m * (4 * E) + (size_t) d_w * E + e0 + off_w);
+        const uint4 w = *(const uint4*) (w_fn + (size_t) m * (4 * E) + (size_t) d_w * E + e0 + off_w);
         float acc = __uint_as_float(w.x << 16) * x0.x + __uint_as_float(w.x & 0xffff0000u) * x0.y
                   + __uint_as_float(w.y << 16) * x0.z + __uint_as_float(w.y & 0xffff0000u) * x0.w
                   + __uint_as_float(w.z << 16) * x1.x + __uint_as_float(w.z & 0xffff0000u) * x1.y
                   + __uint_as_float(w.w << 16) * x1.z + __uint_as_float(w.w & 0xffff0000u) * x1.w;
         acc = res_warp_sum(acc);
-        if (lane == 0) a.part[(size_t) m * NB + b] = acc;
+        if (lane == 0) part[(size_t) m * NB + b] = acc;
     }
     ss = res_warp_sum(ss);
     if (lane == 0) sred[warp] = ss;
@@ -3238,14 +3629,14 @@ __global__ void __launch_bounds__(256) hc_p1_64_musa_kernel(const HcArgs a) {
     if (warp == 0) {
         float v = lane < 8 ? sred[lane] : 0.0f;
         v = res_warp_sum(v);
-        if (lane == 0) a.part[(size_t) 24 * NB + b] = v;
+        if (lane == 0) part[(size_t) 24 * NB + b] = v;
     }
     for (int k = warp; k < 10; k += 8) {
         int ga = 0, gb = 0;
         hc_gtri_m(k, ga, gb);
         float gt = sR[ga][lane] * sR[gb][lane] + sR[ga][lane + 32] * sR[gb][lane + 32];
         gt = res_warp_sum(gt);
-        if (lane == 0) a.part[(size_t) (25 + k) * NB + b] = gt;
+        if (lane == 0) part[(size_t) (25 + k) * NB + b] = gt;
     }
 }
 
@@ -3328,7 +3719,7 @@ __global__ void __launch_bounds__(128) hc_tail_32_musa_kernel(const HcArgs a) {
 
 bool hc_musa(const HcArgs& a, cudaStream_t s) {
     if (a.n_embd != 4096 || (reinterpret_cast<uintptr_t>(a.w_fn) & 15u) != 0) return false;
-    hc_p1_64_musa_kernel<<<64, 256, 0, s>>>(a);
+    hc_p1_64_musa_kernel<<<64, 256, 0, s>>>(a.R_old, a.R_new, a.block_out, a.post_in, a.comb_in, a.w_fn, a.part);
     hc_tail_32_musa_kernel<<<32, 128, 0, s>>>(a);
     return true;
 }
