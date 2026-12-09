@@ -51,7 +51,7 @@ void kda_conv(const float* const proj[3], const float* const conv_w[3], const fl
 /// The history slides to the chunk's last d_conv - 1 inputs.
 void kda_conv_state(const float* const proj[3], float* conv_state, int T, int d_inner, int d_conv, cudaStream_t s);
 void kda_conv_1ch(const float* proj, const float* conv_w, const float* conv_state_role, float* out,
-                  int T, int d_inner, int d_conv, cudaStream_t s);
+                  int T, int d_inner, int d_conv, cudaStream_t s, bool norm_l2 = false);
 void kda_conv_state_1ch(const float* proj, float* conv_state_role, int T, int d_inner, int d_conv, cudaStream_t s);
 /// The gated delta recurrence over the chunk, per head with its state in registers: q/k l2-normalised,
 /// g1 = lb * sigmoid(-(g1_raw + dt_bias) * ssm_a[h]), beta = sigmoid(beta_raw), the output gate
@@ -65,7 +65,7 @@ void kda_rec(const float* q, const float* k, const float* v, const float* g1_raw
 /// output gate.  kv_split 4 or 8 (0: 4).  Equal to kda_rec up to float summation order.
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
-                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0);
+                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split = 0, bool qk_normed = false);
 
 /// DSA after the first projections, per token t at position p0 + t: q_a norm (-> qr F32 + FP16), kv_a norm into the
 /// latent cache, the indexer key's layer norm and the compressor gate into their caches.

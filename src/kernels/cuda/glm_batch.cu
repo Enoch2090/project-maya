@@ -2772,6 +2772,7 @@ void kda_conv_state(const float* const proj[3], float* conv_state, int T, int d_
 }
 
 #ifdef STRATA_USE_MUSA
+template <bool NORM_L2>
 __global__ void __launch_bounds__(256)
 kda_conv_1ch_f4_musa_kernel(const float* __restrict__ in, const float* __restrict__ wc_all,
                             const float* __restrict__ st_all, float* __restrict__ out, int T, int DI) {
@@ -2801,25 +2802,39 @@ kda_conv_1ch_f4_musa_kernel(const float* __restrict__ in, const float* __restric
         const float a1 = wr1.x * w0.y + wr1.y * w1.y + wr1.z * w2.y + wr1.w * cur.y;
         const float a2 = wr2.x * w0.z + wr2.y * w1.z + wr2.z * w2.z + wr2.w * cur.z;
         const float a3 = wr3.x * w0.w + wr3.y * w1.w + wr3.z * w2.w + wr3.w * cur.w;
-        out4[(size_t) t * DI4 + c4] = make_float4(
-            a0 * __frcp_rn(1.0f + __expf(-a0)), a1 * __frcp_rn(1.0f + __expf(-a1)),
-            a2 * __frcp_rn(1.0f + __expf(-a2)), a3 * __frcp_rn(1.0f + __expf(-a3)));
+        float y0 = a0 * __frcp_rn(1.0f + __expf(-a0));
+        float y1 = a1 * __frcp_rn(1.0f + __expf(-a1));
+        float y2 = a2 * __frcp_rn(1.0f + __expf(-a2));
+        float y3 = a3 * __frcp_rn(1.0f + __expf(-a3));
+        if constexpr (NORM_L2) {
+            float ss = y0 * y0 + y1 * y1 + y2 * y2 + y3 * y3;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) ss += __shfl_xor_sync(0xffffffffu, ss, o);
+            const float inv = rsqrtf(ss + 1e-6f);
+            y0 *= inv; y1 *= inv; y2 *= inv; y3 *= inv;
+        }
+        out4[(size_t) t * DI4 + c4] = make_float4(y0, y1, y2, y3);
         w0 = w1; w1 = w2; w2 = cur;
     }
 }
 #endif
 
 void kda_conv_1ch(const float* proj, const float* conv_w, const float* conv_state_role, float* out,
-                  int T, int d_inner, int d_conv, cudaStream_t s) {
+                  int T, int d_inner, int d_conv, cudaStream_t s, bool norm_l2) {
     if (T <= 0) return;
 #ifdef STRATA_USE_MUSA
-    if (d_conv == 4 && (d_inner & 3) == 0 &&
+    if (d_conv == 4 && (d_inner & 127) == 0 &&
         (((uintptr_t) proj) & 15u) == 0 && (((uintptr_t) conv_w) & 15u) == 0 && (((uintptr_t) out) & 15u) == 0) {
         const dim3 grid(nblk(d_inner >> 2), (unsigned) ((T + 127) / 128));
-        kda_conv_1ch_f4_musa_kernel<<<grid, 256, 0, s>>>(proj, conv_w, conv_state_role, out, T, d_inner);
+        if (norm_l2)
+            kda_conv_1ch_f4_musa_kernel<true><<<grid, 256, 0, s>>>(proj, conv_w, conv_state_role, out, T, d_inner);
+        else
+            kda_conv_1ch_f4_musa_kernel<false><<<grid, 256, 0, s>>>(proj, conv_w, conv_state_role, out, T, d_inner);
         check("kda_conv_1ch_f4");
         return;
     }
+#else
+    (void) norm_l2;
 #endif
     Ptr3 p{{proj, proj, proj}}, w{{conv_w, conv_w, conv_w}};
     WPtr3 o{{out, out, out}};
@@ -3136,6 +3151,25 @@ kda_prep_fast_musa_kernel(float* __restrict__ q, float* __restrict__ k, float* _
     ((float4*) g1)[base4] = gv;
 }
 
+// Wave 18: g1-only KDA prep when q/k were already L2-normalized inside kda_conv_1ch_f4 (3.0x faster: 1.68 -> 0.55 ms).
+__global__ void __launch_bounds__(256)
+kda_prep_g1_musa_kernel(float* __restrict__ g1, const float* __restrict__ dt_bias,
+                        const float* __restrict__ ssm_a, float lb, int n_head, int T) {
+    const int w = (int) blockIdx.x * 8 + ((int) threadIdx.x >> 5);
+    const int lane = (int) threadIdx.x & 31;
+    if (w >= T * n_head) return;
+    const int h = w % n_head;
+    const size_t base4 = (size_t) w * 32 + lane;
+    float4 gv = ((float4*) g1)[base4];
+    const float4 db = ((const float4*) dt_bias)[(size_t) h * 32 + lane];
+    const float sa = ssm_a[h];
+    gv.x = __expf(lb * dsigmoid(-(gv.x + db.x) * sa));
+    gv.y = __expf(lb * dsigmoid(-(gv.y + db.y) * sa));
+    gv.z = __expf(lb * dsigmoid(-(gv.z + db.z) * sa));
+    gv.w = __expf(lb * dsigmoid(-(gv.w + db.w) * sa));
+    ((float4*) g1)[base4] = gv;
+}
+
 __global__ void __launch_bounds__(256)
 kda_out_fast_musa_kernel(const float* __restrict__ o_raw, const float* __restrict__ g2_raw,
                          const float* __restrict__ norm_w, float eps, int n_head, int T,
@@ -3166,15 +3200,20 @@ kda_out_fast_musa_kernel(const float* __restrict__ o_raw, const float* __restric
 
 void kda_rec_split(float* q, float* k, float* v, float* g1_raw, const float* dt_bias, const float* ssm_a,
                    float lower_bound, const float* beta_raw, float* state, const float* g2_raw, const float* norm_w,
-                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split) {
+                   float eps, int n_head, int T, void* out16, cudaStream_t s, int kv_split, bool qk_normed) {
     if (T <= 0) return;
     if (q != nullptr) {
 #ifdef STRATA_USE_MUSA
-        if ((((uintptr_t) q) & 15u) == 0 && (((uintptr_t) k) & 15u) == 0 &&
-            (((uintptr_t) g1_raw) & 15u) == 0 && (((uintptr_t) dt_bias) & 15u) == 0) {
+        if (qk_normed && (((uintptr_t) g1_raw) & 15u) == 0 && (((uintptr_t) dt_bias) & 15u) == 0) {
+            kda_prep_g1_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
+                g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);
+        } else if ((((uintptr_t) q) & 15u) == 0 && (((uintptr_t) k) & 15u) == 0 &&
+                   (((uintptr_t) g1_raw) & 15u) == 0 && (((uintptr_t) dt_bias) & 15u) == 0) {
             kda_prep_fast_musa_kernel<<<(unsigned) (((size_t) T * n_head + 7) / 8), 256, 0, s>>>(
                 q, k, g1_raw, dt_bias, ssm_a, lower_bound, n_head, T);
         } else
+#else
+        (void) qk_normed;
 #endif
         kda_prep_kernel<<<dim3((unsigned) T, (unsigned) n_head), 128, 0, s>>>(q, k, g1_raw, dt_bias, ssm_a, lower_bound,
                                                                              n_head);

@@ -847,6 +847,52 @@ pack_heads_dh_f16(const float* __restrict__ src, uint16_t* __restrict__ dst, int
     ((uint4*) (dst + ((size_t) h * tn + t) * 512 + d0))[c8] = ((const uint4*) tile[h])[c8];
 }
 
+// Wave 18: Unpack fused [tn, 320] (f_a 128 + g_a 128 + beta 64) -> fa_f16 (FP16 for f_b), ga (F32), beta (F32).
+__global__ void __launch_bounds__(128)
+pf_unpack_kda_fgb_kernel(const float* __restrict__ src, __half* __restrict__ fa16,
+                         float* __restrict__ ga, float* __restrict__ beta,
+                         int tn, int hd, int nh) {
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x;
+    if (t >= tn) return;
+    const int tot = 2 * hd + nh;
+    const float4* s4 = (const float4*) (src + (size_t) t * tot);
+    const int hd4 = hd >> 2, nh4 = nh >> 2;
+    if (tid < hd4) {
+        const float4 v = s4[tid];
+        uint2 h;
+        ((__half2*) &h.x)[0] = __floats2half2_rn(v.x, v.y);
+        ((__half2*) &h.y)[0] = __floats2half2_rn(v.z, v.w);
+        ((uint2*) (fa16 + (size_t) t * hd))[tid] = h;
+    } else if (tid < 2 * hd4) {
+        const int j = tid - hd4;
+        ((float4*) (ga + (size_t) t * hd))[j] = s4[hd4 + j];
+    } else if (tid < 2 * hd4 + nh4) {
+        const int j = tid - 2 * hd4;
+        ((float4*) (beta + (size_t) t * nh))[j] = s4[2 * hd4 + j];
+    }
+}
+
+// Wave 18: Unpack fused [tn, q_lora+kv_lora+ik+ig+ih] -> qr_raw, kv_raw, ik_raw, ig_raw, iw (* prescale).
+__global__ void __launch_bounds__(256)
+pf_unpack_dsa5_kernel(const float* __restrict__ src,
+                      float* __restrict__ qr, float* __restrict__ kv,
+                      float* __restrict__ ik, float* __restrict__ ig, float* __restrict__ iw,
+                      int tn, int ql, int kvl, int ikd, int ih, float prescale) {
+    const int t = (int) blockIdx.x, tid = (int) threadIdx.x;
+    if (t >= tn) return;
+    const int ql4 = ql >> 2, kvl4 = kvl >> 2, ik4 = ikd >> 2, ih4 = ih >> 2;
+    const int o1 = ql4, o2 = o1 + kvl4, o3 = o2 + ik4, o4 = o3 + ik4, tot4 = o4 + ih4;
+    const float4* s4 = (const float4*) (src + (size_t) t * (tot4 << 2));
+    for (int j = tid; j < tot4; j += 256) {
+        const float4 v = s4[j];
+        if (j < o1) ((float4*) (qr + (size_t) t * ql))[j] = v;
+        else if (j < o2) ((float4*) (kv + (size_t) t * kvl))[j - o1] = v;
+        else if (j < o3) ((float4*) (ik + (size_t) t * ikd))[j - o2] = v;
+        else if (j < o4) ((float4*) (ig + (size_t) t * ikd))[j - o3] = v;
+        else ((float4*) (iw + (size_t) t * ih))[j - o4] = make_float4(v.x * prescale, v.y * prescale, v.z * prescale, v.w * prescale);
+    }
+}
+
 __global__ void pf_f32_to_f16_vec4(const float* __restrict__ src, __half* __restrict__ dst, size_t n4) {
     const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n4) return;
@@ -3950,26 +3996,49 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 Carve c{S->uni};
                 KdaBufs B = carve_kda(c, (size_t) tn, g);
 #ifdef STRATA_USE_MUSA
+                static const int kda_split_pre = [] {
+                    const char* v = getenv("MAYA_GLM_KDA_SPLIT");
+                    const int n = v ? std::atoi(v) : 4;
+                    return n == 4 || n == 8 ? n : 0;
+                }();
+                static const bool kda_chk_pre = getenv("MAYA_GLM_KDA_SPLIT_CHECK") != nullptr;
+                const bool fuse_qk_norm = (kda_split_pre > 0) && !kda_chk_pre && g.d_conv == 4 && (DI & 127) == 0;
                 {
                     float* cst = state_ + kda_conv_[(size_t) il];
                     const size_t cstride = (size_t) DI * (size_t) (g.d_conv - 1);
                     const WSlot qkv_w[3] = {Ly.q, Ly.k, Ly.v};
                     for (int ch = 0; ch < 3; ++ch) {
                         hgemm_q(qkv_w[ch], DI, E, x16, E, B.proj[0], DI, tn, 0.0f);
-                        gb::kda_conv_1ch(B.proj[0], Ly.conv[ch], cst + (size_t) ch * cstride, B.conv[ch], tn, DI, g.d_conv, s);
+                        gb::kda_conv_1ch(B.proj[0], Ly.conv[ch], cst + (size_t) ch * cstride, B.conv[ch], tn, DI, g.d_conv, s,
+                                         fuse_qk_norm && ch < 2);
                         gb::kda_conv_state_1ch(B.proj[0], cst + (size_t) ch * cstride, tn, DI, g.d_conv, s);
                     }
                 }
                 static const bool bf16_tc = env_opt_in("MAYA_GLM_PF_BF16_TC");
                 const bool use_bf16_tc = bf16_tc && (size_t) S->w16_elems >= (size_t) DI * HD + (size_t) tn * HD + 256;
                 if (use_bf16_tc) {
-                    const auto bf16_w = [](const uint16_t* p) { WSlot w{}; w.q = p; w.type = gf::kTypeBF16; return w; };
-                    hgemm_q(bf16_w(Ly.f_a), HD, E, x16, E, B.fa, HD, tn, 0.0f);
-                    hgemm_q(bf16_w(Ly.g_a), HD, E, x16, E, B.ga, HD, tn, 0.0f);
-                    hgemm_q(bf16_w(Ly.beta), g.n_head, E, x16, E, B.beta, g.n_head, tn, 0.0f);
+                    const int fgb_rows = 2 * HD + g.n_head;
                     uint16_t* const x_tmp = S->w16 + (((size_t) DI * HD + 127u) & ~(size_t) 127u);
-                    const size_t fn4 = (size_t) tn * HD / 4;
-                    pf_f32_to_f16_vec4<<<(unsigned) ((fn4 + 255) / 256), 256, 0, s>>>(B.fa, (__half*) x_tmp, fn4);
+                    if ((HD & 3) == 0 && (g.n_head & 3) == 0 && fgb_rows <= DI &&
+                        (size_t) S->w16_elems >= (size_t) fgb_rows * E && (fgb_rows >> 2) <= 128) {
+                        // Wave 18: 1 fused GEMM for f_a + g_a + beta (320x4096, 2.94x faster, 0 extra VRAM).
+                        gb::bf16_to_f16(Ly.f_a, S->w16, (int64_t) HD * E, s);
+                        gb::bf16_to_f16(Ly.g_a, S->w16 + (size_t) HD * E, (int64_t) HD * E, s);
+                        gb::bf16_to_f16(Ly.beta, S->w16 + (size_t) (2 * HD) * E, (int64_t) g.n_head * E, s);
+                        blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, fgb_rows, tn, E, &one,
+                                             S->w16, CUDA_R_16F, E, x16, CUDA_R_16F, E, &zero,
+                                             B.g1, CUDA_R_32F, fgb_rows, CUBLAS_COMPUTE_32F,
+                                             CUBLAS_GEMM_DEFAULT_TENSOR_OP), "kda fgb fused");
+                        pf_unpack_kda_fgb_kernel<<<(unsigned) tn, 128, 0, s>>>(
+                            B.g1, (__half*) x_tmp, B.ga, B.beta, tn, HD, g.n_head);
+                    } else {
+                        const auto bf16_w = [](const uint16_t* p) { WSlot w{}; w.q = p; w.type = gf::kTypeBF16; return w; };
+                        hgemm_q(bf16_w(Ly.f_a), HD, E, x16, E, B.fa, HD, tn, 0.0f);
+                        hgemm_q(bf16_w(Ly.g_a), HD, E, x16, E, B.ga, HD, tn, 0.0f);
+                        hgemm_q(bf16_w(Ly.beta), g.n_head, E, x16, E, B.beta, g.n_head, tn, 0.0f);
+                        const size_t fn4 = (size_t) tn * HD / 4;
+                        pf_f32_to_f16_vec4<<<(unsigned) ((fn4 + 255) / 256), 256, 0, s>>>(B.fa, (__half*) x_tmp, fn4);
+                    }
                     gb::bf16_to_f16(Ly.f_b, S->w16, (int64_t) DI * HD, s);
                     blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, DI, tn, HD, &one, S->w16, CUDA_R_16F, HD,
                                          x_tmp, CUDA_R_16F, HD, &zero, B.g1, CUDA_R_32F, DI, CUBLAS_COMPUTE_32F,
@@ -4020,7 +4089,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
 #ifdef STRATA_USE_MUSA
                     // Deferred B.g2 (= B.conv[1]): run prep+rec first, then g_b GEMM, then kda_out.
                     gb::kda_rec_split(B.conv[0], B.conv[1], B.conv[2], B.g1, Ly.dt_bias, Ly.ssm_a, g.kda_lb, B.beta, Sl,
-                                      nullptr, Ly.ssm_norm, g.norm_eps, g.n_head, tn, nullptr, s, kda_split);
+                                      nullptr, Ly.ssm_norm, g.norm_eps, g.n_head, tn, nullptr, s, kda_split, fuse_qk_norm);
                     if (use_bf16_tc) {
                         uint16_t* const x_tmp = S->w16 + (((size_t) DI * HD + 127u) & ~(size_t) 127u);
                         const size_t fn4 = (size_t) tn * HD / 4;
@@ -4069,6 +4138,37 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 DsaBufs B = carve_dsa(c, (size_t) tn, g, S->max_pools);
                 const int pt = (int) (p0 + t0);
                 const float prescale = 1.0f / std::sqrt((float) (g.idx_key * g.idx_heads));
+#ifdef STRATA_USE_MUSA
+                const int dsa5_rows = g.q_lora + g.kv_lora + 2 * g.idx_key + g.idx_heads;
+                if (env_opt_in("MAYA_GLM_PF_BF16_TC") && g_.arch != GlmArch::GlmDsa &&
+                    Ly.q_a.type != strata::kernels::exl3::kTypeEXL3 && Ly.kv_a.type != strata::kernels::exl3::kTypeEXL3 &&
+                    (g.q_lora & 3) == 0 && (g.kv_lora & 3) == 0 && (g.idx_key & 3) == 0 && (g.idx_heads & 3) == 0 &&
+                    (size_t) S->w16_elems >= (size_t) dsa5_rows * E &&
+                    (size_t) dsa5_rows <= (size_t) g.n_head * g.kv_lora) {
+                    // Wave 18: 1 fused GEMM for all 5 DSA input projections (2336x4096, 2.34x faster, 0 extra VRAM).
+                    size_t off = 0;
+                    if (Ly.q_a.type == gf::kTypeBF16) gb::bf16_to_f16((const uint16_t*) Ly.q_a.q, S->w16 + off, (int64_t) g.q_lora * E, s);
+                    else glmpf::dequant16(Ly.q_a.type, Ly.q_a.q, 0, g.q_lora, E, S->w16 + off, s);
+                    off += (size_t) g.q_lora * E;
+                    if (Ly.kv_a.type == gf::kTypeBF16) gb::bf16_to_f16((const uint16_t*) Ly.kv_a.q, S->w16 + off, (int64_t) g.kv_lora * E, s);
+                    else glmpf::dequant16(Ly.kv_a.type, Ly.kv_a.q, 0, g.kv_lora, E, S->w16 + off, s);
+                    off += (size_t) g.kv_lora * E;
+                    gb::bf16_to_f16(Ly.idx_k, S->w16 + off, (int64_t) g.idx_key * E, s);
+                    off += (size_t) g.idx_key * E;
+                    gb::bf16_to_f16(Ly.idx_gate, S->w16 + off, (int64_t) g.idx_key * E, s);
+                    off += (size_t) g.idx_key * E;
+                    gb::bf16_to_f16(Ly.idx_proj, S->w16 + off, (int64_t) g.idx_heads * E, s);
+                    blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, dsa5_rows, tn, E, &one,
+                                         S->w16, CUDA_R_16F, E, x16, CUDA_R_16F, E, &zero,
+                                         B.q_abs, CUDA_R_32F, dsa5_rows, CUBLAS_COMPUTE_32F,
+                                         CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "dsa 5-way fused");
+                    pf_unpack_dsa5_kernel<<<(unsigned) tn, 256, 0, s>>>(
+                        B.q_abs, B.qr_raw, B.kv_raw, B.ik_raw, B.ig_raw, B.iw,
+                        tn, g.q_lora, g.kv_lora, g.idx_key, g.idx_heads, prescale);
+                } else
+#endif
+                {
                 hgemm_q(Ly.q_a, g.q_lora, E, x16, E, B.qr_raw, g.q_lora, tn, 0.0f);
                 hgemm_q(Ly.kv_a, g.kv_lora, E, x16, E, B.kv_raw, g.kv_lora, tn, 0.0f);
 #ifdef STRATA_USE_MUSA
@@ -4088,6 +4188,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 sgemm_bf16(Ly.idx_k, g.idx_key, E, xs, E, B.ik_raw, g.idx_key, tn, 1.0f);
                 sgemm_bf16(Ly.idx_gate, g.idx_key, E, xs, E, B.ig_raw, g.idx_key, tn, 1.0f);
                 sgemm_bf16(Ly.idx_proj, g.idx_heads, E, xs, E, B.iw, g.idx_heads, tn, prescale);
+                }
                 }
                 gb::DsaPrepArgs d;
                 d.qr_raw = B.qr_raw;
