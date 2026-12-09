@@ -726,7 +726,6 @@ __device__ __forceinline__ void pf_select_top_pools_fast(const float* __restrict
     __shared__ int s_wgt[32], s_weq[32];
     __shared__ unsigned s_prefix, s_mask;
     __shared__ int s_need;
-    __shared__ unsigned long long s_win[1024];
     __shared__ int s_top[1024];
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     const int hbank = warp & 7;
@@ -799,17 +798,8 @@ __device__ __forceinline__ void pf_select_top_pools_fast(const float* __restrict
     int oe = (w_eq - eq) + (warp > 0 ? s_weq[warp - 1] : 0);
     for (int i = lo; i < hi; ++i) {
         const unsigned k = pf_dsa_key(sc[i]);
-        const unsigned long long w = ((unsigned long long) k << 32) | (unsigned long long) (~(unsigned) i);
-        if (k > cut) s_win[og++] = w;
-        else if (k == cut) { if (oe < need_eq) s_win[n_gt + oe] = w; ++oe; }
-    }
-    __syncthreads();
-    if (tid < top) {
-        const unsigned long long w = s_win[tid];
-        int r = 0;
-#pragma unroll 4
-        for (int j = 0; j < top; ++j) r += (s_win[j] > w);
-        s_top[r] = (int) ~(unsigned) (w & 0xffffffffull);
+        if (k > cut) s_top[og++] = i;
+        else if (k == cut) { if (oe < need_eq) s_top[n_gt + oe] = i; ++oe; }
     }
     __syncthreads();
     const int n_top_cells = top * kpool;

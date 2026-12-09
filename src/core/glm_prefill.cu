@@ -362,6 +362,56 @@ __global__ void copyout_batch(const float* __restrict__ y, float* __restrict__ o
 #endif
     for (int c = blockIdx.x * blockDim.x + threadIdx.x; c < E_; c += gridDim.x * blockDim.x) dst[c] = src[c];
 }
+#ifdef STRATA_USE_MUSA
+__global__ void __launch_bounds__(256)
+rows_f16_batch_from_x16_compact_vec8(const uint16_t* __restrict__ x16, const int* __restrict__ row_tok_base,
+                                     uint16_t* __restrict__ out, BatchRows b, int E_) {
+    const int row_idx = (int) blockIdx.x;
+    int e = 0;
+    while (e + 1 < b.nb && row_idx >= b.hb[e + 1]) ++e;
+    const int r = row_idx - b.hb[e];
+    const int tok = row_tok_base[row_idx];
+    const uint4* src = (const uint4*) (x16 + (size_t) tok * (size_t) E_);
+    uint4* dst = (uint4*) (out + ((size_t) e * (size_t) b.maxr + (size_t) r) * (size_t) E_);
+    const int n8 = E_ >> 3;
+    for (int c = (int) threadIdx.x; c < n8; c += 256) dst[c] = src[c];
+}
+__global__ void __launch_bounds__(256)
+swiglu_rows_batch_compact_musa(const float* __restrict__ gu, uint16_t* __restrict__ h16, BatchRows b, int nff,
+                               float cap) {
+    const int row_idx = (int) blockIdx.x;
+    int e = 0;
+    while (e + 1 < b.nb && row_idx >= b.hb[e + 1]) ++e;
+    const int r = row_idx - b.hb[e];
+    const size_t row = (size_t) e * (size_t) b.maxr + (size_t) r;
+    const float4* g4 = (const float4*) (gu + row * (size_t) (2 * nff));
+    const float4* u4 = (const float4*) (gu + row * (size_t) (2 * nff) + nff);
+    uint2* o2 = (uint2*) (h16 + row * (size_t) nff);
+    const int n4 = nff >> 2;
+    for (int j = (int) threadIdx.x; j < n4; j += 256) {
+        const float4 gv = g4[j], uv = u4[j];
+        const float gx = fminf(gv.x, cap), ux = fminf(fmaxf(uv.x, -cap), cap);
+        const float gy = fminf(gv.y, cap), uy = fminf(fmaxf(uv.y, -cap), cap);
+        const float gz = fminf(gv.z, cap), uz = fminf(fmaxf(uv.z, -cap), cap);
+        const float gw = fminf(gv.w, cap), uw = fminf(fmaxf(uv.w, -cap), cap);
+        const __half2 h0 = __floats2half2_rn((gx / (1.0f + __expf(-gx))) * ux, (gy / (1.0f + __expf(-gy))) * uy);
+        const __half2 h1 = __floats2half2_rn((gz / (1.0f + __expf(-gz))) * uz, (gw / (1.0f + __expf(-gw))) * uw);
+        o2[j] = make_uint2(*(const uint32_t*) &h0, *(const uint32_t*) &h1);
+    }
+}
+__global__ void __launch_bounds__(256)
+copyout_batch_compact_musa(const float* __restrict__ y, float* __restrict__ outp, BatchRows b, int dst_base,
+                           int E_) {
+    const int row_idx = (int) blockIdx.x;
+    int e = 0;
+    while (e + 1 < b.nb && row_idx >= b.hb[e + 1]) ++e;
+    const int r = row_idx - b.hb[e];
+    const float4* s4 = (const float4*) (y + ((size_t) e * (size_t) b.maxr + (size_t) r) * (size_t) E_);
+    float4* d4 = (float4*) (outp + (size_t) (dst_base + row_idx) * (size_t) E_);
+    const int n4 = E_ >> 2;
+    for (int c = (int) threadIdx.x; c < n4; c += 256) d4[c] = s4[c];
+}
+#endif
 // MAYA_GLM_ROWS_F16=0: the EXL3 kernels' own rows_f16 (the MUSA build's stub, which writes nothing) - the A/B
 // control for this fix, kept because the difference is not a slowdown but a different (wrong) result.
 static bool rows_f16_stub() {
@@ -468,6 +518,133 @@ pf_hc_mix_4tok_kernel(const uint16_t* __restrict__ W, const float* __restrict__ 
             const float sv = pf_warp_sum(acc[r][tk]);
             if (lane == 0 && tk < nt) mix[(size_t) (t0 + tk) * 24 + m] = sv;
         }
+    }
+}
+
+// 16 tokens/block (8 warps x 2 tok/warp), staging 24x256 BF16 weights in 12 KB smem -> 4x less weight traffic.
+__global__ void __launch_bounds__(256)
+pf_hc_mix_16tok_wsmem_kernel(const uint16_t* __restrict__ W, const float* __restrict__ R,
+                             float* __restrict__ mix, int T, int K) {
+    constexpr int T_PER_WARP = 2;
+    constexpr int T_BLK = 8 * T_PER_WARP;
+    const int t_blk = (int) blockIdx.x * T_BLK;
+    const int tid = (int) threadIdx.x;
+    const int warp = tid >> 5, lane = tid & 31;
+    __shared__ uint4 sW[24][32];
+    float acc[T_PER_WARP][24];
+#pragma unroll
+    for (int tk = 0; tk < T_PER_WARP; ++tk)
+#pragma unroll
+        for (int m = 0; m < 24; ++m) acc[tk][m] = 0.0f;
+
+    const int t_warp = t_blk + warp * T_PER_WARP;
+    for (int k0 = 0; k0 < K; k0 += 256) {
+#pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const int idx = i * 256 + tid;
+            const int m = idx >> 5, c = idx & 31;
+            sW[m][c] = ((const uint4*) (W + (size_t) m * K + k0))[c];
+        }
+        __syncthreads();
+        const int k4 = (k0 >> 2) + lane * 2;
+        float4 x0[T_PER_WARP], x1[T_PER_WARP];
+#pragma unroll
+        for (int tk = 0; tk < T_PER_WARP; ++tk) {
+            if (t_warp + tk < T) {
+                const float4* r4 = (const float4*) (R + (size_t) (t_warp + tk) * K) + k4;
+                x0[tk] = r4[0];
+                x1[tk] = r4[1];
+            } else {
+                x0[tk] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+                x1[tk] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < 24; ++m) {
+            const uint4 w = sW[m][lane];
+            const float w0 = __uint_as_float(w.x << 16), w1 = __uint_as_float(w.x & 0xffff0000u);
+            const float w2 = __uint_as_float(w.y << 16), w3 = __uint_as_float(w.y & 0xffff0000u);
+            const float w4 = __uint_as_float(w.z << 16), w5 = __uint_as_float(w.z & 0xffff0000u);
+            const float w6 = __uint_as_float(w.w << 16), w7 = __uint_as_float(w.w & 0xffff0000u);
+#pragma unroll
+            for (int tk = 0; tk < T_PER_WARP; ++tk) {
+                acc[tk][m] += w0 * x0[tk].x + w1 * x0[tk].y + w2 * x0[tk].z + w3 * x0[tk].w
+                            + w4 * x1[tk].x + w5 * x1[tk].y + w6 * x1[tk].z + w7 * x1[tk].w;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int tk = 0; tk < T_PER_WARP; ++tk) {
+        if (t_warp + tk < T) {
+#pragma unroll
+            for (int m = 0; m < 24; ++m) {
+                const float sv = pf_warp_sum(acc[tk][m]);
+                if (lane == 0) mix[(size_t) (t_warp + tk) * 24 + m] = sv;
+            }
+        }
+    }
+}
+
+// Single-pass register-cached causal softmax [bn*64, ns_dense] F32 -> F16 (ns_dense <= 2048).
+__global__ void __launch_bounds__(256)
+pf_softmax_causal_f16_kernel(const float* __restrict__ S, __half* __restrict__ P16, int p0, int ns_dense) {
+    const int row = (int) blockIdx.x;
+    const int pos = p0 + (row >> 6);
+    const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const float* s_row = S + (size_t) row * ns_dense;
+    __half* p_row = P16 + (size_t) row * ns_dense;
+    float vals[8];
+    float mx = -INFINITY;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = tid + j * 256;
+        if (c < ns_dense) {
+            const float v = (c <= pos) ? s_row[c] : -INFINITY;
+            vals[j] = v;
+            mx = fmaxf(mx, v);
+        }
+    }
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    __shared__ float sm[8];
+    if (lane == 0) sm[warp] = mx;
+    __syncthreads();
+    if (warp == 0) {
+        float m = (lane < 8) ? sm[lane] : -INFINITY;
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 4));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 2));
+        m = fmaxf(m, __shfl_xor_sync(0xffffffffu, m, 1));
+        if (lane == 0) sm[0] = m;
+    }
+    __syncthreads();
+    const float g_mx = sm[0];
+    float lsum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = tid + j * 256;
+        if (c < ns_dense) {
+            const float e = (c <= pos && g_mx > -INFINITY) ? __expf(vals[j] - g_mx) : 0.0f;
+            vals[j] = e;
+            lsum += e;
+        }
+    }
+    lsum = pf_warp_sum(lsum);
+    if (lane == 0) sm[warp] = lsum;
+    __syncthreads();
+    if (warp == 0) {
+        float ls = (lane < 8) ? sm[lane] : 0.0f;
+        ls += __shfl_xor_sync(0xffffffffu, ls, 4);
+        ls += __shfl_xor_sync(0xffffffffu, ls, 2);
+        ls += __shfl_xor_sync(0xffffffffu, ls, 1);
+        if (lane == 0) sm[0] = ls;
+    }
+    __syncthreads();
+    const float inv = (sm[0] > 0.0f) ? (1.0f / sm[0]) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int c = tid + j * 256;
+        if (c < ns_dense) p_row[c] = __float2half_rn(vals[j] * inv);
     }
 }
 
@@ -3048,7 +3225,10 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             return v == nullptr || v[0] == 0 || std::atoi(v) != 0;
         }();
         if (pf_hc_mix_fast && ((4 * E) & 255) == 0 && (((uintptr_t) fn) & 15u) == 0 && (((uintptr_t) S->R) & 15u) == 0) {
-            pf_hc_mix_4tok_kernel<<<(unsigned) ((T + 3) / 4), 256, 0, s>>>(fn, S->R, S->mix, (int) T, (int) (4 * E));
+            if (T >= 64)
+                pf_hc_mix_16tok_wsmem_kernel<<<(unsigned) ((T + 15) / 16), 256, 0, s>>>(fn, S->R, S->mix, (int) T, (int) (4 * E));
+            else
+                pf_hc_mix_4tok_kernel<<<(unsigned) ((T + 3) / 4), 256, 0, s>>>(fn, S->R, S->mix, (int) T, (int) (4 * E));
         } else
 #endif
         sgemm_bf16(fn, 24, 4 * E, S->R, 4 * E, S->mix, 24, T, 1.0f);
@@ -3967,7 +4147,53 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                                al256((size_t) ns_max_pad * 512 * 2) +
                                                al256((size_t) g.n_head * ns_max_pad * 4) +
                                                al256((size_t) g.n_head * ns_max_pad * 2);
-                    if (scr_bytes >= per_tok_max) {
+                    const bool dense_causal = (kv_host == nullptr) && (g.idx_select_tail != 0) &&
+                                              (g.n_head == 64) && (pt + tn <= g.top_pools_max() * kp) &&
+                                              (pt + tn <= 2048) && (((pt + tn) & 7) == 0);
+                    if (dense_causal && scr_bytes >= per_tok_max) {
+                        const size_t q16_1 = (size_t) 64 * 512 * 2;
+                        bool dc_ok = true;
+                        for (int bt = 0; bt < tn; ) {
+                            const int rem = tn - bt;
+                            const int cap_bn = std::min(rem, 256);
+                            int ns_dense = pt + bt + cap_bn;
+                            const size_t per_tok_dc = q16_1 + (size_t) 64 * ns_dense * 6;
+                            const int fit_bn = (int) ((scr_bytes - 1024) / per_tok_dc);
+                            if (fit_bn < 1) { dc_ok = false; break; }
+                            int bn = std::min(cap_bn, fit_bn);
+                            if (bn < rem) {
+                                const int ns_al = (pt + bt + bn) & ~7;
+                                if (ns_al > pt + bt) bn = ns_al - (pt + bt);
+                            }
+                            ns_dense = pt + bt + bn;
+                            if ((ns_dense & 7) != 0) { dc_ok = false; break; }
+                            uint8_t* p = scr;
+                            uint16_t* const dQ16 = (uint16_t*) p; p += al256((size_t) bn * q16_1);
+                            float*    const dS   = (float*) p;    p += al256((size_t) bn * 64 * ns_dense * 4);
+                            uint16_t* const dP16 = (uint16_t*) p;
+                            const size_t qn4 = (size_t) bn * 64 * 512 / 4;
+                            pf_f32_to_f16_vec4<<<(unsigned) ((qn4 + 255) / 256), 256, 0, s>>>(
+                                B.q_abs + (size_t) bt * 64 * 512, (__half*) dQ16, qn4);
+                            blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, ns_dense, bn * 64, 512, &sc_mla,
+                                                 lat, CUDA_R_16F, 512, dQ16, CUDA_R_16F, 512, &zero,
+                                                 dS, CUDA_R_32F, ns_dense, CUBLAS_COMPUTE_32F,
+                                                 CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    "mla dense QK");
+                            pf_softmax_causal_f16_kernel<<<(unsigned) (bn * 64), 256, 0, s>>>(
+                                dS, (__half*) dP16, pt + bt, ns_dense);
+                            blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_N, CUBLAS_OP_N, 512, bn * 64, ns_dense, &one,
+                                                 lat, CUDA_R_16F, 512, dP16, CUDA_R_16F, ns_dense, &zero,
+                                                 B.ctx + (size_t) bt * 64 * 512, CUDA_R_32F, 512,
+                                                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                                    "mla dense PV");
+                            bt += bn;
+                        }
+                        if (dc_ok) {
+                            ran_mublas_attn = true;
+                            ran_mublas_attn_t = false;
+                        }
+                    }
+                    if (!ran_mublas_attn && scr_bytes >= per_tok_max) {
                         for (int bt = 0; bt < tn; ) {
                             const int rem = tn - bt;
                             const int cap_bn = do_t ? 192 : 128;
@@ -5535,9 +5761,9 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 // only the two verified kernels are merged.  It is 2 launches a batch either way.)
 #ifdef STRATA_USE_MUSA
                 if (one_d_a_batch && !rows_f16_stub() && g.arch != GlmArch::GlmDsa && (E & 7) == 0) {
-                    rows_f16_batch_from_x16_vec8<<<dim3((unsigned) (((E >> 3) + 255) / 256),
-                                                        (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
-                        S->x16, M.row_tok + r0 + batch[0].a, b.x16, brows, (int) E);
+                    if (brows.hb[nb] > 0)
+                        rows_f16_batch_from_x16_compact_vec8<<<(unsigned) brows.hb[nb], 256, 0, s>>>(
+                            S->x16, M.row_tok + r0 + batch[0].a, b.x16, brows, (int) E);
                 } else if (one_d_a_batch && !rows_f16_stub() && (E & 3) == 0) {
                     rows_f16_batch_vec4<<<dim3((unsigned) (((E >> 2) + 255) / 256),
                                                (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
@@ -5561,13 +5787,20 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     // h16 is written directly instead of the F32 written and re-read)
                     {
 #ifdef STRATA_USE_MUSA
-                        const unsigned gx = (nff & 3) == 0 ? (unsigned) (((nff >> 2) + 255) / 256)
-                                                           : (unsigned) ((nff + 255) / 256);
+                        if ((nff & 3) == 0) {
+                            if (brows.hb[nb] > 0)
+                                swiglu_rows_batch_compact_musa<<<(unsigned) brows.hb[nb], 256, 0, s>>>(
+                                    b.gu, b.h16, brows, (int) nff, g.swiglu_exp);
+                        } else {
+                            const unsigned gx = (unsigned) ((nff + 255) / 256);
+                            swiglu_rows_batch<<<dim3(gx, (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
+                                b.gu, b.h16, brows, (int) nff, g.swiglu_exp);
+                        }
 #else
                         const unsigned gx = (unsigned) ((nff + 255) / 256);
-#endif
                         swiglu_rows_batch<<<dim3(gx, (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
                             b.gu, b.h16, brows, (int) nff, g.swiglu_exp);
+#endif
                     }
                 else {
                     for (int k = 0; k < nb; ++k)   // the swiglu over each expert's own rows (its padded rows stay unused)
@@ -5593,13 +5826,20 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (one_d_a_batch)
                     {
 #ifdef STRATA_USE_MUSA
-                        const unsigned gx = (E & 3) == 0 ? (unsigned) (((E >> 2) + 255) / 256)
-                                                         : (unsigned) ((E + 255) / 256);
+                        if ((E & 3) == 0) {
+                            if (brows.hb[nb] > 0)
+                                copyout_batch_compact_musa<<<(unsigned) brows.hb[nb], 256, 0, s>>>(
+                                    b.y, M.OUTP, brows, off[0], (int) E);
+                        } else {
+                            const unsigned gx = (unsigned) ((E + 255) / 256);
+                            copyout_batch<<<dim3(gx, (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
+                                b.y, M.OUTP, brows, off[0], (int) E);
+                        }
 #else
                         const unsigned gx = (unsigned) ((E + 255) / 256);
-#endif
                         copyout_batch<<<dim3(gx, (unsigned) ((size_t) nb * (size_t) max_rows)), 256, 0, s>>>(
                             b.y, M.OUTP, brows, off[0], (int) E);
+#endif
                     }
                 else
                     for (int k = 0; k < nb; ++k)   // the batch's valid rows into their OUTP window
