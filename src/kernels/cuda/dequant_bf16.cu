@@ -4218,7 +4218,9 @@ __device__ __forceinline__ void hc_gtri_m(int k, int& a, int& b) {
     else { a = 3; b = 3; }
 }
 
-__global__ void __launch_bounds__(256)
+// Wave 21: 384 threads (12 warps, 2 rows/warp for the 24 w_fn rows) instead of 256 (8 warps, 3 rows/warp):
+// the 8-warp version left each warp serialising 3 dot products; 12 warps halve that. 15.99 -> 12.76 us.
+__global__ void __launch_bounds__(384)
 hc_p1_64_musa_kernel(const float* __restrict__ R_old, float* __restrict__ R_new,
                      const float* __restrict__ block_out, const float* __restrict__ post_in,
                      const float* __restrict__ comb_in, const uint16_t* __restrict__ w_fn,
@@ -4227,29 +4229,32 @@ hc_p1_64_musa_kernel(const float* __restrict__ R_old, float* __restrict__ R_new,
     const int b = (int) blockIdx.x, tid = (int) threadIdx.x;
     const int lane = tid & 31, warp = tid >> 5, e0 = b * EB;
     __shared__ float sR[4][EB];
-    __shared__ float sred[8];
-    const int d = tid >> 6, j = tid & 63, e = e0 + j;
-    float r;
-    if (block_out != nullptr) {
-        r = block_out[e] * post_in[d]
-          + comb_in[d * 4 + 0] * R_old[0 * E + e]
-          + comb_in[d * 4 + 1] * R_old[1 * E + e]
-          + comb_in[d * 4 + 2] * R_old[2 * E + e]
-          + comb_in[d * 4 + 3] * R_old[3 * E + e];
-        R_new[d * E + e] = r;
-    } else {
-        r = R_old[d * E + e];
+    __shared__ float sred[12];
+    float ss = 0.0f;
+    if (tid < 4 * EB) {
+        const int d = tid >> 6, j = tid & 63, e = e0 + j;
+        float r;
+        if (block_out != nullptr) {
+            r = block_out[e] * post_in[d]
+              + comb_in[d * 4 + 0] * R_old[0 * E + e]
+              + comb_in[d * 4 + 1] * R_old[1 * E + e]
+              + comb_in[d * 4 + 2] * R_old[2 * E + e]
+              + comb_in[d * 4 + 3] * R_old[3 * E + e];
+            R_new[d * E + e] = r;
+        } else {
+            r = R_old[d * E + e];
+        }
+        sR[d][j] = r;
+        ss = r * r;
     }
-    sR[d][j] = r;
-    float ss = r * r;
     __syncthreads();
 
     const int d_w = lane >> 3, off_w = (lane & 7) * 8;
     const float4 x0 = *(const float4*) &sR[d_w][off_w];
     const float4 x1 = *(const float4*) &sR[d_w][off_w + 4];
 #pragma unroll
-    for (int rr = 0; rr < 3; ++rr) {
-        const int m = warp + 8 * rr;
+    for (int rr = 0; rr < 2; ++rr) {
+        const int m = warp + 12 * rr;
         const uint4 w = *(const uint4*) (w_fn + (size_t) m * (4 * E) + (size_t) d_w * E + e0 + off_w);
         float acc = __uint_as_float(w.x << 16) * x0.x + __uint_as_float(w.x & 0xffff0000u) * x0.y
                   + __uint_as_float(w.y << 16) * x0.z + __uint_as_float(w.y & 0xffff0000u) * x0.w
@@ -4262,16 +4267,16 @@ hc_p1_64_musa_kernel(const float* __restrict__ R_old, float* __restrict__ R_new,
     if (lane == 0) sred[warp] = ss;
     __syncthreads();
     if (warp == 0) {
-        float v = lane < 8 ? sred[lane] : 0.0f;
+        float v = lane < 12 ? sred[lane] : 0.0f;
         v = res_warp_sum(v);
         if (lane == 0) part[(size_t) 24 * NB + b] = v;
     }
-    for (int k = warp; k < 10; k += 8) {
+    if (warp < 10) {
         int ga = 0, gb = 0;
-        hc_gtri_m(k, ga, gb);
+        hc_gtri_m(warp, ga, gb);
         float gt = sR[ga][lane] * sR[gb][lane] + sR[ga][lane + 32] * sR[gb][lane + 32];
         gt = res_warp_sum(gt);
-        if (lane == 0) part[(size_t) (25 + k) * NB + b] = gt;
+        if (lane == 0) part[(size_t) (25 + warp) * NB + b] = gt;
     }
 }
 
@@ -4359,7 +4364,7 @@ hc_tail_32_musa_kernel(const float* __restrict__ Rn, const float* __restrict__ p
 
 bool hc_musa(const HcArgs& a, cudaStream_t s) {
     if (a.n_embd != 4096 || (reinterpret_cast<uintptr_t>(a.w_fn) & 15u) != 0) return false;
-    hc_p1_64_musa_kernel<<<64, 256, 0, s>>>(a.R_old, a.R_new, a.block_out, a.post_in, a.comb_in, a.w_fn, a.part);
+    hc_p1_64_musa_kernel<<<64, 384, 0, s>>>(a.R_old, a.R_new, a.block_out, a.post_in, a.comb_in, a.w_fn, a.part);
     const float* Rn = a.block_out != nullptr ? a.R_new : a.R_old;
     hc_tail_32_musa_kernel<<<33, 128, 0, s>>>(
         Rn, a.part, a.w_scale, a.w_base, a.norm_w, a.pre, a.post, a.comb, a.x,
