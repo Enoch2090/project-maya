@@ -3066,27 +3066,32 @@ mv_q6u8_bf16_musa_kernel(const MusaFusedMvBatch b) {
     }
 }
 
-// Direct-pointer 512-thread KSP=2 (2 warps/row, 8 rows/block) Q6_U8 GEMV (1-way & 2/3-way).
-// Avoids by-value struct array indexing so MUSA mp_22 preserves addrspace(1) global LDG instructions.
+// Direct-pointer 512-thread Q6_U8 GEMV templated on (KSP, KT_BLK, NR):
+// - K>=16384 (dsa_out): KSP=4, KT_BLK=32, NR=1 (1 physical wave/row, 534 GB/s, 1.074x)
+// - K>=8192 (kda_out, dense_down): KSP=2, KT_BLK=32, NR=1 (1 smem tile for K=8192, 497-559 GB/s)
+// - K==4096, large N (head_mv): KSP=2, KT_BLK=16, NR=2 (649 GB/s)
+template <int KSP, int KT_BLK, int NR>
 __global__ void __launch_bounds__(512)
-mv_q6u8_single_ksp2_512_kernel(const block_q6_u8_musa* __restrict__ w,
-                               const block_q8_1_res* __restrict__ xq,
-                               float* __restrict__ y,
-                               const float* __restrict__ bias,
-                               float alpha, int n_out, int n_in,
-                               const int* __restrict__ skip) {
+mv_q6u8_single_kt_512_kernel(const block_q6_u8_musa* __restrict__ w,
+                             const block_q8_1_res* __restrict__ xq,
+                             float* __restrict__ y,
+                             const float* __restrict__ bias,
+                             float alpha, int n_out, int n_in,
+                             const int* __restrict__ skip) {
     if (skip != nullptr && *skip) return;
-    constexpr int KT_BLK = 16;
+    constexpr int RGRP = 16 / KSP;
     __shared__ unsigned s_wu[KT_BLK * 16][4];
     __shared__ int s_sw16[KT_BLK * 16];
     __shared__ float s_xd[KT_BLK * 8];
-    __shared__ float s_part[8][2];
+    __shared__ float s_part[RGRP * NR][KSP];
 
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int lr = warp >> 1, ks = warp & 1;
-    const int row = (int) blockIdx.x * 8 + lr;
+    const int lr = warp / KSP, ks = warp % KSP;
+    const int r0 = ((int) blockIdx.x * RGRP + lr) * NR;
     const int nb = n_in >> 8;
-    float acc = 0.0f;
+    float acc[NR];
+#pragma unroll
+    for (int r = 0; r < NR; ++r) acc[r] = 0.0f;
 
     for (int b0 = 0; b0 < nb; b0 += KT_BLK) {
         const int b_lim = min(KT_BLK, nb - b0);
@@ -3110,34 +3115,42 @@ mv_q6u8_single_ksp2_512_kernel(const block_q6_u8_musa* __restrict__ w,
         }
         __syncthreads();
 
-        if (row < n_out) {
-            const block_q6_u8_musa* __restrict__ wr = w + (size_t) row * nb + b0;
+        if (r0 < n_out) {
             const int ng_tile = b_lim * 16;
-            for (int gg = ks * 32 + lane; gg < ng_tile; gg += 64) {
+            for (int gg = ks * 32 + lane; gg < ng_tile; gg += KSP * 32) {
                 const int bi = gg >> 4, g = gg & 15;
                 const unsigned u0 = s_wu[gg][0], u1 = s_wu[gg][1], u2 = s_wu[gg][2], u3 = s_wu[gg][3];
                 const int sw = s_sw16[gg];
                 const float xd = s_xd[gg >> 1];
-                const block_q6_u8_musa* bp = wr + bi;
-                const uint4 q0 = *(const uint4*) (bp->qs + 16 * g);
-                const unsigned sq0 = __dp4a(q0.x + q0.y + q0.z + q0.w, 0x01010101u, 0u);
-                const float ds0 = __half2float(bp->d) * (float) bp->scales[g];
-                unsigned d0 = __dp4a(q0.x, u0, 0u);
-                d0 = __dp4a(q0.y, u1, d0);
-                d0 = __dp4a(q0.z, u2, d0);
-                d0 = __dp4a(q0.w, u3, d0);
-                acc += ds0 * xd * (float) ((int) d0 - ((int) sq0 << 7) - sw);
+#pragma unroll
+                for (int r = 0; r < NR; ++r) {
+                    const int rr = (r0 + r < n_out) ? (r0 + r) : r0;
+                    const block_q6_u8_musa* bp = w + (size_t) rr * nb + b0 + bi;
+                    const uint4 q0 = *(const uint4*) (bp->qs + 16 * g);
+                    const unsigned sq0 = __dp4a(q0.x + q0.y + q0.z + q0.w, 0x01010101u, 0u);
+                    const float ds0 = __half2float(bp->d) * (float) bp->scales[g];
+                    unsigned d0 = __dp4a(q0.x, u0, 0u);
+                    d0 = __dp4a(q0.y, u1, d0);
+                    d0 = __dp4a(q0.z, u2, d0);
+                    d0 = __dp4a(q0.w, u3, d0);
+                    acc[r] += ds0 * xd * (float) ((int) d0 - ((int) sq0 << 7) - sw);
+                }
             }
         }
         if (b0 + KT_BLK < nb) __syncthreads();
     }
-    acc = res_warp_sum(acc);
-    if (lane == 0) s_part[lr][ks] = acc;
+#pragma unroll
+    for (int r = 0; r < NR; ++r) {
+        acc[r] = res_warp_sum(acc[r]);
+        if (lane == 0) s_part[lr * NR + r][ks] = acc[r];
+    }
     __syncthreads();
-    if (tid < 8) {
-        const int out_r = (int) blockIdx.x * 8 + tid;
+    if (tid < RGRP * NR) {
+        const int out_r = (int) blockIdx.x * (RGRP * NR) + tid;
         if (out_r < n_out) {
-            const float tot = s_part[tid][0] + s_part[tid][1];
+            float tot = 0.0f;
+#pragma unroll
+            for (int k = 0; k < KSP; ++k) tot += s_part[tid][k];
             y[out_r] = alpha * tot + (bias ? bias[out_r] : 0.0f);
         }
     }
@@ -3640,9 +3653,23 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
     // Fast direct-pointer KSP2 dispatch (no struct array) for single Q6_U8 jobs (head_mv, kda_out, dsa_out, dense_dn)
     if (n == 1 && jobs[0].type == kTypeQ6_U8 && jobs[0].n_in >= 4096) {
         const MvJob& J = jobs[0];
-        mv_q6u8_single_ksp2_512_kernel<<<(unsigned) ((J.n_out + 7) / 8), 512, 0, s>>>(
-            (const block_q6_u8_musa*) J.w, (const block_q8_1_res*) J.xq, J.y, J.bias, J.alpha,
-            J.n_out, J.n_in, skip);
+        if (J.n_in >= 16384) {
+            mv_q6u8_single_kt_512_kernel<4, 32, 1><<<(unsigned) ((J.n_out + 3) / 4), 512, 0, s>>>(
+                (const block_q6_u8_musa*) J.w, (const block_q8_1_res*) J.xq, J.y, J.bias, J.alpha,
+                J.n_out, J.n_in, skip);
+        } else if (J.n_in >= 8192) {
+            mv_q6u8_single_kt_512_kernel<2, 32, 1><<<(unsigned) ((J.n_out + 7) / 8), 512, 0, s>>>(
+                (const block_q6_u8_musa*) J.w, (const block_q8_1_res*) J.xq, J.y, J.bias, J.alpha,
+                J.n_out, J.n_in, skip);
+        } else if (J.n_out >= 32768) {
+            mv_q6u8_single_kt_512_kernel<2, 16, 2><<<(unsigned) ((J.n_out + 15) / 16), 512, 0, s>>>(
+                (const block_q6_u8_musa*) J.w, (const block_q8_1_res*) J.xq, J.y, J.bias, J.alpha,
+                J.n_out, J.n_in, skip);
+        } else {
+            mv_q6u8_single_kt_512_kernel<2, 16, 1><<<(unsigned) ((J.n_out + 7) / 8), 512, 0, s>>>(
+                (const block_q6_u8_musa*) J.w, (const block_q8_1_res*) J.xq, J.y, J.bias, J.alpha,
+                J.n_out, J.n_in, skip);
+        }
         return cudaGetLastError() == cudaSuccess;
     }
     // Fast direct-pointer 2/3-way KSP2 dispatch for big Q6_U8 groups (kda_proj Q/K/V, dense_gu gate/up)

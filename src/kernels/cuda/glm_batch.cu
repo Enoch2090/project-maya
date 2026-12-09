@@ -2514,47 +2514,52 @@ hc_update_fast_musa_kernel(const float* __restrict__ block_out, float* __restric
 }
 
 __global__ void __launch_bounds__(256)
-hc_finish_fast_musa_kernel(const HcFinishArgs a) {
+hc_finish_fast_musa_kernel(const float* __restrict__ mix, const float* __restrict__ ss,
+                           const float* __restrict__ w_scale, const float* __restrict__ w_base,
+                           const float* __restrict__ R, const float* __restrict__ norm_w,
+                           float* __restrict__ pre, float* __restrict__ post, float* __restrict__ comb,
+                           float* __restrict__ x, uint16_t* __restrict__ x16,
+                           float norm_eps, float hc_eps, int iters) {
     constexpr int hc = 4, E = 4096, E4 = 1024, hc_dim = hc * E;
     const int t = (int) blockIdx.x, tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
     __shared__ float smix[25], s_pre[4], sred[8];
-    if (tid < 24) smix[tid] = a.mix[(size_t) t * 24 + tid];
-    if (tid == 24) smix[24] = a.ss[t];
+    if (tid < 24) smix[tid] = mix[(size_t) t * 24 + tid];
+    if (tid == 24) smix[24] = ss[t];
     __syncthreads();
-    const float inv = rsqrtf(smix[24] / (float) hc_dim + a.norm_eps);
+    const float inv = rsqrtf(smix[24] / (float) hc_dim + norm_eps);
     if (warp == 0) {
         if (lane < hc) {
-            const float pre_v = dsigmoid(smix[lane] * inv * a.w_scale[0] + a.w_base[lane]) + a.hc_eps;
+            const float pre_v = dsigmoid(smix[lane] * inv * w_scale[0] + w_base[lane]) + hc_eps;
             s_pre[lane] = pre_v;
-            a.pre[t * 4 + lane] = pre_v;
-            a.post[t * 4 + lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * a.w_scale[1] + a.w_base[hc + lane]);
+            pre[t * 4 + lane] = pre_v;
+            post[t * 4 + lane] = 2.0f * dsigmoid(smix[hc + lane] * inv * w_scale[1] + w_base[hc + lane]);
         }
         const int l = lane & 15, d = l >> 2, s = l & 3;
-        float c = smix[2 * hc + d + hc * s] * inv * a.w_scale[2] + a.w_base[2 * hc + d + hc * s];
+        float c = smix[2 * hc + d + hc * s] * inv * w_scale[2] + w_base[2 * hc + d + hc * s];
         float mx = fmaxf(c, __shfl_xor_sync(0xffffffffu, c, 4));
         mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, 8));
         const float ex = __expf(c - mx);
         float den = ex + __shfl_xor_sync(0xffffffffu, ex, 4);
         den += __shfl_xor_sync(0xffffffffu, den, 8);
-        c = ex * __frcp_rn(den) + a.hc_eps;
+        c = ex * __frcp_rn(den) + hc_eps;
         {
             float sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
             sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c * __frcp_rn(a.hc_eps + sm);
+            c = c * __frcp_rn(hc_eps + sm);
         }
-        for (int it = 1; it < a.iters; ++it) {
+        for (int it = 1; it < iters; ++it) {
             float sm = c + __shfl_xor_sync(0xffffffffu, c, 4);
             sm += __shfl_xor_sync(0xffffffffu, sm, 8);
-            c = c * __frcp_rn(a.hc_eps + sm);
+            c = c * __frcp_rn(hc_eps + sm);
             sm = c + __shfl_xor_sync(0xffffffffu, c, 1);
             sm += __shfl_xor_sync(0xffffffffu, sm, 2);
-            c = c * __frcp_rn(a.hc_eps + sm);
+            c = c * __frcp_rn(hc_eps + sm);
         }
-        if (lane < 16) a.comb[t * 16 + d * hc + s] = c;
+        if (lane < 16) comb[t * 16 + d * hc + s] = c;
     }
     __syncthreads();
     const float p0 = s_pre[0], p1 = s_pre[1], p2 = s_pre[2], p3 = s_pre[3];
-    const float4* R4 = (const float4*) (a.R + (size_t) t * hc * E);
+    const float4* R4 = (const float4*) (R + (size_t) t * hc * E);
     float4 m[4];
     float ss2 = 0.0f;
 #pragma unroll
@@ -2572,10 +2577,10 @@ hc_finish_fast_musa_kernel(const HcFinishArgs a) {
     if (lane == 0) sred[warp] = ss2;
     __syncthreads();
     const float tot = sred[0] + sred[1] + sred[2] + sred[3] + sred[4] + sred[5] + sred[6] + sred[7];
-    const float inv2 = rsqrtf(tot / (float) E + a.norm_eps);
-    const float4* nw4 = (const float4*) a.norm_w;
-    float4* x4 = (float4*) (a.x + (size_t) t * E);
-    uint2* x16_4 = (uint2*) ((__half*) a.x16 + (size_t) t * E);
+    const float inv2 = rsqrtf(tot / (float) E + norm_eps);
+    const float4* nw4 = (const float4*) norm_w;
+    float4* x4 = (float4*) (x + (size_t) t * E);
+    uint2* x16_4 = (uint2*) ((__half*) x16 + (size_t) t * E);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const int idx = tid + i * 256;
@@ -2618,7 +2623,9 @@ void hc_finish(const HcFinishArgs& a, cudaStream_t s) {
 #ifdef STRATA_USE_MUSA
     if (a.n_embd == 4096 && (((uintptr_t) a.R) & 15u) == 0 && (((uintptr_t) a.norm_w) & 15u) == 0 &&
         (((uintptr_t) a.x) & 15u) == 0 && (((uintptr_t) a.x16) & 7u) == 0) {
-        hc_finish_fast_musa_kernel<<<a.T, 256, 0, s>>>(a);
+        hc_finish_fast_musa_kernel<<<a.T, 256, 0, s>>>(
+            a.mix, a.ss, a.w_scale, a.w_base, a.R, a.norm_w, a.pre, a.post, a.comb, a.x, (uint16_t*) a.x16,
+            a.norm_eps, a.hc_eps, a.iters);
         check("hc_finish_fast");
         return;
     }
@@ -2657,9 +2664,56 @@ void kda_conv_state(const float* const proj[3], float* conv_state, int T, int d_
     check("kda_conv_state");
 }
 
+#ifdef STRATA_USE_MUSA
+__global__ void __launch_bounds__(256)
+kda_conv_1ch_f4_musa_kernel(const float* __restrict__ in, const float* __restrict__ wc_all,
+                            const float* __restrict__ st_all, float* __restrict__ out, int T, int DI) {
+    const int c4 = (int) blockIdx.x * (int) blockDim.x + (int) threadIdx.x;
+    const int DI4 = DI >> 2;
+    if (c4 >= DI4) return;
+    const int c0 = c4 << 2;
+    const int t0 = (int) blockIdx.y * 128;
+    const int t1 = min(T, t0 + 128);
+    const float4* in4 = (const float4*) in;
+    float4* out4 = (float4*) out;
+    const float4 wr0 = ((const float4*) wc_all)[c0 + 0];
+    const float4 wr1 = ((const float4*) wc_all)[c0 + 1];
+    const float4 wr2 = ((const float4*) wc_all)[c0 + 2];
+    const float4 wr3 = ((const float4*) wc_all)[c0 + 3];
+    auto ld_init = [&](int off) -> float4 {
+        const int tt = t0 - 3 + off;
+        if (tt >= 0) return in4[(size_t) tt * DI4 + c4];
+        const int k = 3 + tt;
+        return make_float4(st_all[3 * (c0 + 0) + k], st_all[3 * (c0 + 1) + k],
+                           st_all[3 * (c0 + 2) + k], st_all[3 * (c0 + 3) + k]);
+    };
+    float4 w0 = ld_init(0), w1 = ld_init(1), w2 = ld_init(2);
+    for (int t = t0; t < t1; ++t) {
+        const float4 cur = in4[(size_t) t * DI4 + c4];
+        const float a0 = wr0.x * w0.x + wr0.y * w1.x + wr0.z * w2.x + wr0.w * cur.x;
+        const float a1 = wr1.x * w0.y + wr1.y * w1.y + wr1.z * w2.y + wr1.w * cur.y;
+        const float a2 = wr2.x * w0.z + wr2.y * w1.z + wr2.z * w2.z + wr2.w * cur.z;
+        const float a3 = wr3.x * w0.w + wr3.y * w1.w + wr3.z * w2.w + wr3.w * cur.w;
+        out4[(size_t) t * DI4 + c4] = make_float4(
+            a0 * __frcp_rn(1.0f + __expf(-a0)), a1 * __frcp_rn(1.0f + __expf(-a1)),
+            a2 * __frcp_rn(1.0f + __expf(-a2)), a3 * __frcp_rn(1.0f + __expf(-a3)));
+        w0 = w1; w1 = w2; w2 = cur;
+    }
+}
+#endif
+
 void kda_conv_1ch(const float* proj, const float* conv_w, const float* conv_state_role, float* out,
                   int T, int d_inner, int d_conv, cudaStream_t s) {
     if (T <= 0) return;
+#ifdef STRATA_USE_MUSA
+    if (d_conv == 4 && (d_inner & 3) == 0 &&
+        (((uintptr_t) proj) & 15u) == 0 && (((uintptr_t) conv_w) & 15u) == 0 && (((uintptr_t) out) & 15u) == 0) {
+        const dim3 grid(nblk(d_inner >> 2), (unsigned) ((T + 127) / 128));
+        kda_conv_1ch_f4_musa_kernel<<<grid, 256, 0, s>>>(proj, conv_w, conv_state_role, out, T, d_inner);
+        check("kda_conv_1ch_f4");
+        return;
+    }
+#endif
     Ptr3 p{{proj, proj, proj}}, w{{conv_w, conv_w, conv_w}};
     WPtr3 o{{out, out, out}};
     const dim3 grid(nblk(d_inner), (unsigned) ((T + kConvRun - 1) / kConvRun), 1);

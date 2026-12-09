@@ -1259,13 +1259,14 @@ __global__ void __launch_bounds__(256) deq_exp4_fast_kernel(const void* vx, half
     for (int kbx = 0; kbx < 16; ++kbx) {
         const int sc_idx = (kbx << 3) + ib;
         const float d = __half2float(r->d[kbx]) * (float) (1 + 2 * ((r->scales[sc_idx >> 1] >> (4 * (sc_idx & 1))) & 0xf));
+        const float d2 = 2.0f * d, doff = -15.0f * d;
         const uint32_t ww = ((const uint32_t*) (r->qs + kbx * 128 + ib * 16))[il];
         const uint32_t b0 = ww & 0xFFu, b1 = (ww >> 8) & 0xFFu, b2 = (ww >> 16) & 0xFFu, b3 = (ww >> 24) & 0xFFu;
         half2 h[4];
-        h[0] = __floats2half2_rn(d * (float) (2 * (int) (b0 & 0xFu) - 15), d * (float) (2 * (int) (b1 & 0xFu) - 15));
-        h[1] = __floats2half2_rn(d * (float) (2 * (int) (b2 & 0xFu) - 15), d * (float) (2 * (int) (b3 & 0xFu) - 15));
-        h[2] = __floats2half2_rn(d * (float) (2 * (int) (b0 >> 4) - 15),   d * (float) (2 * (int) (b1 >> 4) - 15));
-        h[3] = __floats2half2_rn(d * (float) (2 * (int) (b2 >> 4) - 15),   d * (float) (2 * (int) (b3 >> 4) - 15));
+        h[0] = __floats2half2_rn(fmaf(d2, (float) (b0 & 0xFu), doff), fmaf(d2, (float) (b1 & 0xFu), doff));
+        h[1] = __floats2half2_rn(fmaf(d2, (float) (b2 & 0xFu), doff), fmaf(d2, (float) (b3 & 0xFu), doff));
+        h[2] = __floats2half2_rn(fmaf(d2, (float) (b0 >> 4), doff),   fmaf(d2, (float) (b1 >> 4), doff));
+        h[3] = __floats2half2_rn(fmaf(d2, (float) (b2 >> 4), doff),   fmaf(d2, (float) (b3 >> 4), doff));
         *(uint4*) (out_row + kbx * 256 + 8 * lane) = *(const uint4*) h;
     }
 }
@@ -1289,13 +1290,14 @@ __global__ void __launch_bounds__(NW * 32) deq_exp4_multi_ssrc_kernel(DeqSrcs sr
     for (int kbx = 0; kbx < 16; ++kbx) {
         const int sc_idx = (kbx << 3) + ib;
         const float d = __half2float(r->d[kbx]) * (float) (1 + 2 * ((r->scales[sc_idx >> 1] >> (4 * (sc_idx & 1))) & 0xf));
+        const float d2 = 2.0f * d, doff = -15.0f * d;
         const uint32_t ww = ((const uint32_t*) (r->qs + kbx * 128 + ib * 16))[il];
         const uint32_t b0 = ww & 0xFFu, b1 = (ww >> 8) & 0xFFu, b2 = (ww >> 16) & 0xFFu, b3 = (ww >> 24) & 0xFFu;
         half2 h[4];
-        h[0] = __floats2half2_rn(d * (float) (2 * (int) (b0 & 0xFu) - 15), d * (float) (2 * (int) (b1 & 0xFu) - 15));
-        h[1] = __floats2half2_rn(d * (float) (2 * (int) (b2 & 0xFu) - 15), d * (float) (2 * (int) (b3 & 0xFu) - 15));
-        h[2] = __floats2half2_rn(d * (float) (2 * (int) (b0 >> 4) - 15),   d * (float) (2 * (int) (b1 >> 4) - 15));
-        h[3] = __floats2half2_rn(d * (float) (2 * (int) (b2 >> 4) - 15),   d * (float) (2 * (int) (b3 >> 4) - 15));
+        h[0] = __floats2half2_rn(fmaf(d2, (float) (b0 & 0xFu), doff), fmaf(d2, (float) (b1 & 0xFu), doff));
+        h[1] = __floats2half2_rn(fmaf(d2, (float) (b2 & 0xFu), doff), fmaf(d2, (float) (b3 & 0xFu), doff));
+        h[2] = __floats2half2_rn(fmaf(d2, (float) (b0 >> 4), doff),   fmaf(d2, (float) (b1 >> 4), doff));
+        h[3] = __floats2half2_rn(fmaf(d2, (float) (b2 >> 4), doff),   fmaf(d2, (float) (b3 >> 4), doff));
         *(uint4*) (out_row + kbx * 256 + 8 * lane) = *(const uint4*) h;
     }
 }
