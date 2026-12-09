@@ -4228,6 +4228,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 static const bool use_mublas_attn_t = env_on("MAYA_GLM_MLA_MUBLAS_T");
                 bool ran_mublas_attn = false;
                 bool ran_mublas_attn_t = false;
+                bool ctx_in_qabs = false;
                 if (use_mublas_attn && !use_f16q && !use_wmma2 && !lat_q8_ && g.kv_lora == 512 && tn >= 4) {
                     const size_t dead_dsa = ((cb_dir == nullptr || !cb_dir[0]) && (const uint8_t*) B.cells > (const uint8_t*) B.qr_raw)
                                                 ? (size_t) ((const uint8_t*) B.cells - (const uint8_t*) B.qr_raw)
@@ -4238,7 +4239,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     size_t scr_bytes = dead_w16;
                     if (dead_dsa > scr_bytes) { scr = (uint8_t*) B.qr_raw; scr_bytes = dead_dsa; }
                     if (dead_score > scr_bytes) { scr = (uint8_t*) B.score; scr_bytes = dead_score; }
-                    if (S->uni != nullptr && B.q != nullptr && (cb_dir == nullptr || !cb_dir[0])) {
+                    // Wave 17: each mublas_attn batch reads B.q_abs[bt..bt+bn-1] into dQ16 before PV writes its output,
+                    // so PV writes back into B.q_abs in place and [B.ctx .. S->uni_end) (+192 MiB!) becomes scratch
+                    // for dsa_attn (lifting bn from 98 -> 144 = 3 full waves on 48 SMs, 0 extra VRAM, bit-exact).
+                    if (S->uni != nullptr && B.ctx != nullptr && (cb_dir == nullptr || !cb_dir[0]) && f16) {
+                        uintptr_t a_p = ((uintptr_t) B.ctx + 255u) & ~(uintptr_t) 255u;
+                        uintptr_t e_p = (uintptr_t) (S->uni + S->uni_bytes);
+                        if (a_p < e_p && (size_t) (e_p - a_p) > scr_bytes) {
+                            scr = (uint8_t*) a_p;
+                            scr_bytes = (size_t) (e_p - a_p);
+                            ctx_in_qabs = true;
+                        }
+                    } else if (S->uni != nullptr && B.q != nullptr && (cb_dir == nullptr || !cb_dir[0])) {
                         uintptr_t a_p = ((uintptr_t) B.q + 255u) & ~(uintptr_t) 255u;
                         uintptr_t e_p = (uintptr_t) (S->uni + S->uni_bytes);
                         if (a_p < e_p && (size_t) (e_p - a_p) > scr_bytes) {
@@ -4246,6 +4258,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                             scr_bytes = (size_t) (e_p - a_p);
                         }
                     }
+                    float* const ctx_dst = ctx_in_qabs ? B.q_abs : B.ctx;
                     const int nsm = g.n_sel_max();
                     const float sc_mla = 1.0f / std::sqrt((float) g.qk_nope);
                     const auto al256 = [](size_t v) { return (v + 255u) & ~(size_t) 255u; };
@@ -4291,7 +4304,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                 dS, (__half*) dP16, pt + bt, ns_dense);
                             blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_N, CUBLAS_OP_N, 512, bn * 64, ns_dense, &one,
                                                  lat, CUDA_R_16F, 512, dP16, CUDA_R_16F, ns_dense, &zero,
-                                                 B.ctx + (size_t) bt * 64 * 512, CUDA_R_32F, 512,
+                                                 ctx_dst + (size_t) bt * 64 * 512, CUDA_R_32F, 512,
                                                  CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                     "mla dense PV");
                             bt += bn;
@@ -4312,7 +4325,8 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                             const size_t s_1 = (size_t) g.n_head * ns_pad * 4;
                             const size_t p16_1 = (size_t) g.n_head * ns_pad * 2;
                             const size_t per_tok = q16_1 + l_1 + s_1 + p16_1;
-                            const int max_bn = std::max(1, std::min(cap_bn, (int) ((scr_bytes - 1024) / per_tok)));
+                            int max_bn = std::max(1, std::min(cap_bn, (int) ((scr_bytes - 1024) / per_tok)));
+                            if (do_t && max_bn > 48) max_bn = (max_bn / 48) * 48;
                             const int bn = std::min(rem, max_bn);
                             uint8_t* p = scr;
                             uint16_t* const dQ16 = (uint16_t*) p; p += al256((size_t) bn * q16_1);
@@ -4337,7 +4351,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                             S->blas, CUBLAS_OP_N, CUBLAS_OP_T, 64, 512, ns_pad, &one,
                                             dP16, CUDA_R_16F, 64, (long long) 64 * ns_pad,
                                             dL, CUDA_R_16F, 512, (long long) ns_pad * 512, &zero,
-                                            B.ctx + (size_t) bt * 64 * 512, CUDA_R_32F, 64,
+                                            ctx_dst + (size_t) bt * 64 * 512, CUDA_R_32F, 64,
                                             (long long) 64 * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                         "mla mublas PV NT");
                             } else {
@@ -4359,7 +4373,7 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                                             S->blas, CUBLAS_OP_N, CUBLAS_OP_N, 512, g.n_head, ns_pad, &one,
                                             dL, CUDA_R_16F, 512, (long long) ns_pad * 512,
                                             dP16, CUDA_R_16F, ns_pad, (long long) g.n_head * ns_pad, &zero,
-                                            B.ctx + (size_t) bt * g.n_head * 512, CUDA_R_32F, 512,
+                                            ctx_dst + (size_t) bt * g.n_head * 512, CUDA_R_32F, 512,
                                             (long long) g.n_head * 512, bn, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                                         "mla mublas PV");
                             }
@@ -4393,20 +4407,22 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                 if (f16) {
                     bf16_to_f16<<<1024, 256, 0, s>>>(Ly.v_b, S->w16, (int64_t) g.n_head * g.v_head * g.kv_lora);
 #ifdef STRATA_USE_MUSA
+                    const float* const ctx_src = (ran_mublas_attn && ctx_in_qabs) ? B.q_abs : B.ctx;
+                    uint16_t* const hp_c_use = (ran_mublas_attn && ctx_in_qabs) ? (uint16_t*) B.ctx : hp_c;
                     if (ran_mublas_attn_t)
-                        pack_heads_dh_f16<<<dim3((unsigned) tn, 16), 256, 0, s>>>(B.ctx, hp_c, tn);
-                    else
-#endif
-                    #ifdef STRATA_USE_MUSA
-                    if ((g.kv_lora & 127) == 0 && (((uintptr_t) B.ctx) & 15u) == 0 && (((uintptr_t) hp_c) & 7u) == 0)
+                        pack_heads_dh_f16<<<dim3((unsigned) tn, 16), 256, 0, s>>>(ctx_src, hp_c_use, tn);
+                    else if ((g.kv_lora & 127) == 0 && (((uintptr_t) ctx_src) & 15u) == 0 && (((uintptr_t) hp_c_use) & 7u) == 0)
                         pack_heads_f16_vec_musa<<<(unsigned) ((tn * g.n_head + 7) / 8), 256, 0, s>>>(
-                            B.ctx, hp_c, tn, g.n_head, g.kv_lora);
+                            ctx_src, hp_c_use, tn, g.n_head, g.kv_lora);
                     else
+                        pack_heads_f16<<<2048, 256, 0, s>>>(ctx_src, hp_c_use, tn, g.n_head, g.kv_lora);
+#else
+                    uint16_t* const hp_c_use = hp_c;
+                    pack_heads_f16<<<2048, 256, 0, s>>>(B.ctx, hp_c_use, tn, g.n_head, g.kv_lora);
 #endif
-                    pack_heads_f16<<<2048, 256, 0, s>>>(B.ctx, hp_c, tn, g.n_head, g.kv_lora);
                     blas_ck(cublasGemmStridedBatchedEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.v_head, tn, g.kv_lora, &one,
                                                         S->w16, CUDA_R_16F, g.kv_lora, (long long) g.v_head * g.kv_lora,
-                                                        hp_c, CUDA_R_16F, g.kv_lora, (long long) tn * g.kv_lora, &zero,
+                                                        hp_c_use, CUDA_R_16F, g.kv_lora, (long long) tn * g.kv_lora, &zero,
                                                         B.attn, CUDA_R_32F, g.n_head * g.v_head, g.v_head, g.n_head,
                                                         CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
                             "mla out f16");

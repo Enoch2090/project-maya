@@ -694,20 +694,6 @@ kda_prep_rec_fused_u4_kernel(const float* __restrict__ p0, const float* __restri
     const float4 xfa0 = ((const float4*) sfa)[2 * l16 + 0];
     const float4 xfa1 = ((const float4*) sfa)[2 * l16 + 1];
     const uint4* fb4 = (const uint4*) (f_b + (size_t) h * HD * HD);
-#pragma unroll
-    for (int it = 0; it < 2; ++it) {
-        const int r = it * 64 + hw;
-        const uint4 wv = fb4[r * 16 + l16];
-        float acc = __uint_as_float(wv.x << 16) * xfa0.x + __uint_as_float(wv.x & 0xffff0000u) * xfa0.y
-                  + __uint_as_float(wv.y << 16) * xfa0.z + __uint_as_float(wv.y & 0xffff0000u) * xfa0.w
-                  + __uint_as_float(wv.z << 16) * xfa1.x + __uint_as_float(wv.z & 0xffff0000u) * xfa1.y
-                  + __uint_as_float(wv.w << 16) * xfa1.z + __uint_as_float(wv.w & 0xffff0000u) * xfa1.w;
-        acc = kda_half_warp_sum(acc);
-        if (l16 == 0) {
-            const float v = acc + dt_bias[h * HD + r];
-            sdec[r] = __expf(lower_bound * kda_dsigmoid(-v * ssma));
-        }
-    }
     if (out != nullptr) {
         const float4 xga0 = ((const float4*) sga)[2 * l16 + 0];
         const float4 xga1 = ((const float4*) sga)[2 * l16 + 1];
@@ -715,13 +701,38 @@ kda_prep_rec_fused_u4_kernel(const float* __restrict__ p0, const float* __restri
 #pragma unroll
         for (int it = 0; it < 2; ++it) {
             const int r = it * 64 + hw;
-            const uint4 wv = gb4[r * 16 + l16];
-            float acc = __uint_as_float(wv.x << 16) * xga0.x + __uint_as_float(wv.x & 0xffff0000u) * xga0.y
-                      + __uint_as_float(wv.y << 16) * xga0.z + __uint_as_float(wv.y & 0xffff0000u) * xga0.w
-                      + __uint_as_float(wv.z << 16) * xga1.x + __uint_as_float(wv.z & 0xffff0000u) * xga1.y
-                      + __uint_as_float(wv.w << 16) * xga1.z + __uint_as_float(wv.w & 0xffff0000u) * xga1.w;
+            const uint4 wv = fb4[r * 16 + l16];
+            const uint4 gv = gb4[r * 16 + l16];
+            float acc = __uint_as_float(wv.x << 16) * xfa0.x + __uint_as_float(wv.x & 0xffff0000u) * xfa0.y
+                      + __uint_as_float(wv.y << 16) * xfa0.z + __uint_as_float(wv.y & 0xffff0000u) * xfa0.w
+                      + __uint_as_float(wv.z << 16) * xfa1.x + __uint_as_float(wv.z & 0xffff0000u) * xfa1.y
+                      + __uint_as_float(wv.w << 16) * xfa1.z + __uint_as_float(wv.w & 0xffff0000u) * xfa1.w;
             acc = kda_half_warp_sum(acc);
-            if (l16 == 0) sg2[r] = acc;
+            if (l16 == 0) {
+                const float v = acc + dt_bias[h * HD + r];
+                sdec[r] = __expf(lower_bound * kda_dsigmoid(-v * ssma));
+            }
+            float gacc = __uint_as_float(gv.x << 16) * xga0.x + __uint_as_float(gv.x & 0xffff0000u) * xga0.y
+                       + __uint_as_float(gv.y << 16) * xga0.z + __uint_as_float(gv.y & 0xffff0000u) * xga0.w
+                       + __uint_as_float(gv.z << 16) * xga1.x + __uint_as_float(gv.z & 0xffff0000u) * xga1.y
+                       + __uint_as_float(gv.w << 16) * xga1.z + __uint_as_float(gv.w & 0xffff0000u) * xga1.w;
+            gacc = kda_half_warp_sum(gacc);
+            if (l16 == 0) sg2[r] = gacc;
+        }
+    } else {
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int r = it * 64 + hw;
+            const uint4 wv = fb4[r * 16 + l16];
+            float acc = __uint_as_float(wv.x << 16) * xfa0.x + __uint_as_float(wv.x & 0xffff0000u) * xfa0.y
+                      + __uint_as_float(wv.y << 16) * xfa0.z + __uint_as_float(wv.y & 0xffff0000u) * xfa0.w
+                      + __uint_as_float(wv.z << 16) * xfa1.x + __uint_as_float(wv.z & 0xffff0000u) * xfa1.y
+                      + __uint_as_float(wv.w << 16) * xfa1.z + __uint_as_float(wv.w & 0xffff0000u) * xfa1.w;
+            acc = kda_half_warp_sum(acc);
+            if (l16 == 0) {
+                const float v = acc + dt_bias[h * HD + r];
+                sdec[r] = __expf(lower_bound * kda_dsigmoid(-v * ssma));
+            }
         }
     }
     __syncthreads();
@@ -3085,7 +3096,7 @@ mv_q6u8_single_kt_512_kernel(const block_q6_u8_musa* __restrict__ w,
                              const int* __restrict__ skip) {
     if (skip != nullptr && *skip) return;
     constexpr int RGRP = 16 / KSP;
-    __shared__ unsigned s_wu[KT_BLK * 16][4];
+    __shared__ __align__(16) unsigned s_wu[KT_BLK * 16][4];
     __shared__ int s_sw16[KT_BLK * 16];
     __shared__ float s_xd[KT_BLK * 8];
     __shared__ float s_part[RGRP * NR][KSP];
@@ -3122,9 +3133,12 @@ mv_q6u8_single_kt_512_kernel(const block_q6_u8_musa* __restrict__ w,
 
         if (r0 < n_out) {
             const int ng_tile = b_lim * 16;
-            for (int gg = ks * 32 + lane; gg < ng_tile; gg += KSP * 32) {
+            const int g_per = ng_tile / KSP;
+            const int g_beg = ks * g_per;
+            const int g_end = (ks + 1 == KSP) ? ng_tile : (g_beg + g_per);
+            for (int gg = g_beg + lane; gg < g_end; gg += 32) {
                 const int bi = gg >> 4, g = gg & 15;
-                const unsigned u0 = s_wu[gg][0], u1 = s_wu[gg][1], u2 = s_wu[gg][2], u3 = s_wu[gg][3];
+                const uint4 wu = *(const uint4*) s_wu[gg];
                 const int sw = s_sw16[gg];
                 const float xd = s_xd[gg >> 1];
 #pragma unroll
@@ -3134,10 +3148,7 @@ mv_q6u8_single_kt_512_kernel(const block_q6_u8_musa* __restrict__ w,
                     const uint4 q0 = *(const uint4*) (bp->qs + 16 * g);
                     const unsigned sq0 = __dp4a(q0.x + q0.y + q0.z + q0.w, 0x01010101u, 0u);
                     const float ds0 = __half2float(bp->d) * (float) bp->scales[g];
-                    unsigned d0 = __dp4a(q0.x, u0, 0u);
-                    d0 = __dp4a(q0.y, u1, d0);
-                    d0 = __dp4a(q0.z, u2, d0);
-                    d0 = __dp4a(q0.w, u3, d0);
+                    unsigned d0 = __dp4a(q0.x, wu.x, __dp4a(q0.y, wu.y, __dp4a(q0.z, wu.z, __dp4a(q0.w, wu.w, 0u))));
                     acc[r] += ds0 * xd * (float) ((int) d0 - ((int) sq0 << 7) - sw);
                 }
             }
