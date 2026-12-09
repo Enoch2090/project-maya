@@ -1890,37 +1890,42 @@ mla_wmma_combine_kernel(const float* __restrict__ part, int n_splits, float* __r
     ctx[(size_t) h * KV + c] = acc * s_invL;
 }
 
-// Vectorized BF16 mla_out (64 x [v_head, 512]) -> q8_1[64 * v_head / 32], RPB=64 with ctx cached in regs (1.09x).
+// Vectorized BF16 mla_out (64 x [v_head, 512]) -> q8_1[64 * v_head / 32] using 16B uint4 loads + sx[512] smem.
 __global__ void __launch_bounds__(256)
 mla_out_bf16_q8_kernel(const uint16_t* __restrict__ W, const float* __restrict__ ctx,
                        int v_head, block_q8_1_res* __restrict__ out_q8) {
     const int tid = (int) threadIdx.x, lane = tid & 31, warp = tid >> 5;
-    const int row0 = (int) blockIdx.x * 64;
+    const int row0 = (int) blockIdx.x * 32;
     const int h = row0 / v_head;
-    __shared__ float s_o[64];
+    __shared__ __align__(16) float sx[512];
+    __shared__ float s_o[32];
     const float4* c4 = (const float4*) (ctx + (size_t) h * 512);
-    const float4 x0a = c4[2 * lane + 0], x1a = c4[2 * lane + 1];
-    const float4 x0b = c4[2 * (lane + 32) + 0], x1b = c4[2 * (lane + 32) + 1];
+    if (tid < 128) ((float4*) sx)[tid] = c4[tid];
+    __syncthreads();
+
     const uint4* wbase = (const uint4*) (W + (size_t) row0 * 512);
+    const float4* x4 = (const float4*) sx;
 #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        const int rloc = warp + j * 8;
+    for (int j = 0; j < 4; ++j) {
+        const int rloc = warp * 4 + j;
         const uint4* wr = wbase + (size_t) rloc * 64;
-        const uint4 wa = wr[lane];
-        const uint4 wb = wr[lane + 32];
-        float acc = __uint_as_float(wa.x << 16) * x0a.x + __uint_as_float(wa.x & 0xffff0000u) * x0a.y
-                  + __uint_as_float(wa.y << 16) * x0a.z + __uint_as_float(wa.y & 0xffff0000u) * x0a.w
-                  + __uint_as_float(wa.z << 16) * x1a.x + __uint_as_float(wa.z & 0xffff0000u) * x1a.y
-                  + __uint_as_float(wa.w << 16) * x1a.z + __uint_as_float(wa.w & 0xffff0000u) * x1a.w
-                  + __uint_as_float(wb.x << 16) * x0b.x + __uint_as_float(wb.x & 0xffff0000u) * x0b.y
-                  + __uint_as_float(wb.y << 16) * x0b.z + __uint_as_float(wb.y & 0xffff0000u) * x0b.w
-                  + __uint_as_float(wb.z << 16) * x1b.x + __uint_as_float(wb.z & 0xffff0000u) * x1b.y
-                  + __uint_as_float(wb.w << 16) * x1b.z + __uint_as_float(wb.w & 0xffff0000u) * x1b.w;
+        float acc = 0.0f;
+#pragma unroll
+        for (int p = 0; p < 2; ++p) {
+            const int k = lane + p * 32;
+            const uint4 w = wr[k];
+            const float4 x0 = x4[2 * k + 0];
+            const float4 x1 = x4[2 * k + 1];
+            acc += __uint_as_float(w.x << 16) * x0.x + __uint_as_float(w.x & 0xffff0000u) * x0.y
+                 + __uint_as_float(w.y << 16) * x0.z + __uint_as_float(w.y & 0xffff0000u) * x0.w
+                 + __uint_as_float(w.z << 16) * x1.x + __uint_as_float(w.z & 0xffff0000u) * x1.y
+                 + __uint_as_float(w.w << 16) * x1.z + __uint_as_float(w.w & 0xffff0000u) * x1.w;
+        }
         acc = res_warp_sum(acc);
         if (lane == 0) s_o[rloc] = acc;
     }
     __syncthreads();
-    if (warp < 2) res_q8_1_store_warp(s_o[warp * 32 + lane], out_q8 + ((row0 >> 5) + warp), lane);
+    if (warp == 0) res_q8_1_store_warp(s_o[lane], out_q8 + (row0 >> 5), lane);
 }
 
 struct MlaMusaScratch {
@@ -1995,7 +2000,7 @@ bool mla_wmma_musa(const float* q, const uint16_t* wk_b, const uint16_t* wv_b, c
         sc.q16, lat, cells, n_sel, cblk, 1.0f / std::sqrt((float) qk_nope), sc.part);
     mla_wmma_combine_kernel<<<dim3(64, 4), 128, 0, s>>>(sc.part, nsp, sc.ctx);
     mark("mla_attend");
-    mla_out_bf16_q8_kernel<<<(unsigned) (64 * v_head / 64), 256, 0, s>>>(
+    mla_out_bf16_q8_kernel<<<(unsigned) (64 * v_head / 32), 256, 0, s>>>(
         wv_b, sc.ctx, v_head, (block_q8_1_res*) out_q8_1);
     mark("mla_out");
     return true;
@@ -3340,6 +3345,178 @@ mv_q6u8_2way_bf16_256_kernel(const block_q6_u8_musa* __restrict__ wg, float* __r
 }
 
 // Direct-pointer 1-launch 1-way Q6_U8 + 1-way narrow BF16 (dsa_q: q_b 16384x1536 + idx_q_b 4096x1536).
+// Wave 14: 1-launch fused direct-ptr kda_proj (3 Q6_U8 KSP2 NR1 + 3 BF16 4-row/blk, K=4096, 613.5 GB/s, 1.041x).
+__global__ void __launch_bounds__(512)
+mv_q6u8_3way_bf16_3way_ksp2_512_kernel(const block_q6_u8_musa* __restrict__ w0, float* __restrict__ y0, int n0,
+                                       const block_q6_u8_musa* __restrict__ w1, float* __restrict__ y1, int n1,
+                                       const block_q6_u8_musa* __restrict__ w2, float* __restrict__ y2, int n2,
+                                       const block_q8_1_res* __restrict__ xq, float alpha_q,
+                                       const uint16_t* __restrict__ b0, float* __restrict__ yb0, int nb0, float ab0,
+                                       const uint16_t* __restrict__ b1, float* __restrict__ yb1, int nb1, float ab1,
+                                       const uint16_t* __restrict__ b2, float* __restrict__ yb2, int nb2, float ab2,
+                                       const float4* __restrict__ xf4, int n_in, const int* __restrict__ skip) {
+    if (skip != nullptr && *skip) return;
+    const int g0 = (n0 + 7) >> 3, g1 = (n1 + 7) >> 3, g2 = (n2 + 7) >> 3;
+    const int bid = (int) blockIdx.x, tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    if (bid < g0 + g1 + g2) {
+        const block_q6_u8_musa* w; float* y; int n_out, lb;
+        if (bid < g0) { w = w0; y = y0; n_out = n0; lb = bid; }
+        else if (bid < g0 + g1) { w = w1; y = y1; n_out = n1; lb = bid - g0; }
+        else { w = w2; y = y2; n_out = n2; lb = bid - g0 - g1; }
+        __shared__ unsigned s_wu[256][4];
+        __shared__ int s_sw16[256];
+        __shared__ float s_xd[128];
+        __shared__ float s_red[16];
+        const int nb = n_in >> 8;
+        if (tid < nb * 8) {
+            const block_q8_1_res* xb = xq + tid;
+            const int* qp = (const int*) xb->qs;
+            unsigned sw0 = 0u, sw1 = 0u;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const unsigned u0 = (unsigned) qp[t] ^ 0x80808080u;
+                const unsigned u1 = (unsigned) qp[t + 4] ^ 0x80808080u;
+                s_wu[2 * tid + 0][t] = u0;
+                s_wu[2 * tid + 1][t] = u1;
+                sw0 = __dp4a(u0, 0x01010101u, sw0);
+                sw1 = __dp4a(u1, 0x01010101u, sw1);
+            }
+            s_sw16[2 * tid + 0] = 32 * (int) sw0 - 65536;
+            s_sw16[2 * tid + 1] = 32 * (int) sw1 - 65536;
+            s_xd[tid] = __low2float(xb->ds);
+        }
+        __syncthreads();
+        const int r = lb * 8 + (warp >> 1);
+        const int kp = warp & 1;
+        float acc = 0.0f;
+        if (r < n_out) {
+            const block_q6_u8_musa* wr = w + (size_t) r * nb;
+            const int ng = nb * 16;
+            for (int gg = kp * 32 + lane; gg < ng; gg += 64) {
+                const int bi = gg >> 4, g = gg & 15;
+                const unsigned u0 = s_wu[gg][0], u1 = s_wu[gg][1], u2 = s_wu[gg][2], u3 = s_wu[gg][3];
+                const int sw = s_sw16[gg];
+                const float xd = s_xd[gg >> 1];
+                const block_q6_u8_musa* bp = wr + bi;
+                const uint4 q = *(const uint4*) (bp->qs + 16 * g);
+                const unsigned sq = __dp4a(q.x + q.y + q.z + q.w, 0x01010101u, 0u);
+                unsigned dp = __dp4a(q.x, u0, 0u);
+                dp = __dp4a(q.y, u1, dp); dp = __dp4a(q.z, u2, dp); dp = __dp4a(q.w, u3, dp);
+                acc += __half2float(bp->d) * (float) bp->scales[g] * xd * (float) ((int) dp - ((int) sq << 7) - sw);
+            }
+            acc = res_warp_sum(acc);
+        }
+        if (lane == 0) s_red[warp] = acc;
+        __syncthreads();
+        if (kp == 0 && lane == 0 && r < n_out) y[r] = alpha_q * (s_red[warp] + s_red[warp + 1]);
+        return;
+    }
+    const int bb = bid - (g0 + g1 + g2);
+    const int bg0 = (nb0 + 3) >> 2, bg1 = (nb1 + 3) >> 2;
+    const uint16_t* wb; float* yb; int nb_out, lb; float ab;
+    if (bb < bg0) { wb = b0; yb = yb0; nb_out = nb0; lb = bb; ab = ab0; }
+    else if (bb < bg0 + bg1) { wb = b1; yb = yb1; nb_out = nb1; lb = bb - bg0; ab = ab1; }
+    else { wb = b2; yb = yb2; nb_out = nb2; lb = bb - bg0 - bg1; ab = ab2; }
+    const int gr = tid >> 7, gl = tid & 127, r = lb * 4 + gr;
+    float acc = 0.0f;
+    if (r < nb_out) {
+        const uint4* w4 = (const uint4*) (wb + (size_t) r * n_in);
+        const int n8 = n_in >> 3;
+        for (int i = gl; i < n8; i += 128) {
+            const uint4 v = w4[i];
+            const float4 xa = xf4[2 * i], xb = xf4[2 * i + 1];
+            acc += __uint_as_float(v.x << 16) * xa.x + __uint_as_float(v.x & 0xffff0000u) * xa.y
+                 + __uint_as_float(v.y << 16) * xa.z + __uint_as_float(v.y & 0xffff0000u) * xa.w
+                 + __uint_as_float(v.z << 16) * xb.x + __uint_as_float(v.z & 0xffff0000u) * xb.y
+                 + __uint_as_float(v.w << 16) * xb.z + __uint_as_float(v.w & 0xffff0000u) * xb.w;
+        }
+        acc = res_warp_sum(acc);
+    }
+    __shared__ float s_b[16];
+    if (lane == 0) s_b[warp] = acc;
+    __syncthreads();
+    if (gl == 0 && r < nb_out) {
+        const int w0 = gr * 4;
+        yb[r] = ab * (s_b[w0] + s_b[w0 + 1] + s_b[w0 + 2] + s_b[w0 + 3]);
+    }
+}
+
+// Wave 14: 512-thr NR=1 smem-x direct-ptr 1-launch dsa_q (K<=2048, 532.9 GB/s, 1.097x).
+__global__ void __launch_bounds__(512)
+mv_q6u8_1way_bf16_512_kernel(const block_q6_u8_musa* __restrict__ wq, float* __restrict__ yq, int nq,
+                             const block_q8_1_res* __restrict__ xq, float alpha_q,
+                             const uint16_t* __restrict__ wb, float* __restrict__ yb, int nb_out,
+                             const float4* __restrict__ xf4, float alpha_b, int n_in,
+                             const int* __restrict__ skip) {
+    if (skip != nullptr && *skip) return;
+    const int bid = (int) blockIdx.x, tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int bq = (nq + 15) >> 4;
+    if (bid < bq) {
+        __shared__ unsigned s_wu[128][4];
+        __shared__ int s_sw16[128];
+        __shared__ float s_xd[64];
+        const int nb = n_in >> 8;
+        if (tid < nb * 8) {
+            const block_q8_1_res* xb = xq + tid;
+            const int* qp = (const int*) xb->qs;
+            unsigned sw0 = 0u, sw1 = 0u;
+#pragma unroll
+            for (int t = 0; t < 4; ++t) {
+                const unsigned u0 = (unsigned) qp[t] ^ 0x80808080u;
+                const unsigned u1 = (unsigned) qp[t + 4] ^ 0x80808080u;
+                s_wu[2 * tid + 0][t] = u0;
+                s_wu[2 * tid + 1][t] = u1;
+                sw0 = __dp4a(u0, 0x01010101u, sw0);
+                sw1 = __dp4a(u1, 0x01010101u, sw1);
+            }
+            s_sw16[2 * tid + 0] = 32 * (int) sw0 - 65536;
+            s_sw16[2 * tid + 1] = 32 * (int) sw1 - 65536;
+            s_xd[tid] = __low2float(xb->ds);
+        }
+        __syncthreads();
+        const int r = bid * 16 + warp;
+        if (r >= nq) return;
+        const block_q6_u8_musa* wr = wq + (size_t) r * nb;
+        float acc = 0.0f;
+        const int ng = nb * 16;
+        for (int gg = lane; gg < ng; gg += 32) {
+            const int bi = gg >> 4, g = gg & 15;
+            const unsigned u0 = s_wu[gg][0], u1 = s_wu[gg][1], u2 = s_wu[gg][2], u3 = s_wu[gg][3];
+            const int sw = s_sw16[gg];
+            const float xd = s_xd[gg >> 1];
+            const block_q6_u8_musa* bp = wr + bi;
+            const uint4 q = *(const uint4*) (bp->qs + 16 * g);
+            const unsigned sq = __dp4a(q.x + q.y + q.z + q.w, 0x01010101u, 0u);
+            unsigned dp = __dp4a(q.x, u0, 0u);
+            dp = __dp4a(q.y, u1, dp); dp = __dp4a(q.z, u2, dp); dp = __dp4a(q.w, u3, dp);
+            acc += __half2float(bp->d) * (float) bp->scales[g] * xd * (float) ((int) dp - ((int) sq << 7) - sw);
+        }
+        acc = res_warp_sum(acc);
+        if (lane == 0) yq[r] = alpha_q * acc;
+        return;
+    }
+    __shared__ __align__(16) float4 sx[512];
+    const int n4 = n_in >> 2;
+    if (tid < n4) sx[tid] = xf4[tid];
+    __syncthreads();
+    const int lb = bid - bq;
+    const int r = lb * 16 + warp;
+    if (r >= nb_out) return;
+    const uint4* w4 = (const uint4*) (wb + (size_t) r * n_in);
+    const int n8 = n_in >> 3;
+    float acc = 0.0f;
+    for (int i = lane; i < n8; i += 32) {
+        const uint4 v = w4[i];
+        const float4 xa = sx[2 * i], xb = sx[2 * i + 1];
+        acc += __uint_as_float(v.x << 16) * xa.x + __uint_as_float(v.x & 0xffff0000u) * xa.y
+             + __uint_as_float(v.y << 16) * xa.z + __uint_as_float(v.y & 0xffff0000u) * xa.w
+             + __uint_as_float(v.z << 16) * xb.x + __uint_as_float(v.z & 0xffff0000u) * xb.y
+             + __uint_as_float(v.w << 16) * xb.z + __uint_as_float(v.w & 0xffff0000u) * xb.w;
+    }
+    acc = res_warp_sum(acc);
+    if (lane == 0) yb[r] = alpha_b * acc;
+}
+
 __global__ void __launch_bounds__(256)
 mv_q6u8_1way_bf16_256_kernel(const block_q6_u8_musa* __restrict__ wq, float* __restrict__ yq, int nq,
                              const block_q8_1_res* __restrict__ xq, float alpha_q,
@@ -3702,6 +3879,26 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
                     nullptr, nullptr, 0, (const block_q8_1_res*) J0.xq, J0.n_in, J0.alpha, skip);
             } else {
                 const MvJob& J2 = jobs[q6_idx[2]];
+                if (n_bf == 3 && J0.n_in == 4096 && total_bf16_rows <= 512 &&
+                    jobs[bf_idx[0]].xf == jobs[bf_idx[1]].xf && jobs[bf_idx[0]].xf == jobs[bf_idx[2]].xf &&
+                    jobs[bf_idx[0]].n_in == 4096 && jobs[bf_idx[1]].n_in == 4096 && jobs[bf_idx[2]].n_in == 4096 &&
+                    jobs[bf_idx[0]].bias == nullptr && jobs[bf_idx[1]].bias == nullptr && jobs[bf_idx[2]].bias == nullptr) {
+                    const MvJob& B0 = jobs[bf_idx[0]];
+                    const MvJob& B1 = jobs[bf_idx[1]];
+                    const MvJob& B2 = jobs[bf_idx[2]];
+                    const int blks = (J0.n_out + 7) / 8 + (J1.n_out + 7) / 8 + (J2.n_out + 7) / 8 +
+                                     (B0.n_out + 3) / 4 + (B1.n_out + 3) / 4 + (B2.n_out + 3) / 4;
+                    mv_q6u8_3way_bf16_3way_ksp2_512_kernel<<<(unsigned) blks, 512, 0, s>>>(
+                        (const block_q6_u8_musa*) J0.w, J0.y, J0.n_out,
+                        (const block_q6_u8_musa*) J1.w, J1.y, J1.n_out,
+                        (const block_q6_u8_musa*) J2.w, J2.y, J2.n_out,
+                        (const block_q8_1_res*) J0.xq, J0.alpha,
+                        (const uint16_t*) B0.w, B0.y, B0.n_out, B0.alpha,
+                        (const uint16_t*) B1.w, B1.y, B1.n_out, B1.alpha,
+                        (const uint16_t*) B2.w, B2.y, B2.n_out, B2.alpha,
+                        (const float4*) B0.xf, 4096, skip);
+                    return cudaGetLastError() == cudaSuccess;
+                }
                 const int blks = (J0.n_out + 7) / 8 + (J1.n_out + 7) / 8 + (J2.n_out + 7) / 8;
                 mv_q6u8_nway_ksp2_512_kernel<3><<<(unsigned) blks, 512, 0, s>>>(
                     (const block_q6_u8_musa*) J0.w, J0.y, J0.n_out,
@@ -3775,9 +3972,15 @@ bool mv_q6u8_bf16_musa(const MvJob* jobs, int n, const int* skip, cudaStream_t s
             const MvJob& B = jobs[bi];
             if (Q.n_in == B.n_in && Q.bias == nullptr && B.bias == nullptr) {
                 const int blks = (Q.n_out + 15) / 16 + (B.n_out + 15) / 16;
-                mv_q6u8_1way_bf16_256_kernel<<<(unsigned) blks, 256, 0, s>>>(
-                    (const block_q6_u8_musa*) Q.w, Q.y, Q.n_out, (const block_q8_1_res*) Q.xq, Q.alpha,
-                    (const uint16_t*) B.w, B.y, B.n_out, (const float4*) B.xf, B.alpha, Q.n_in, skip);
+                if (Q.n_in <= 2048) {
+                    mv_q6u8_1way_bf16_512_kernel<<<(unsigned) blks, 512, 0, s>>>(
+                        (const block_q6_u8_musa*) Q.w, Q.y, Q.n_out, (const block_q8_1_res*) Q.xq, Q.alpha,
+                        (const uint16_t*) B.w, B.y, B.n_out, (const float4*) B.xf, B.alpha, Q.n_in, skip);
+                } else {
+                    mv_q6u8_1way_bf16_256_kernel<<<(unsigned) blks, 256, 0, s>>>(
+                        (const block_q6_u8_musa*) Q.w, Q.y, Q.n_out, (const block_q8_1_res*) Q.xq, Q.alpha,
+                        (const uint16_t*) B.w, B.y, B.n_out, (const float4*) B.xf, B.alpha, Q.n_in, skip);
+                }
                 return cudaGetLastError() == cudaSuccess;
             }
         }
