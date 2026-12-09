@@ -4035,13 +4035,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
                     WSlot wg{}; wg.q = Ly.idx_gate; wg.type = gf::kTypeBF16;
                     hgemm_q(wk, g.idx_key, E, x16, E, B.ik_raw, g.idx_key, tn, 0.0f);
                     hgemm_q(wg, g.idx_key, E, x16, E, B.ig_raw, g.idx_key, tn, 0.0f);
+                    gb::bf16_to_f16(Ly.idx_proj, S->w16, (int64_t) g.idx_heads * E, s);
+                    blas_ck(cublasGemmEx(S->blas, CUBLAS_OP_T, CUBLAS_OP_N, g.idx_heads, tn, E, &prescale,
+                                         S->w16, CUDA_R_16F, E, x16, CUDA_R_16F, E, &zero, B.iw, CUDA_R_32F,
+                                         g.idx_heads, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+                            "idx_proj f16");
                 } else
 #endif
                 {
                 sgemm_bf16(Ly.idx_k, g.idx_key, E, xs, E, B.ik_raw, g.idx_key, tn, 1.0f);
                 sgemm_bf16(Ly.idx_gate, g.idx_key, E, xs, E, B.ig_raw, g.idx_key, tn, 1.0f);
-                }
                 sgemm_bf16(Ly.idx_proj, g.idx_heads, E, xs, E, B.iw, g.idx_heads, tn, prescale);
+                }
                 gb::DsaPrepArgs d;
                 d.qr_raw = B.qr_raw;
                 d.q_a_norm = Ly.q_a_norm;
@@ -4460,6 +4465,12 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
         }
         S->mark("shexp", s);
         if (g.arch == GlmArch::GlmDsa) { if (!glmpf::route(pio, Ly.router_w, Ly.router_type, Ly.router_bias, M.logits, M.ids, M.rw, err)) return false; } else {   // glm-dsa B9.1: F32 router, HF norm
+#ifdef STRATA_USE_MUSA
+        if (env_opt_in("MAYA_GLM_PF_BF16_TC") && env_on("MAYA_GLM_PF_ROUTER_TC")) {
+            WSlot wr{}; wr.q = Ly.router; wr.type = gf::kTypeBF16;
+            hgemm_q(wr, NE, E, S->x16, E, M.logits, NE, T, 0.0f);
+        } else
+#endif
         sgemm_bf16(Ly.router, NE, E, S->x, E, M.logits, NE, T, 1.0f);
         gb::route(M.logits, Ly.router_bias, NE, K, g.w_scale, g.norm_w != 0, T, M.ids, M.rw, s); }
         gb::expert_count(M.ids, T * K, NE, M.counts, M.rank, s);
@@ -6558,8 +6569,18 @@ bool Glm5Model::prefill_half(int64_t p0, int T, std::string& err, const int32_t*
             gb::rms_rows(hid, Ly.attn_norm, g.norm_eps, Tv, E, S->x, S->x16, s);
             if (g_.arch == GlmArch::GlmDsa) glmd::f16_guard_rows(S->x, E, 0, 1, E, Tv, S->x16, s);   // glm-dsa B15.1
             hgemm_q(Ly.kv_a, g.kv_lora, E, S->x16, E, kv, g.kv_lora, Tv, 0.0f);
+#ifdef STRATA_USE_MUSA
+            if (env_opt_in("MAYA_GLM_PF_BF16_TC")) {
+                WSlot wk{}; wk.q = Ly.idx_k; wk.type = gf::kTypeBF16;
+                WSlot wg{}; wg.q = Ly.idx_gate; wg.type = gf::kTypeBF16;
+                hgemm_q(wk, g.idx_key, E, S->x16, E, ik, g.idx_key, Tv, 0.0f);
+                hgemm_q(wg, g.idx_key, E, S->x16, E, ig, g.idx_key, Tv, 0.0f);
+            } else
+#endif
+            {
             sgemm_bf16(Ly.idx_k, g.idx_key, E, S->x, E, ik, g.idx_key, Tv, 1.0f);
             sgemm_bf16(Ly.idx_gate, g.idx_key, E, S->x, E, ig, g.idx_key, Tv, 1.0f);
+            }
             gb::DsaPrepArgs d;
             d.kv_raw = kv;
             d.kv_norm = Ly.kv_a_norm;
