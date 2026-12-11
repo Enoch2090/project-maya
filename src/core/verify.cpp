@@ -773,10 +773,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 
     for (int grp = 0; grp < G; ++grp)
         if (!pre(lb_, grp)) return false;
+    const bool trace_l = std::getenv("MAYA_MUSA_TRACE") != nullptr;
     for (int64_t l = lb_; l < le_; ++l)
         for (int grp = 0; grp < G; ++grp) {
+            const auto _t0 = std::chrono::steady_clock::now();
             if (!post(l, grp)) return false;
+            const auto _t1 = std::chrono::steady_clock::now();
             if (l + 1 < le_ && !pre(l + 1, grp)) return false;
+            if (trace_l) {
+                const auto _t2 = std::chrono::steady_clock::now();
+                std::fprintf(stderr, "maya dbg: layer %lld post %.1f ms pre %.1f ms\n", (long long) l,
+                             std::chrono::duration<double, std::milli>(_t1 - _t0).count(),
+                             std::chrono::duration<double, std::milli>(_t2 - _t1).count());
+            }
         }
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         for (int t = 0; t < T; ++t) {
@@ -871,7 +880,7 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: end capture: ") + cudaGetErrorString(ce);
         return false;
     }
-#if !(defined(STRATA_USE_HIP) || defined(STRATA_USE_MUSA))   // a CUDA debug listing (node types, kernel names)
+#if !defined(STRATA_USE_HIP)   // a CUDA/MUSA debug listing (node types, kernel names)
     if (std::getenv("MAYA_VERIFY_NODES") != nullptr) {   // what the window graph holds
         size_t nn = 0;
         cudaGraphGetNodes(graph, nullptr, &nn);
@@ -1092,6 +1101,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (now - a > std::chrono::seconds(20)) { err = "verify: timed out at layer " + std::to_string(l); return false; }
         }
         const Clock::time_point b = Clock::now();
+        if (std::getenv("MAYA_MUSA_TRACE"))
+            std::fprintf(stderr, "maya dbg: wait l=%lld %.1f ms\n", (long long) l,
+                         std::chrono::duration<double, std::milli>(b - a).count());
         VDBG("layer %lld rang\n", (long long) l);
         cur_layer_ = want - 1;
         set_plan_slot(grp);
