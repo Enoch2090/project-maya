@@ -160,7 +160,16 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
+    // The setup before the first prompt leaves an error set (a call that returns "operation not supported" and is
+    // recovered from).  Without clearing it here the gather's own check reports that stale error and the run stops.
+    (void) cudaGetLastError();
+    if (std::getenv("MAYA_MUSA_TRACE"))
+        std::fprintf(stderr, "maya dbg: embed gather type=%d dev=%p row=%zu n_tok=%lld\n", type_, dev_, row_,
+                     (long long) n_tok);
     strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
+    if (std::getenv("MAYA_MUSA_TRACE")) {
+        std::fprintf(stderr, "maya dbg: embed gather done, err=%s\n", cudaGetErrorString(cudaGetLastError()));
+    }
 }
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {

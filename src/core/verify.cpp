@@ -356,10 +356,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     groups_[T] = G;
+    if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: record_window enter T=%d\n", T);
 
     // ---- the window's inputs, from mapped staging
     copy_i32_from_mapped(tok_, h_tok_, T, cs);
     copy_i32_from_mapped(step_, h_step_, (int64_t) T * kStepCount, cs);
+    if (std::getenv("MAYA_MUSA_TRACE")) {
+        std::fprintf(stderr, "maya dbg: window copies enqueued, err=%s seq=%u\n",
+                     cudaGetErrorString(cudaGetLastError()), *(volatile uint32_t*) h_seq_);
+    }
     copy_i32_from_mapped(pos_, h_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
     // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
     const int32_t* pos_k = pos_ + MT * NH;
@@ -393,6 +398,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              row_codes, row_groups, emb_, cs);
         broadcast_streams(emb_, R_, N, (int) HC, T, cs);
     }
+
+    if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: rw emb done\n");
 
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
@@ -809,6 +816,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         sample_tokens(head_logits_, T, (int) n_vocab_, nullptr, 0, sp, m_out_, cs);
     }
     stamp(g.n_layers, 1, 0);
+    if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: record_window enqueued, err=%s\n", cudaGetErrorString(cudaGetLastError()));
     return true;
 }
 
