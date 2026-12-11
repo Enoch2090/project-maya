@@ -265,6 +265,12 @@ void copy_rows_from_mapped(float* dst, const float* src, int64_t rows, int64_t w
 }
 void copy_from_mapped(float* dst, const float* src, int64_t n, void* stream) {
     if (n <= 0) return;
+#if defined(STRATA_USE_MUSA)
+    // as copy_i32_from_mapped: the copy engine, since a MUSA kernel cannot read the host staging
+    cudaMemcpyAsync(dst, src, (size_t) n * sizeof(float), cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    check_launch("copy_from_mapped");
+    return;
+#endif
     if ((n & 3) != 0 || ((uintptr_t) dst & 15) != 0 || ((uintptr_t) src & 15) != 0) {
         std::fprintf(stderr, "copy_from_mapped: n must be a multiple of 4 and both pointers 16-byte aligned\n");
         std::exit(1);
@@ -305,6 +311,13 @@ __global__ void copy_i32_from_mapped_kernel(int32_t* __restrict__ dst, const vol
 
 void copy_i32_from_mapped(int32_t* dst, const int32_t* src, int64_t n, void* stream) {
     if (n <= 0) return;
+#if defined(STRATA_USE_MUSA)
+    // A MUSA kernel cannot read host memory ("operation not supported"), and every caller of this hands it a host
+    // staging pointer: the copy engine does the transfer instead of the kernel.
+    cudaMemcpyAsync(dst, src, (size_t) n * sizeof(int32_t), cudaMemcpyHostToDevice, (cudaStream_t) stream);
+    check_launch("copy_i32_from_mapped");
+    return;
+#endif
     copy_i32_from_mapped_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(dst, (const volatile int32_t*) src, (int) n);
     check_launch("copy_i32_from_mapped");
 }
