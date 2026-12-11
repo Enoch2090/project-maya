@@ -879,6 +879,22 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_MUSA)
       message(STATUS "Maya: maya-mm3 not built - it needs sm_70 or newer, arch ${_strata_archs}")
     endif()
   endif()
+  # MiniMax-M3.1-Flash on MUSA: its GGUF path (Maya-XS is a GGUF set of IQ1_S experts), built from the same
+  # ggml block-type kernels as maya-hy4.  The EXL3 / DSpark / vision / tensor-parallel sources are left out:
+  # they are the EXL3-format path and the optional drafters, and their kernels are NVIDIA-specific.
+  if(STRATA_ENABLE_MUSA)
+    add_executable(maya-mm3 src/mm3/mm3_main.cpp src/mm3/mm3_model.cu src/mm3/mm3_kernels.cu src/mm3/mm3_cpu.cpp
+                            src/mm3/mm3_host.cpp src/mm3/mm3_vision.cu src/mm3/mm3_dspark.cu src/mm3/mm3_tp.cu
+                            src/mm3/mm3_exl3_stub_musa.cpp
+                            src/mm3/mm3_gguf.cu src/mm3/mm3_gv.cu src/ds4/ds4_iq.cu src/ds4/ds4_lt.cu
+                            src/mm3/mm3_cpu_gg.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+    target_include_directories(maya-mm3 PRIVATE ${_strata_gpu_include_directories} include src/mm3 src/ds4
+                                                third_party/ggml)
+    target_link_libraries(maya-mm3 PRIVATE strata_kernels_cpu strata_spec ${_strata_gpu_runtime_target}
+                                           ${_strata_gpu_blas_target} Threads::Threads)
+    target_compile_definitions(maya-mm3 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS HY4_LANE_KERNELS=k1)
+  endif()
+
   # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4), built on maya-ds4's ggml
   # block-type kernels (src/ds4/ds4_iq) and mm3's OS helpers.  Upstream builds it for CUDA and HIP; on MUSA the
   # same sources compile through the compat layer (include/strata/musa_compat), so it is built there too.
