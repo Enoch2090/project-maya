@@ -1759,6 +1759,12 @@ void mv_nc(const Jobs& J, int nj, int max_n, int max_c, cudaStream_t s) {
 
 bool supported(int t) { return t != kQ6_K && t != kQ8_0 && block_bytes(t) > 0; }
 bool mv_supported(int t) { return block_bytes(t) > 0; }
+/// The expert matrices go to whichever kernel takes the type: the GEMV rows take Q8_0 / Q6_K as well.
+bool expert_supported(int t) { return mv_supported(t) || supported(t); }
+/// MUSA: one launch a head is not ported yet, so the caller keeps mv's 8-heads-a-launch jobs, which give the
+/// same rows.  The other backends' form (one launch) is a performance win only, and is what to restore first
+/// when this engine's kernels are tuned.
+bool mv_heads(const MvJob&, int, size_t, size_t, size_t, size_t, cudaStream_t) { return false; }
 
 int block_bytes(int t) {
     switch (t) {

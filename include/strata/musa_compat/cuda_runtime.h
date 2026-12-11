@@ -185,4 +185,86 @@
 #define hipSetDeviceFlags musaSetDeviceFlags
 #define hipDeviceProp_t musaDeviceProp
 
+// The ds4 and mm3 engines' non-NVIDIA branches spell the whole runtime with hip names (their GGUF and
+// EXL3 paths were written for HIP first).  The same MUSA calls answer every one of them.
+#define hipFree musaFree
+#define hipFreeHost musaFreeHost
+#define hipHostFree musaFreeHost
+#define hipMalloc musaMalloc
+#define hipMallocHost musaMallocHost
+#define hipHostMalloc musaMallocHost
+#define hipMallocManaged musaMallocManaged
+#define hipMemcpy musaMemcpy
+#define hipMemcpyAsync musaMemcpyAsync
+#define hipMemcpyDeviceToHost musaMemcpyDeviceToHost
+#define hipMemcpyHostToDevice musaMemcpyHostToDevice
+#define hipMemcpyDeviceToDevice musaMemcpyDeviceToDevice
+#define hipMemset musaMemset
+#define hipMemsetAsync musaMemsetAsync
+#define hipGetLastError musaGetLastError
+#define hipGetErrorString musaGetErrorString
+#define hipPeekAtLastError musaPeekAtLastError
+#define hipDeviceSynchronize musaDeviceSynchronize
+#define hipStreamQuery musaStreamQuery
+#define hipStreamSynchronize musaStreamSynchronize
+#define hipStreamCreate musaStreamCreate
+#define hipStreamCreateWithFlags musaStreamCreateWithFlags
+#define hipStreamDestroy musaStreamDestroy
+#define hipStreamNonBlocking musaStreamNonBlocking
+#define hipStreamWaitEvent musaStreamWaitEvent
+#define hipStream_t musaStream_t
+#define hipEventCreate musaEventCreate
+#define hipEventCreateWithFlags musaEventCreateWithFlags
+#define hipEventRecord musaEventRecord
+#define hipEventSynchronize musaEventSynchronize
+#define hipEventElapsedTime musaEventElapsedTime
+#define hipEventDestroy musaEventDestroy
+#define hipEventDisableTiming musaEventDisableTiming
+#define hipEvent_t musaEvent_t
+#define hipDeviceGetAttribute musaDeviceGetAttribute
+#define hipDeviceCanAccessPeer musaDeviceCanAccessPeer
+#define hipDeviceEnablePeerAccess musaDeviceEnablePeerAccess
+#define hipErrorNotReady musaErrorNotReady
+#define hipErrorPeerAccessAlreadyEnabled musaErrorPeerAccessAlreadyEnabled
+#define hipMemGetInfo musaMemGetInfo
+// MUSA has no wall-clock-rate attribute; the clock rate it reports is the same thing the callers want.
+#define hipDeviceAttributeWallClockRate musaDevAttrClockRate
+#define hipDeviceAttributeMaxSharedMemoryPerBlock musaDevAttrMaxSharedMemoryPerBlock
+#define hipDeviceAttributeMultiProcessorCount musaDevAttrMultiProcessorCount
+// HIP's fine-grained allocation is what MUSA hands out anyway, and its flags select nothing here.
+#define hipDeviceMallocFinegrained 0
+#define hipExtMallocWithFlags(ptr, bytes, flags) musaMalloc((void**) (ptr), (size_t) (bytes))
+#define hipHostMallocPortable musaHostAllocPortable
+#define hipHostMallocMapped musaHostAllocMapped
+#define hipHostMallocDefault musaHostAllocDefault
+// HIP_SYMBOL only widens a symbol's visibility on HIP.
+#define HIP_SYMBOL(x) (x)
+#define hipMemcpyFromSymbol musaMemcpyFromSymbol
+#define hipMemcpyToSymbol musaMemcpyToSymbol
+#define hipFuncSetAttribute musaFuncSetAttribute
+#define cudaEventBlockingSync musaEventBlockingSync
+#define cudaDeviceDisablePeerAccess musaDeviceDisablePeerAccess
+// The engines print the version they were built from; the tree's own VERSION macro is the answer here.
+#ifndef MAYA_VERSION
+#define MAYA_VERSION STRATA_VERSION
+#endif
+#define hipFuncAttributeMaxDynamicSharedMemorySize musaFuncAttributeMaxDynamicSharedMemorySize
+
+
+// ---- engines taken from the upstream tree (hy4, mm3) ----
+// Upstream renamed the engine namespaces strata:: -> maya::.  The engines we bring over spell maya::, so
+// alias the ones this tree already has; maya::kernels and maya::vramlate come from the upstream headers
+// themselves and keep their own names.
+namespace strata { namespace ds4 {} namespace mm3 {} }
+namespace maya { namespace mm3 = strata::mm3; }   // (platform / kernels / vramlate come from include/maya)
+
+// The upstream kernels spell CUDA's WMMA namespace.  MUSA has the same fragment API under mtmusa::wmma
+// (the GLM kernels already use it), so the name is all that has to change.
+#if defined(__MUSACC__) && !defined(STRATA_MUSA_NO_WMMA_ALIAS)
+#define __MUSA_INCLUDE_COMPILER_INTERNAL_HEADERS__
+#include <crt/mma.h>
+#undef __MUSA_INCLUDE_COMPILER_INTERNAL_HEADERS__
+namespace nvcuda { namespace wmma = ::mtmusa::wmma; }
+#endif
+
 #include "intrinsics.hpp"

@@ -101,11 +101,16 @@ void load_saved(Dev& d, const std::string& store) {
 
 }  // namespace
 
-void set_store(const char* path) {
+void set_store(const char* path, const char*) {
     std::lock_guard<std::mutex> lk(g_mu);
     g_store = path != nullptr ? path : "";
 }
 bool available() { return !off(); }
+
+// The bucket-picked forms are not ported to MUSA yet: false sends the caller to muBLAS, which computes
+// the same product (the pick is a performance choice, not a numerical one).
+bool gemm_loose(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
+bool gemm_n(void*, const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, bool) { return false; }
 
 bool gemm(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy) {
     if (off() || t < kMinRows || n <= 0 || k <= 0 || ldx < k || ldy < n) return false;
@@ -223,9 +228,11 @@ bool gemm(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int 
     return false;
 }
 #else
-void set_store(const char*) {}
+void set_store(const char*, const char*) {}
 bool available() { return false; }
 bool gemm(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
+bool gemm_loose(void*, const uint16_t*, int, int, const uint16_t*, int, int, float*, int) { return false; }
+bool gemm_n(void*, const uint16_t*, int, int, int, const uint16_t*, int, int, float*, int, bool) { return false; }
 #endif
 
 }  // namespace strata::ds4::lt

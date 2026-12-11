@@ -26,3 +26,7 @@
 #define cublasStatus_t mublasStatus_t
 #define cublas_v2 mublas_v2
 #define cudaDataType musaDataType
+#define cublasComputeType_t mublasComputeType_t
+#define CUBLAS_COMPUTE_32F_FAST_TF32 MUBLAS_COMPUTE_32F_FAST_TF32
+#define CUBLAS_COMPUTE_16F MUBLAS_COMPUTE_16F
+#define CUBLAS_TF32_TENSOR_OP_MATH MUBLAS_TF32_TENSOR_OP_MATH

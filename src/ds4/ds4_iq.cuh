@@ -37,6 +37,8 @@ constexpr float kOaiAlpha = 1.702f;
 bool supported(int type);
 /// Whether the GEMVs and FP16 rows take it (the experts' types and the dense ones: Q8_0, Q6_K).
 bool mv_supported(int type);
+/// Whether a routed expert's matrices take this ggml type (Maya's Hy4 quants round some to Q8_0).
+bool expert_supported(int type);
 /// Values a block of the type (32: Q8_0, IQ4_NL; 256: the others).
 inline int block_values(int type) { return type == kQ8_0 || type == kIQ4_NL ? 32 : 256; }
 /// Bytes of a block of the type (0: not one of these).
@@ -159,6 +161,8 @@ struct MvJob {
     float alpha = 1.0f;
 };
 bool mv(const MvJob* jobs, int n, cudaStream_t s);
+/// The same rows with every head in one launch; false: the caller runs mv's jobs instead (same sums).
+bool mv_heads(const MvJob& job, int heads, size_t w_st, size_t xq_st, size_t xd_st, size_t ldyh, cudaStream_t s);
 
 /// (tests) every value of n rows of k (rows row_bytes(type, k) apart, on the device) as the kernels decode them: sub =
 /// the token / window / light kernels' codes times their scales (d s q - m; IQ1_M through the persistent kernels'

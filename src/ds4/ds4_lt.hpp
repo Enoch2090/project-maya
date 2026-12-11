@@ -12,13 +12,18 @@ namespace strata::ds4::lt {
 /// false: not taken (not an AMD build with hipBLASLt, DS4_LT=0, fewer than kMinRows rows, no candidate runs) - the
 /// caller's cuBLAS / hipBLAS then.
 bool gemm(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy);
+/// The same product with the shape rounded up to a kernel bucket; false: the caller uses the BLAS.
+bool gemm_loose(void* stream, const uint16_t* W, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy);
+/// y[r][c] = sum_j x[r][j] A[j][c]: A FP16 [k][la] row-major; false: the caller uses the BLAS.
+bool gemm_n(void* stream, const uint16_t* A, int la, int n, int k, const uint16_t* x, int ldx, int t, float* y, int ldy,
+            bool loose = false);
 
 constexpr int kMinRows = 64;   // (fewer: the BLAS's own GEMV-like kernels)
 
 /// The file the picks are kept in (the pack's lt-picks.txt, or MAYA_DS4_LT_STORE's): each line a GPU kind and hipBLASLt
 /// version's kernel for one shape, read at the first product on a device and taken where it still runs the shape; a
 /// new pick is added. Unset or empty: measured each start.
-void set_store(const char* path);
+void set_store(const char* path, const char* env_name = nullptr);
 
 /// Whether this build has hipBLASLt (an AMD build with it; DS4_LT=0 counts as without).
 bool available();

@@ -879,6 +879,26 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_MUSA)
       message(STATUS "Maya: maya-mm3 not built - it needs sm_70 or newer, arch ${_strata_archs}")
     endif()
   endif()
+  # Tencent's Hy4-flash (a GGUF set, tools/hy4/pack_gguf.py): its own engine (src/hy4), built on maya-ds4's ggml
+  # block-type kernels (src/ds4/ds4_iq) and mm3's OS helpers.  Upstream builds it for CUDA and HIP; on MUSA the
+  # same sources compile through the compat layer (include/strata/musa_compat), so it is built there too.
+  if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_MUSA)
+    add_executable(maya-hy4 src/hy4/hy4_main.cpp src/hy4/hy4_model.cu src/hy4/hy4_vision.cu src/hy4/hy4_kernels.cu
+                            src/hy4/hy4_lane.cpp src/hy4/hy4_tp.cpp
+                            src/ds4/ds4_iq.cu src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp src/ds4/ds4_lt.cu)
+    target_include_directories(maya-hy4 PRIVATE ${_strata_gpu_include_directories} include src/hy4 src/mm3
+                                                third_party/ggml)
+    target_link_libraries(maya-hy4 PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target}
+                                           ${_strata_gpu_blas_target} Threads::Threads)
+    # (DS4_IQ_MIN_FORMS: the K-quants' minimum term rounds the same way in the token and the window kernels)
+    # (HY4_LANE_KERNELS: the CPU lane's build id; upstream derives it from the sources, a fixed one is enough here)
+    target_compile_definitions(maya-hy4 PRIVATE MAYA_DS4_IQ_ONLY DS4_IQ_MIN_FORMS HY4_LANE_KERNELS=k1)
+    if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
+      set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS STRATA_HIPBLASLT_AVAILABLE=1)
+      target_link_libraries(maya-hy4 PRIVATE roc::hipblaslt)
+    endif()
+  endif()
+
   if((STRATA_ENABLE_CUDA AND (_mm3_archs OR NOT _mm3_filter)) OR STRATA_ENABLE_HIP)
     # (a GGUF's weights - tools/mm3/pack_gguf.py, MiniMax's Maya quants: maya-ds4's ggml block-type kernels, src/ds4/ds4_iq,
     #  on the device and its CPU rows on the CPU lane - mm3_gguf.cu, mm3_cpu_gg.cpp)
@@ -1400,7 +1420,7 @@ if(STRATA_BUILD_TESTS)
   add_test(NAME prefill_failure_test COMMAND prefill_failure_test)
 endif()
 
-set(_strata_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/expert_layout.cpp
+set(_strata_cpu_sources src/kernels/cpu/pool.cpp src/kernels/cpu/maya_cpu_alias.cpp src/kernels/cpu/expert_layout.cpp
                         src/kernels/cpu/exl3_ref.cpp)
 if(STRATA_CPU_X86)
   list(APPEND _strata_cpu_sources src/kernels/cpu/expert.cpp src/kernels/cpu/q2_avx2.cpp
