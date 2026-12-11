@@ -638,7 +638,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         for (int t = tb; t < te; ++t) {
             MoEBuffers mb = ss.moe;
             mb.logits = logits_ + t * NE; mb.ids = ids_ + t * K; mb.weights = w_ + t * K;
+            const auto _mr0 = std::chrono::steady_clock::now();
             if (!moe_route(wt, g, l, K, mb, mixed_ + t * N, cs, err, nullptr)) return false;
+            if (std::getenv("MAYA_MUSA_TRACE")) {
+                const double _mrms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - _mr0).count();
+                std::fprintf(stderr, "maya dbg: rw moe_route l=%lld t=%d %.1f ms\n", (long long) l, t, _mrms);
+            }
         }
         if (device_plan_)   // E-6: every routed expert resident: this group's plan without the host
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
