@@ -106,6 +106,7 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
+    if (dev_copy_) cudaFree(dev_copy_);
     if (host_) cudaFreeHost(host_);
 }
 
@@ -134,6 +135,19 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
             err = "native embedding: no device alias for the mapped table";
             return false;
         }
+#if defined(STRATA_USE_MUSA)
+        // MUSA's kernels cannot read mapped host memory ("operation not supported" at the first gather), so the
+        // table is also put in device memory and the kernels read that copy.  It costs the table's size in VRAM.
+        if (cudaMalloc(&dev_copy_, bytes_) != cudaSuccess) {
+            err = "native embedding: cannot put " + std::to_string(bytes_ >> 20) + " MiB on the device";
+            return false;
+        }
+        if (cudaMemcpy(dev_copy_, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+            err = "native embedding: the device copy failed";
+            return false;
+        }
+        d = dev_copy_;
+#endif
         dev_ = d;
         type_ = (int) t->type;
         n_embd_ = n_embd;

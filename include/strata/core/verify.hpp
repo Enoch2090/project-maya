@@ -138,6 +138,8 @@ public:
 
 private:
     bool capture(int T, std::string& err);
+    /// The commit's work, captured into a graph on CUDA and replayed directly where it cannot be.
+    bool record_commit(std::string& err);
     strata::kernels::SamplerParams sampling_ = [] {
         strata::kernels::SamplerParams s;
         s.greedy = true;
@@ -180,6 +182,7 @@ private:
     cudaStream_t cs_ = nullptr;
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
+    bool nograph_ = false;   // (MUSA: graphs cannot be instantiated; record_window/record_commit replay instead)
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

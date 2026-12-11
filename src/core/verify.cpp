@@ -838,6 +838,7 @@ std::string Verifier::profile_report() {
 }
 
 bool Verifier::capture(int T, std::string& err) {
+    if (nograph_) return true;   // (MUSA: run() replays the recorded window)
     if (exec_[T] != nullptr) return true;
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
@@ -892,6 +893,10 @@ bool Verifier::capture(int T, std::string& err) {
 #endif
     const cudaError_t ie = cudaGraphInstantiate(&exec_[T], graph, 0);
     cudaGraphDestroy(graph);
+    if (ie != cudaSuccess && std::getenv("STRATA_MUSA_NO_VERIFY_GRAPH") != nullptr) {
+        nograph_ = true;   // (diagnostic: replay the window without a graph)
+        return true;
+    }
     if (ie != cudaSuccess) {
         err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
         return false;
@@ -903,8 +908,7 @@ bool Verifier::capture(int T, std::string& err) {
     return true;
 }
 
-bool Verifier::capture_commit(std::string& err) {
-    if (commit_exec_ != nullptr) return true;
+bool Verifier::record_commit(std::string& err) {
     using namespace strata::kernels;
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -954,16 +958,30 @@ bool Verifier::capture_commit(std::string& err) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
     }
-    cudaGraph_t graph = nullptr;
-    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
-    if (!ok) {
-        if (graph) cudaGraphDestroy(graph);
+    return ok;
+}
+
+bool Verifier::capture_commit(std::string& err) {
+    if (nograph_) return true;   // (MUSA: commit() replays record_commit instead of a graph)
+    if (commit_exec_ != nullptr) return true;
+    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
+        err = "verify: begin commit capture failed";
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
-        if (graph) cudaGraphDestroy(graph);
-        err = std::string("verify: commit capture: ") + cudaGetErrorString(ce);
+    if (!record_commit(err)) {
+        cudaGraph_t g2 = nullptr;
+        cudaStreamEndCapture(cs_, &g2);
+        if (g2) cudaGraphDestroy(g2);
         return false;
+    }
+    cudaGraph_t graph = nullptr;
+    const cudaError_t ce = cudaStreamEndCapture(cs_, &graph);
+    if (ce != cudaSuccess) { err = std::string("verify: end commit capture: ") + cudaGetErrorString(ce); return false; }
+    if (cudaGraphInstantiate(&commit_exec_, graph, 0) != cudaSuccess) {
+        cudaGraphDestroy(graph);
+        commit_exec_ = nullptr;
+        nograph_ = true;   // no graphs on this device: commit() replays the sequence
+        return true;
     }
     cudaGraphDestroy(graph);
     return true;
@@ -1026,7 +1044,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     for (int t = 0; t < T; ++t) last_tokens_[t] = tokens[t];
     ms_host += ms_since(t0);
     VDBG("staged; launching\n");
-    const cudaError_t le = cudaGraphLaunch(exec_[T], cs_);
+    std::string rerr;
+    if (nograph_ && !record_window(T, cs_, rerr)) { err = rerr; return false; }
+    const cudaError_t le = nograph_ ? cudaSuccess : cudaGraphLaunch(exec_[T], cs_);
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
     (void) cudaStreamQuery(cs_);
     VDBG("launched\n");
@@ -1216,7 +1236,8 @@ bool Verifier::commit(int n_keep, std::string& err) {
     h_commit_[1] = n_keep - 1;
     for (int t = 0; t < max_t_; ++t) h_commit_[2 + t] = t < n_keep ? (int32_t) (last_pos0_ + t) : -1;
     std::atomic_thread_fence(std::memory_order_seq_cst);
-    const cudaError_t le = cudaGraphLaunch(commit_exec_, cs_);
+    if (nograph_ && !record_commit(err)) return false;
+    const cudaError_t le = nograph_ ? cudaSuccess : cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }

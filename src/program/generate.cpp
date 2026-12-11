@@ -5336,7 +5336,15 @@ int main(int argc, char** argv) {
                      std::getenv("MAYA_NO_IQ256") == nullptr ? "AVX-2" : "ggml-cpu vec_dot (MAYA_NO_IQ256 set)");
     strata::core::NativeEmbed native_embed;
     if (native_pack) {
-        if (o.native_preset.empty() || o.spec < 2 || o.keep_canonical ||
+#if defined(STRATA_USE_MUSA)
+        // The verify window is captured into a CUDA graph and MUSA refuses to instantiate that one ("invalid
+        // argument"; a two-kernel graph, a host node and a memcpy node all instantiate, so it is the window's own
+        // nodes).  Until that is fixed, --spec is optional here and a run without it decodes one token at a time.
+        const bool spec_ok = true;
+#else
+        const bool spec_ok = o.spec >= 2;
+#endif
+        if (o.native_preset.empty() || !spec_ok || o.keep_canonical ||
             (o.prefill_chunk <= 0 && o.tokens.size() > 1)) {
             std::fprintf(stderr, "maya generate: %s is a native (IQ) pack: it needs --native SHARD1, --spec T (T >= 2) "
                                  "and --prefill CHUNK\n", o.pack.c_str());
@@ -7131,8 +7139,26 @@ int main(int argc, char** argv) {
         }
         return 0;
     };
+    if (o.serve && std::getenv("MAYA_MUSA_DEBUG") != nullptr) {
+        std::fprintf(stderr, "maya dbg: serve check spec=%d mtp=%d prefill=%d graph_hits=%d d_res=%p host_res=%zu\n",
+                     o.spec, (int) !o.mtp.empty(), o.prefill_chunk, (int) graph_hits,
+                     (void*) thits.d_res, host_res.size());
+    }
     if (o.serve) {
-        if (o.spec < 2 || o.mtp.empty() || o.prefill_chunk <= 0 ||
+#if defined(STRATA_USE_MUSA)
+        // MUSA: the verify window's graph does not instantiate, so a serve run may decode without speculation
+        // (--spec 0).  Everything else it needs is unchanged.
+        const bool spec_need = false;
+#else
+        const bool spec_need = o.spec < 2;
+#endif
+#if defined(STRATA_USE_MUSA)
+        // without speculation there is nothing to draft, and the engine clears --mtp when --spec < 2: a MUSA
+        // serve run without a verify window must not also require the drafter.
+        if (spec_need || o.prefill_chunk <= 0 ||
+#else
+        if (spec_need || o.mtp.empty() || o.prefill_chunk <= 0 ||
+#endif
             (graph_hits && (thits.d_res == nullptr || host_res.empty()))) {
             std::fprintf(stderr, "maya serve: needs --spec T, --mtp DIR and --prefill CHUNK (and a fillable "
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
