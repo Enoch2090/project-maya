@@ -3274,9 +3274,16 @@ bool Model::load(const Options& o_in, std::string& err) {
         for (int i = 0; i < n; ++i) {
             cudaDeviceProp pr{};
             if (cudaGetDeviceProperties(&pr, i) != cudaSuccess) continue;
+#if defined(STRATA_USE_MUSA)
+            // MUSA reports the MTT arch as mp_XX (mp_22 here), which is not CUDA's compute capability: every MUSA
+            // device this build runs on is a device its kernels were compiled for, so all of them are taken.
+            (void) pr;
+            o.gpus.push_back(i);
+#else
             if (pr.major * 10 + pr.minor >= 70) o.gpus.push_back(i);
             else skipped.push_back("CUDA" + std::to_string(i) + " (" + pr.name + ", sm_" + std::to_string(pr.major) +
                                    std::to_string(pr.minor) + ")");
+#endif
         }
         if (o.gpus.empty()) {
             err = "no GPU of compute capability 7.0 or newer (MiniMax-M3.1's engine needs a V100 or newer)";
