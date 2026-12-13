@@ -1311,3 +1311,15 @@ kernels a layer runs, none of which is individually large when priced.  That is 
 chain is long and each link is fast - and it needs either a profiler or a redesign of how the layer is scheduled,
 not another pass-level fix.  The two knobs that produced today's 28% are both in the tree and both reversible
 (MAYA_GU_SHARE, MAYA_HC_SPLIT).
+
+## Certification of the two changes
+
+On the final build, the two things that matter beyond the token stream:
+
+- **perplexity 7.061, 2.820 bits a token** over 1099 natural-text positions, the same number as before either
+  change (7.06 / 2.82).  Bit-identical token streams already said this, but this is the model's own likelihood and
+  it is unmoved.
+- **decode 25.6 tok/s** (ms_tok 39.05) against 20.0 at the start, prefill 964-1109 as before.
+
+Both the expert fragment sharing and the hyper-connection K split are reversible at run time (MAYA_GU_SHARE=0,
+MAYA_HC_SPLIT=0), so a future session can A/B either one on the same binary.
