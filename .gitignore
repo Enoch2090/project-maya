@@ -78,3 +78,4 @@ tools/experiments/q6_dense_dispatch/random_test
 tools/experiments/*/*.pre-trace
 tools/experiments/*/*.jsonl
 tools/experiments/*/*.patch
+*.mudmp
