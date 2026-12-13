@@ -841,8 +841,13 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 return false;
             }
         }
-        if (strata::kernels::cpu::expert_layout().native)
-            quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
+        if (strata::kernels::cpu::expert_layout().native) {
+            // shared_expert_multi above quantised this very `xm` (its gate/up input) into xq_ - the same q8_1 of
+            // the same N values the routed experts want - so the window's rows are copied across instead of being
+            // quantised a second time.  One launch a layer off the serial chain.
+            (void) cudaMemcpyAsync(nat_xq_ + (size_t) tb * (N / 32) * 36, xq_,
+                                   (size_t) n * (size_t) (N / 32) * 36, cudaMemcpyDeviceToDevice, cs);
+        }
         else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
         stamp(l, 18, grp);
