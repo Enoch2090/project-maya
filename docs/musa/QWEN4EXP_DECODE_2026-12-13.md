@@ -780,3 +780,17 @@ teacher-forced harness cannot stand in for it, since that one only exercises the
 
 The same run also confirms the decode-side numbers are independent of speculation: the logits are dumped from the
 prompt path, one forward pass, no window involved.
+
+## The smaller-quant lever is not available either (checked, not assumed)
+
+The expert pass is 14.1 ms a token for 1.52 GB, and the only lever measured to move that number is fewer bytes - a
+smaller quantisation tier.  Two facts close it:
+
+- the box has no route to the model registry (`curl https://huggingface.co/api/models` returns 000), so nothing
+  can be fetched;
+- `tools/maya_quants.py` records that this model has exactly one GGUF upstream
+  (`peasantsmith/CYBER-FROST-3.8-PS-GUFF`), the Q5_K_M 105 GB copy that is already on disk.  There is no smaller
+  tier to download, and requantising locally would need the source weights (which are not here) and hours of IO.
+
+So on this machine the expert traffic cannot be reduced.  The two-card decode is what it is until either a hardware
+counter shows where the expert pass stalls, or a different model file arrives.
