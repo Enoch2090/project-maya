@@ -613,3 +613,20 @@ see the correction above), so the expert section needs its own host-side timesta
 waits, moe_hit_add, the grouped expert kernels and the combine - printed per layer for one window's worth of
 layers.  Until that number is split, any work on the expert kernels is a guess: the arithmetic account says
 there is nothing to win in them, and the 16.3 ms says there is.
+
+## The group split is not overhead either
+
+`G = (split_ && T >= 2) ? 2 : 1` splits a window's tokens into two groups that each run the whole layer, the
+second from the state snapshot.  Forcing one group (MAYA_ONE_GROUP=1, a diagnostic switch, reverted) measured
+ms_tok 50.14 against 50.02 for the two-group path.  Nothing.  So that is not where the time goes either.
+
+The list of things measured and found neutral on the two-card decode is now: kernel data movement (8 variants),
+kernel count and launch overhead (four changes, up to 72 launches a window), the batch-path merges, all-expert
+residency (2.3% at best), the token groups, the CPU pool width, the graph segment size, the speculation width,
+more cards, and the K/V append batching (which does not survive graph capture).  Every one of them left ms_tok
+between 49.4 and 50.2, i.e. 20.0-20.1 tok/s.
+
+What is left is either research-scale - a parallel-scan formulation of the GDN recurrence, or a draft layer good
+enough to feed a cross-window pipeline - or a different model/hardware envelope: the expert working set for this
+two-card split (24 layers x 512 experts x 3.17 MB = 38.9 GB) does not fit the 36.2 GiB the card gives the cache,
+which is why the host plan cannot be removed, and the 105 GB Q5_K_M tier is the only one on the box.
