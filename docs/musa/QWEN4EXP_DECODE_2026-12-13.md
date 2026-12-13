@@ -488,3 +488,35 @@ same command as always:
 The two fusions committed today are worth 0.11 ms a token between them (49.75 -> 49.72 -> 49.64).  They are
 proof that the serial chain responds to launch removal, not that 0.1 ms matters: the same method applied to
 twenty launches is 10 ms a token.
+
+
+## The radical change: 52 kernels a layer down to 6-8 (do this, not micro-fusions)
+
+Micro-fusions are measured and useless here: two launches off the serial chain moved ms_tok 49.75 -> 49.64
+and the end-to-end tok/s stayed inside 20.0-20.1.  The reason is in the numbers: a layer's serial chain is
+0.86 ms while the memory floor for what that layer moves is about 0.1 ms, and the layer records ~52 kernels.
+Consecutive launches queue back to back, so launch cost is not the gap; the gap is that each of ~52 kernels
+runs for 5-15 us with only a fraction of the GPU busy.  The fix is fewer, fatter kernels, done in one go:
+
+1. **the GDN mixer as one kernel** - today gdn_conv_l2_multi (grid (channels/128, n_tok), 128 threads),
+   gdn_ab_multi (grid (2*h_v+3)/8, 256 threads) and gdn_step_norm_multi (grid h_v, block (128, RG)) are three
+   launches with three different shapes, all in one dependency chain, plus the q8_1 of the mixer output that
+   is already fused in.  One launch whose blocks take roles, with the recurrence phase after a syncthreads,
+   turns three partial-occupancy launches into one.
+2. **the post block as one kernel** - combine, gr_write, the router GEMV, the top-10 and the shared expert's
+   scalar gate are 4-5 launches over the same rows.
+3. **the hyper-connection read and the router** - fused_gr_read_multi's MLP half produces the `mixed` that the
+   router GEMV reads immediately; one kernel with a second phase, not two.
+4. **the QSA layer as one kernel** - indexer scores, top-k, KV resolve, attention and the output gate are five
+   per-position launches over the same query row.
+5. the dense projection GEMMs stay as they are: they belong to the batched part (49 ms a window, 6.1 ms a
+   position), which is not what a token's time is made of.
+
+Expected: 52 -> 6-8 kernels a layer, 0.86 -> 0.2-0.3 ms a layer, the serial chain 41.3 -> 12-15 ms, and
+20 -> 32-38 tok/s.  Check each merged group against the teacher-forced harness (35/39 today) and take ONE
+macro measurement per group, 128 tokens at 32K on two cards; nothing smaller than a group is worth measuring.
+
+Why this and not the alternatives that were tried: kernel data movement (8 variants), launch count in the
+BATCHED part (4 launches), more cards, wider windows, the host handshake, per-stage fixed cost, pool width,
+all-expert residency (39 GB needed, 35.65 GiB available on two cards) and graph-segment timing (MUSA drops
+events inside a capture) are each closed by their own measurement, recorded above.
