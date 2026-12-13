@@ -590,3 +590,26 @@ segment size, more cards, wider windows.  What none of those experiments touched
 be in: the per-position work of 48 layers that cannot batch across the window.  Two ways to attack it are
 research-scale rather than engineering-scale - a parallel-scan formulation of the GDN recurrence, or a working
 draft layer plus a cross-window pipeline - and both need a design, not another merge.
+
+## The expert section's 16.3 ms a token does not add up - that is the next thing to measure
+
+At a window of eight the experts read 480 blobs of 3.17 MB a token (10 an expert, 48 layers), so 12.2 GB a
+window from VRAM.  Three accounts of what that should cost, and what the engine actually spends (16.3 ms a
+token, from the earlier same-batch decomposition):
+
+| account | bound | ms a token |
+| --- | --- | --- |
+| VRAM bandwidth (12.2 GB a window at ~1.2 TB/s) | 1.3 |
+| the host plan and its doorbell, at the measured 0.5% miss rate (about a third of the layers wait) | ~3 |
+| dequantise and dot instructions (480 x 4.9M weights x ~3, at ~9 T lane-ops a second) | ~1.3 |
+| measured | **16.3** |
+
+So eleven or twelve milliseconds a token sit in the expert section unexplained - not bandwidth, not the
+doorbell as it is currently priced, not the arithmetic.  Either something in that section waits, or it moves
+the same weights more than once.
+
+What to do first, and what not to trust: the stage profiler is not a breakdown (it covers a tenth of a layer,
+see the correction above), so the expert section needs its own host-side timestamps - around the plan, the
+waits, moe_hit_add, the grouped expert kernels and the combine - printed per layer for one window's worth of
+layers.  Until that number is split, any work on the expert kernels is a guess: the arithmetic account says
+there is nothing to win in them, and the 16.3 ms says there is.
