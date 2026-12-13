@@ -66,6 +66,81 @@ __global__ void gdn_conv_commit_kernel(float* __restrict__ hist, const float* __
     hist[c * 3 + 2] = seq[2];
 }
 
+// The conv (one channel a thread, a block a 128-channel slice) and the two alpha/beta projections (a warp a row
+// of 2*h_v) are independent of each other and both feed the recurrence, so they share ONE launch: the first
+// `conv_blocks` take the conv role, the rest take a/b, four rows a block.  Each role keeps its own index math
+// and its own reductions, so the arithmetic is what the two kernels did.
+__global__ void __launch_bounds__(S) gdn_conv_ab_multi_kernel(
+    const float* __restrict__ hist, const float* __restrict__ qkv, const float* __restrict__ w,
+    float* __restrict__ h, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+    const uint16_t* __restrict__ wb, const float* __restrict__ dt, const float* __restrict__ ssm_a,
+    float* __restrict__ gate, float* __restrict__ beta, int C, int qk_heads, float eps, int t_begin, int T,
+    int h_v, int n, unsigned conv_blocks) {
+    if (blockIdx.x < conv_blocks) {
+        __shared__ float part[S / 32];
+        const unsigned bx = blockIdx.x;
+        const int t = t_begin + (int) (bx / (unsigned) (C / S));
+        const int c = (int) (bx % (unsigned) (C / S)) * S + threadIdx.x;
+        float win[3];
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+            const int src = t + j;
+            win[j] = src < 3 ? hist[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+        }
+        const float v0 = win[0], v1 = win[1], v2 = win[2], xv = qkv[(size_t) t * C + c];
+        const float sum = v0 * w[c * 4] + v1 * w[c * 4 + 1] + v2 * w[c * 4 + 2] + xv * w[c * 4 + 3];
+        float y = sum / (1.0f + __expf(-sum));
+        if ((int) (bx % (unsigned) (C / S)) < qk_heads) {
+            float sq = y * y;
+            for (int o = 16; o > 0; o >>= 1) sq += __shfl_xor_sync(0xffffffffu, sq, o);
+            if ((threadIdx.x & 31) == 0) part[threadIdx.x >> 5] = sq;
+            __syncthreads();
+            const float ss = part[0] + part[1] + part[2] + part[3];
+            y *= rsqrtf(ss + eps);
+        }
+        h[(size_t) t * C + c] = y;
+        return;
+    }
+    const int row = (int) ((blockIdx.x - conv_blocks) * (S / 32) + (threadIdx.x >> 5)), lane = threadIdx.x & 31;
+    if (row >= 2 * h_v) return;
+    const bool is_beta = row >= h_v;
+    const int r = is_beta ? row - h_v : row;
+    const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) r * n);
+    float acc[kVerifyMaxT];
+#pragma unroll
+    for (int t = 0; t < kVerifyMaxT; ++t) acc[t] = 0.0f;
+    for (int j = lane; j < n / 8; j += 32) {
+        const uint4 wv = __ldg(w4 + j);
+#pragma unroll
+        for (int t = 0; t < kVerifyMaxT; ++t) {
+            if (t >= T) break;
+            const float* xt = x + (size_t) t * n;
+            const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
+            const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
+            float a = acc[t];
+            a = fmaf(__uint_as_float(wv.x << 16), xa.x, a); a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
+            a = fmaf(__uint_as_float(wv.y << 16), xa.z, a); a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
+            a = fmaf(__uint_as_float(wv.z << 16), xb.x, a); a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
+            a = fmaf(__uint_as_float(wv.w << 16), xb.z, a); a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
+            acc[t] = a;
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < kVerifyMaxT; ++t) {
+        if (t >= T) break;
+        float a = acc[t];
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+        if (lane != 0) continue;
+        if (is_beta) {
+            beta[(size_t) t * h_v + r] = 1.0f / (1.0f + __expf(-a));
+        } else {
+            const float v = a + dt[r];
+            const float sp = v > 20.0f ? v : log1pf(__expf(v));
+            gate[(size_t) t * h_v + r] = sp * ssm_a[r];
+        }
+    }
+}
+
 __global__ void __launch_bounds__(256) gdn_ab_multi_kernel(const float* __restrict__ x, const uint16_t* __restrict__ wa,
                                                            const uint16_t* __restrict__ wb,
                                                            const float* __restrict__ dt,
@@ -418,6 +493,18 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     gdn_conv_commit_kernel<<<(unsigned) ((channels + 255) / 256), 256, 0, (cudaStream_t) stream>>>(history, qkv,
                                                                                                  channels, n_keep);
     check("gdn_conv_commit");
+}
+
+void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
+                       int qk_heads, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
+                       const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_tok, float eps,
+                       void* stream, int t_begin) {
+    const unsigned conv_blocks = (unsigned) (channels / S) * (unsigned) n_tok;
+    const unsigned ab_blocks = ((unsigned) (2 * h_v) + (S / 32) - 1) / (S / 32);
+    gdn_conv_ab_multi_kernel<<<conv_blocks + ab_blocks, S, 0, (cudaStream_t) stream>>>(
+        history, qkv, conv_w, h, x, w_alpha, w_beta, dt, ssm_a, gate, beta, channels, qk_heads, eps, t_begin, n_tok,
+        h_v, n_embd, conv_blocks);
+    check("gdn_conv_ab_multi");
 }
 
 void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt, const float* ssm_a,
