@@ -548,3 +548,25 @@ So the two merges are exact and worth about 0.4% between them.  That is the meas
 launch removed from the serial chain is a few microseconds a layer, and the chain is 0.86 ms a layer.  A 2x needs
 the per-layer kernel count to fall by an order of magnitude (the layer-in-one-kernel rewrite in the previous
 section), not another five pairwise merges.
+
+## What the layer is actually made of, after four experiments
+
+The profile's per-stage numbers (ms a layer: VRAM hits 0.18, waitA 0.06-0.18, hc-read1+router 0.11,
+shared+quant 0.10, qkv gemv 0.06, z 0.04, out-proj 0.04, rec 0.02, conv 0.01, ab 0.01) sum to the 0.85 the
+layer measures, and it is tempting to read them as removable stalls.  Four changes say otherwise:
+
+| change | launches removed | ms_tok |
+| --- | --- | --- |
+| shared expert swiglu + quantise in one launch | 1 a layer | 49.64 (from 49.75) |
+| GDN conv + alpha/beta in one launch | 1 a layer | 49.48-49.65 |
+| the K/V cells of a window in one append | 6 a QSA layer | crashed in the capture, reverted |
+| **the whole GDN mixer (conv, alpha/beta, recurrence, norm, q8_1) in one kernel** | **2 a layer, 72 a window** | **49.61 / 49.47, unchanged** |
+
+And the residency experiment, to price the doorbell the profile blames for 0.36 ms a layer: with the context cut
+to 16K so 12288 slots fit, the hit rate went from 99.5% to 99.73% (11890 of 12288 pairs) and ms_tok went 49.5 ->
+48.39, i.e. 2.3%.  So the host plan's round trip is worth about 2%, not 5%: the stages overlap rather than
+serialise, and the profile reads a layer as a sequence of stalls it is not.
+
+What that leaves: the dense GEMVs and the recurrence's own dependency chain (one block a head, eight blocks on a
+card with forty-eight SMs, eight tokens in sequence).  A 2x from here needs the recurrence reformulated as a
+parallel scan, or the draft layer plus a cross-window pipeline, or more cards - not another kernel merge.
