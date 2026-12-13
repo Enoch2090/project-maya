@@ -1221,3 +1221,22 @@ lowering `p_min` - is the change that would get fifteen tokens a window, and it 
 
 That is the first thing to do next: it is worth roughly double, and unlike everything else measured today it is a
 scheduling decision rather than a kernel rewrite.
+
+## Correction: the draft count is the model's block, not a constant I can raise
+
+Following the note above, I went to raise the three things it named and found two of them already at 16:
+`Glm5Model::kWinMax = 16` and `kPipeMax = 16` (include/strata/core/glm_model.hpp:1025,1052).  The cap that actually
+bites is
+
+    n_max = std::max(1, std::min({n_max, D.block() - 1, kWinMax - 1}));
+
+in `decode_dflash` (glm_dflash.cu:2105): `D.block()` is the drafter's block size, a property of the model's MTP head
+(seven draft positions against the anchor, which is what 7.5 tokens a window at 98% acceptance says), and `p_min`
+only decides when to stop early inside that block.  So kSplitDrafts, kPipeMax and kWinMax were never the limit, and
+the "double it by widening the window" idea is not available on this model without chaining draft rounds - and a
+second round is a second forward, which costs what it adds.
+
+That closes the last idea that looked like a factor of two, and it closes it for a reason that is in the model
+rather than in this engine.  What remains for speed is what the budget says: passes at 200-350 GB/s where the card
+does 748 (the hyper-connection read at 6.08 ms is the largest), and the per-window fixed cost.  Both need a rewrite
+with a bench in front of it, not another probe.
