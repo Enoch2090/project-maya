@@ -933,3 +933,33 @@ The next session should start by pricing the second list the same way (the mixer
 KV append), because those twenty-three milliseconds have no owner yet, and only then rewrite the expert kernel with
 the numbers in hand.  Everything measured tonight, including the four neutral changes, is in the sections above;
 the token stream to check any of it against is /tmp/det1.out on the box.
+
+## Every decode pass priced against its peers (the table to work from)
+
+Same method for all nine: re-issue the pass with the same inputs and output buffer, so the token stream is
+unchanged (checked to be IDENTICAL for each) and the difference between one and N passes is one pass.
+
+| component | ms a token | bytes a token | effective | verdict |
+| --- | --- | --- | --- | --- |
+| **routed experts** | **14.1** | 1.24 GB | **88 GB/s** | **anomalous: half of every other pass** |
+| dense projections (qkv, z, o) | 6.67 | 2.33 GB | 350 GB/s | ordinary |
+| hyper-connection read | 3.96 | 1.26 GB | 318 GB/s | ordinary |
+| QSA (indexer scores, top-k, attention) | 1.93 | - | - | moderate |
+| output head | 1.57 | ~0.44 GB | ~280 GB/s | ordinary |
+| combine | 1.20 | small | - | small |
+| router | 0.87 | 0.13 GB | - | small |
+| GDN recurrence | 0.50 | - | - | small |
+| per-token K/V and indexer appends | 0.22 | - | - | small |
+| everything else (norms, quantises, gr_write, the plan's waits, the embedding, the sampling) | 18.5 | under 0.3 GB | - | latency spread thin |
+
+Thirty-one of the forty-nine milliseconds now have an owner.  The one component whose rate is out of line with its
+peers is the routed experts: 88 GB/s where the dense projections get 350 and the hyper-connection read 318, in the
+same window on the same card.  That is a factor of four on the largest single item, and it is not the bytes - the
+kernel's own structure (one warp a row, one dependent chain, five iterations) is what differs from `native_mmvq`,
+which gets 350 with four rows a warp, eight columns sharing one activation load, and ILP from four independent
+accumulators.
+
+So the concrete next step is a rewrite of the expert gate/up and down kernels in the shape of the dense one: several
+rows a warp with independent accumulators, the activation block staged once, and the K loop giving the scheduler
+something to overlap.  The peer numbers are the target (318-350 GB/s), 14.1 -> ~3.6 ms, and the repeat ablation is
+the acceptance measurement - with the token stream as the correctness gate.
