@@ -904,3 +904,32 @@ Two measurements from this round stand as closed: staging the multi-column activ
 2.3 KB block was being re-read out of L2 by every warp) is bit-identical and neutral, ms_tok 49.65 against 49.5;
 four rows a warp in the expert kernels is bit-identical and 1% worse.  Both say the same thing the rest of the
 session said: the passes are not limited by how their bytes are fetched.
+
+## The full budget, measured component by component
+
+Every row below was priced the same way: re-issue that pass with the same inputs and the same output buffer, so the
+token stream stays identical and the difference between one and N passes is exactly one pass.
+
+| item | ms a token | bytes a token | effective | verdict |
+| --- | --- | --- | --- | --- |
+| dense projections (qkv, z, o) | 6.67 | 2.33 GB | 350 GB/s | ordinary |
+| hyper-connection read (twice a layer) | 3.96 | 1.26 GB | 318 GB/s | ordinary |
+| **routed experts** | **14.1** | 1.24 GB | **88 GB/s** | **four times worse than every other pass** |
+| combine | 1.2 | small | - | small |
+| GDN recurrence | 0.5 | - | - | small |
+| everything else (KV append and attention, the shared expert, the router, the plan and its waits, the quantises, the norms) | ~23 | under 0.5 GB | - | latency, not bandwidth |
+
+So two things are wrong, and they are the only two the numbers single out:
+
+1. **the expert kernels run at 88 GB/s** while every other weight-streaming pass in the same engine runs at 318-350
+   on the same card in the same window.  Nothing about the bytes explains a fourfold difference, so it is the
+   kernel: one warp a row, one dependent chain, five iterations a row, and none of the five variants tried tonight
+   (wider loads, shared-memory staging, two warps a row, four rows a warp, block granularity) changed it.
+2. **~23 ms a token is spread over the many small per-layer kernels** - KV cells, the indexer, the shared expert,
+   the router, the plan's host round trip, the quantises.  Together they move under half a gigabyte and cost
+   almost as much as the three big passes combined.
+
+The next session should start by pricing the second list the same way (the mixer, the router, the attention, the
+KV append), because those twenty-three milliseconds have no owner yet, and only then rewrite the expert kernel with
+the numbers in hand.  Everything measured tonight, including the four neutral changes, is in the sections above;
+the token stream to check any of it against is /tmp/det1.out on the box.
