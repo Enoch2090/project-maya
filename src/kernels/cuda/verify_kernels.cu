@@ -495,6 +495,178 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
     check("gdn_conv_commit");
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// THE GDN MIXER IN ONE LAUNCH: conv (this head's q, k and v channel groups), the alpha/beta projections, the
+// recurrence, the output norm and the out-projection's q8_1.  Three kernels became one, and - this is the point
+// - the arithmetic and its summation order are unchanged: the conv keeps the original per-group four-warp
+// reduction (part[0]+part[1]+part[2]+part[3]), alpha/beta keep one warp a row accumulating every 32nd element,
+// and the recurrence body is the original kernel's, thread for thread.  A re-layout would have been easier and
+// would have changed the bits; the check this has to pass is a token-identical decode stream.
+template <int RGv>
+__global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
+    float* __restrict__ state, const float* __restrict__ history, const float* __restrict__ qkv,
+    const float* __restrict__ conv_w, const float* __restrict__ x, const uint16_t* __restrict__ wa,
+    const uint16_t* __restrict__ wb, const float* __restrict__ dt, const float* __restrict__ ssm_a,
+    const float* __restrict__ z, const float* __restrict__ gamma, float eps, int C, float* __restrict__ y,
+    int h_k, int h_v, int T, int t_begin, int t_out_begin, char* __restrict__ xq, int n_embed) {
+    __shared__ float hbs[3][kVerifyMaxT][S];      // this block's q, k and v channel groups, per token
+    __shared__ float part[4];
+    __shared__ float sk[S], sq[S];
+    __shared__ float red[RGv][S];
+    __shared__ float wsum[S * RGv / 32];
+    __shared__ float sgate[kVerifyMaxT], sbeta[kVerifyMaxT];
+    const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y;
+    const int tid = rg * S + col, lane = tid & 31, warp = tid >> 5;
+    const int qh = head % h_k;
+    const int qk = S * h_k;
+    // ---- the conv for the three channel groups this head's recurrence reads (q head qh, k head qh, v head head)
+    for (int which = 0; which < 3; ++which) {
+        const int c = which == 0 ? qh * S + col : (which == 1 ? qk + qh * S + col : 2 * qk + head * S + col);
+        for (int t = 0; t < T; ++t) {
+            const int gt = t_begin + t;
+            float yv = 0.0f, partial = 0.0f;
+            if (tid < S) {
+                float win[3];
+#pragma unroll
+                for (int j = 0; j < 3; ++j) {
+                    const int src = gt + j;
+                    win[j] = src < 3 ? history[c * 3 + src] : qkv[(size_t) (src - 3) * C + c];
+                }
+                const float v0 = win[0], v1 = win[1], v2 = win[2], xv = qkv[(size_t) gt * C + c];
+                const float sum = v0 * conv_w[c * 4] + v1 * conv_w[c * 4 + 1] + v2 * conv_w[c * 4 + 2] + xv * conv_w[c * 4 + 3];
+                yv = sum / (1.0f + __expf(-sum));
+                if (which < 2) {
+                    partial = yv * yv;
+                    for (int o = 16; o > 0; o >>= 1) partial += __shfl_xor_sync(0xffffffffu, partial, o);
+                }
+            }
+            if (tid < S && which < 2 && (tid & 31) == 0) part[tid >> 5] = partial;
+            __syncthreads();
+            if (tid < S) {
+                if (which < 2) yv *= rsqrtf(part[0] + part[1] + part[2] + part[3] + eps);
+                hbs[which][t][col] = yv;
+            }
+            __syncthreads();
+        }
+    }
+    // ---- alpha and beta for this head: ONE WARP A ROW, every 32nd element, the original order
+    if (warp < 2) {
+        const bool is_beta = warp == 1;
+        const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) head * n_embed);
+        float acc[kVerifyMaxT];
+#pragma unroll
+        for (int t = 0; t < kVerifyMaxT; ++t) acc[t] = 0.0f;
+        for (int j = lane; j < n_embed / 8; j += 32) {
+            const uint4 wv = __ldg(w4 + j);
+#pragma unroll
+            for (int t = 0; t < kVerifyMaxT; ++t) {
+                if (t >= T) break;
+                const float* xt = x + (size_t) t * n_embed;
+                const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
+                const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
+                float a = acc[t];
+                a = fmaf(__uint_as_float(wv.x << 16), xa.x, a); a = fmaf(__uint_as_float(wv.x & 0xffff0000u), xa.y, a);
+                a = fmaf(__uint_as_float(wv.y << 16), xa.z, a); a = fmaf(__uint_as_float(wv.y & 0xffff0000u), xa.w, a);
+                a = fmaf(__uint_as_float(wv.z << 16), xb.x, a); a = fmaf(__uint_as_float(wv.z & 0xffff0000u), xb.y, a);
+                a = fmaf(__uint_as_float(wv.w << 16), xb.z, a); a = fmaf(__uint_as_float(wv.w & 0xffff0000u), xb.w, a);
+                acc[t] = a;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < kVerifyMaxT; ++t) {
+            if (t >= T) break;
+            float a = acc[t];
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
+            if (lane != 0) continue;
+            if (is_beta) sbeta[t] = 1.0f / (1.0f + __expf(-a));
+            else {
+                const float v = a + dt[head];
+                const float sp = v > 20.0f ? v : log1pf(__expf(v));
+                sgate[t] = sp * ssm_a[head];
+            }
+        }
+    }
+    __syncthreads();
+    // ---- the recurrence and the output norm: the original body, thread for thread
+    const int value_dim = S * h_v;
+    const int n = T;
+    constexpr int RPGv = S / RGv;
+    float s[RPGv];
+    float* base = state + ((size_t) (rg * RPGv) * h_v + head) * S + col;
+    const size_t row_stride = (size_t) h_v * S;
+#pragma unroll
+    for (int r = 0; r < RPGv; ++r) s[r] = base[r * row_stride];
+    for (int t = 0; t < n; ++t) {
+        const int gt = t_begin + t;
+        __syncthreads();
+        if (tid < S) { sk[tid] = hbs[1][t][tid]; sq[tid] = hbs[0][t][tid]; }
+        __syncthreads();
+        const float g = __expf(sgate[t]);
+        float kv = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPGv; ++r) kv = fmaf(s[r], sk[rg * RPGv + r], kv);
+        red[rg][col] = kv;
+        __syncthreads();
+        float kv_col = 0;
+        for (int q = 0; q < RGv; ++q) kv_col += red[q][col];
+        const float delta = (hbs[2][t][col] - g * kv_col) * sbeta[t];
+        float o = 0.0f;
+#pragma unroll
+        for (int r = 0; r < RPGv; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPGv + r] * delta);
+            o = fmaf(s[r], sq[rg * RPGv + r], o);
+        }
+        __syncthreads();
+        red[rg][col] = o;
+        __syncthreads();
+        float oc = 0.0f, sq_part = 0.0f;
+        if (rg == 0) {
+            for (int q = 0; q < RGv; ++q) oc += red[q][col];
+            oc *= rsqrtf((float) S);
+            sq_part = oc * oc;
+        }
+        if (t < t_out_begin) continue;
+        for (int o2 = 16; o2 > 0; o2 >>= 1) sq_part += __shfl_xor_sync(0xffffffffu, sq_part, o2);
+        if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
+        __syncthreads();
+        if (rg == 0) {
+            float ss = 0;
+            for (int q = 0; q < S * RGv / 32; ++q) ss += wsum[q];
+            const float scale = rsqrtf(ss / (float) S + eps);
+            const float zz = z[(size_t) gt * value_dim + head * S + col];
+            const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+            const long long yidx = (long long) gt * value_dim + head * S + col;
+            y[yidx] = yv;
+            if (xq != nullptr) {
+                float amax = fabsf(yv), sum = yv;
+#pragma unroll
+                for (int o3 = 16; o3 > 0; o3 >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o3));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, o3);
+                }
+                const float dq = fminf(amax / 127.0f, 65504.0f);
+                const int8_t qb = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(yv / dq)));
+                char* blk = xq + (yidx / 32) * 36;
+                blk[4 + (yidx % 32)] = qb;
+                if (yidx % 32 == 0) *((__half2*) blk) = make_half2(dq, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < RPGv; ++r) base[r * row_stride] = s[r];
+}
+
+void gdn_mixer_fused(float* state, const float* history, const float* qkv, const float* conv_w, const float* x,
+                     const uint16_t* wa, const uint16_t* wb, const float* dt, const float* ssm_a, const float* z,
+                     const float* gamma, float eps, int C, float* y, int h_k, int h_v, int T, int t_begin,
+                     int t_out_begin, char* xq, int n_embed, void* stream) {
+    if (T < 1 || T > kVerifyMaxT) return;
+    const int RG = 4;
+    gdn_mixer_fused_kernel<4><<<(unsigned) h_v, dim3(S, RG), 0, static_cast<cudaStream_t>(stream)>>>(
+        state, history, qkv, conv_w, x, wa, wb, dt, ssm_a, z, gamma, eps, C, y, h_k, h_v, T, t_begin, t_out_begin, xq,
+        n_embed);
+}
+
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
                        int qk_heads, const float* x, const uint16_t* w_alpha, const uint16_t* w_beta, const float* dt,
                        const float* ssm_a, float* gate, float* beta, int n_embd, int h_v, int n_tok, float eps,

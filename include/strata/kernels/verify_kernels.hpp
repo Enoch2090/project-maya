@@ -41,6 +41,14 @@ void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
                          const int32_t* n_keep, void* stream, int t_out_begin = 0, void* xq_q8_1 = nullptr);
+/// The whole GDN mixer in ONE launch: conv, the alpha/beta projections, the recurrence, the output norm and the
+/// out-projection's q8_1 (`xq`, 36 bytes a block).  `t_begin` is the window's first token in `qkv`, `t_out_begin`
+/// the first one whose output is wanted (a replayed token updates the state only).  Same arithmetic and same
+/// summation order as the three kernels it replaces.
+void gdn_mixer_fused(float* state, const float* history, const float* qkv, const float* conv_w, const float* x,
+                     const uint16_t* wa, const uint16_t* wb, const float* dt, const float* ssm_a, const float* z,
+                     const float* gamma, float eps, int C, float* y, int h_k, int h_v, int T, int t_begin,
+                     int t_out_begin, char* xq, int n_embed, void* stream);
 /// Spin until *flag >= value (a mapped host flag).  The value is fixed at capture, so several rings can be
 /// outstanding at once (the split verify window keeps two).
 void wait_flag_ge(const uint32_t* flag, uint32_t value, void* stream);
