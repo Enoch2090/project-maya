@@ -882,3 +882,25 @@ flight while the other computes.  Acceptance is unchanged: token-identical outpu
 summation order is kept, and the repeat ablation to show the pass got cheaper.
 
 At 400 GB/s the two would be 0.7 and 3.1 ms instead of 6.7 and 14.1 - twenty of the forty-nine milliseconds.
+
+## The budget with the arithmetic right: the biggest item is the 28.7 ms nobody priced
+
+The dense projections are 48.55 MB a layer of weights and every token reads them, so 2.33 GB a token - not 0.29,
+that was a per-window figure read as per-token in the note above.  With that fixed:
+
+| item | ms a token | bytes a token | effective | verdict |
+| --- | --- | --- | --- | --- |
+| dense projections (qkv, z, o) | 6.67 | 2.33 GB | 350 GB/s | 47% of this card, ordinary |
+| routed experts | 14.1 | 1.24 GB | 88 GB/s | 12%, four times worse than the dense pass |
+| everything else (KV and attention, the GDN mixer, the router, the plan, the combine, hc read and write, the quantises) | **28.7** | ~0.6 GB | - | **the largest single item, never priced** |
+
+So the expert kernel is not the main target after all, and neither is the dense one.  The 28.7 ms of "everything
+else" moves under a gigabyte and costs more than the two big passes together: it is latency and overhead, not
+bandwidth, and it is where a token's time actually lives.  Pricing it needs the same repeat ablation applied one
+component at a time (the mixer, the hyper-connection read, the router, the attention), which is the next session's
+first job - the harness for it is the one used above, and the reference stream is /tmp/det1.out.
+
+Two measurements from this round stand as closed: staging the multi-column activation in shared memory (the same
+2.3 KB block was being re-read out of L2 by every warp) is bit-identical and neutral, ms_tok 49.65 against 49.5;
+four rows a warp in the expert kernels is bit-identical and 1% worse.  Both say the same thing the rest of the
+session said: the passes are not limited by how their bytes are fetched.
