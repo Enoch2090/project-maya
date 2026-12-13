@@ -988,6 +988,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
                 native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                if (std::getenv("MAYA_MTP_PROBE") != nullptr) {   // (diagnostic) the main head's input, for the
+                    // draft layer's `sample_` to be compared against at the same position
+                    float hm[4] = {0, 0, 0, 0};
+                    if (cudaMemcpy(hm, head_mixed_, sizeof hm, cudaMemcpyDeviceToHost) == cudaSuccess)
+                        std::fprintf(stderr, "head mixed: %.4f %.4f %.4f %.4f\n", hm[0], hm[1], hm[2], hm[3]);
+                }
             } catch (const std::exception& e) {
                 err = std::string("verify head: ") + e.what();
                 return false;
