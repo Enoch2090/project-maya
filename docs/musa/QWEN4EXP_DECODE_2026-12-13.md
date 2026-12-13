@@ -678,3 +678,22 @@ token is available if the instruction count per byte comes down - 20 to 25 tok/s
 is what the expert kernel rewrite has to be measured against, and it also means the earlier idea of wider loads
 alone is not the fix: packing four Q5_K blocks behind one instruction is, together with unpacking them in
 registers rather than one block at a time.
+
+## Correction: the expert path is not issue-bound either - it is stalling
+
+Counting the Q5_K dot as it is written: per expert 3840 rows x 2560 weights, each call covers 32 weights with
+about thirteen loads (2 of the weight's qs ints, 3 of scales, 8 of the activation) and about thirty instructions.
+That is 1.9 G loads and 4.7 G instructions a token, which at 20 tok/s is 38 G loads and 94 G instructions a
+second against the card's ~9.2 T lane-ops - under one percent of either.
+
+So the expert pass uses 34% of the DRAM bandwidth (108 of 316 GB/s), about 2% of the arithmetic, 0.4% of the load
+issue and 1% of the instruction issue.  Nothing is saturated, so it is stalling: the sixteen calls of a row
+accumulate into one register pair (a dependency chain), the qh path is a warp shuffle, and the scale loads are a
+few bytes from a different cache line than the qs they belong with.
+
+What that means for the rewrite, honestly: neither "wider loads" (measured, 8%) nor "fewer instructions"
+(counted, 1% already) is the fix.  The fixes that fit the measurements are the ones that remove dependencies and
+divergence per byte - more rows a warp so the activation loads and the shuffle are shared, and an accumulation
+with independent partial sums per row slice so the chain is not 16 deep.  Anything that gets the pass from 108 to
+around 300 GB/s takes the experts from 14.1 ms a token to about 5, which is 20 -> 24 tok/s; the number to beat is
+that 316 GB/s DRAM ceiling, measured on this card with a 512 MB working set.
