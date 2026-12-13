@@ -192,6 +192,65 @@ constexpr int TQ = TILE / 8 / 32;      // uint4 weight chunks per lane per tile
 // Step 2 of `gr_down_kernel` for T tokens.  One warp per row (so each lane accumulates the same chunks in the
 // same order as the single-token kernel); per tile the lane's 10 weight chunks are loaded BEFORE the activation
 // tile is staged, so the DRAM and L2 traffic are in flight together.
+// THE DOWN HALF'S GRID IS TOO SMALL: one warp a row over hc_lr rows is LR/WARPS = 40 blocks, 320 warps for the whole
+// card, and no arrangement of the bytes fixes that - the warps are not there to ask for them.  Splitting the K
+// dimension gives four blocks a row (D is four 2560-wide chunks) and 160 blocks; a second kernel adds the four
+// partials in a fixed order (not an atomic, so the value stays deterministic and the token stream stays
+// comparable).  research/mp22/hc_down_bench.mu measures the pair at 2.28x the single-block version.
+constexpr int kGrChunks = 4;        // D / TILE for this model (10240 / 2560)
+
+__global__ void __launch_bounds__(THREADS) gr_down_split_kernel(GrMulti m) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = m.T;
+    const bool inject_block = blockIdx.x == DOWN_BLOCKS;
+    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
+    const int chunk = blockIdx.y;
+    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC)) &&
+                        !(inject_block && chunk != 0);   // the inject rows are one chunk's worth
+    const int base = chunk * TILE;
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    float acc[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+    uint4 wv[TQ];
+    if (active) {
+#pragma unroll
+        for (int q = 0; q < TQ; ++q) wv[q] = __ldg(w4 + base / 8 + lane + 32 * q);
+    }
+#pragma unroll
+    for (int q = 0; q < TQ; ++q) {
+        const int j = lane + 32 * q;
+        if (!active) continue;
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k)
+            if (k < T) acc[k] += dot8(wv[q], m.xn + (size_t) k * (size_t) D + base + j * 8);
+    }
+    if (!active) return;
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        if (k >= T) continue;
+        const float v = warp_sum(acc[k]);
+        if (inject_block) {
+            if (lane == k && chunk == 0) m.a[k].inject_out[row] = v;
+        } else if (lane == k) {
+            m.a[0].partial[((size_t) chunk * kFusedGrMaxT + k) * LR + row] = v;
+        }
+    }
+}
+
+__global__ void gr_down_reduce_kernel(GrMulti m) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kFusedGrMaxT * LR) return;
+    const int k = i / LR, row = i - k * LR;
+    if (k >= m.T) return;
+    float s = 0.0f;
+#pragma unroll
+    for (int c = 0; c < kGrChunks; ++c) s += m.a[0].partial[((size_t) c * kFusedGrMaxT + k) * LR + row];
+    const float x = s / (float) HC;
+    m.a[k].lo[row] = x / (1.0f + __expf(-x));
+}
+
 __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
     extern __shared__ __align__(16) float tile[];   // [T][TILE]
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
@@ -350,6 +409,20 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         attr[dev] = true;
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
+    if (a[0].partial != nullptr) {
+        // the K split: four blocks a row, then the fixed-order reduce
+        gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+        gr_down_reduce_kernel<<<(kFusedGrMaxT * LR + 127) / 128, 128, 0, st>>>(m);
+        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 2, stream);
+        gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        const cudaError_t e2 = cudaGetLastError();
+        if (e2 != cudaSuccess) {
+            std::fprintf(stderr, "fused_gr_read_multi (split): %s\n", cudaGetErrorString(e2));
+            std::exit(1);
+        }
+        return;
+    }
     if (chunk_tok >= n_tok) {
         gr_down_multi_kernel<<<DOWN_BLOCKS + 1, THREADS, (size_t) n_tok * TILE * sizeof(float), st>>>(m);
     } else {
