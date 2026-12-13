@@ -1323,3 +1323,28 @@ On the final build, the two things that matter beyond the token stream:
 
 Both the expert fragment sharing and the hyper-connection K split are reversible at run time (MAYA_GU_SHARE=0,
 MAYA_HC_SPLIT=0), so a future session can A/B either one on the same binary.
+
+## What is closed after tonight, and what 42 tok/s would actually take
+
+Tested and closed on the final build (two cards, 32K, 128 tokens):
+
+| lever | result |
+| --- | --- |
+| the expert gate/up re-unpacking a fragment per entry | **fixed**: 14.1 -> 4.95 ms, +22% decode |
+| the hyper-connection down kernel's 40-block grid | **fixed**: 6.08 -> 3.33 ms, +2.9% decode |
+| the multi-column GEMV re-reading its activation tile | fixed, +1% |
+| forcing the two-card pipelined window (MAYA_GLM_WIN_PIPE=1) | 39.30 against 39.49 ms, nothing |
+| widening the window past eight tokens | the cap is the model's MTP block (D.block() - 1), not a constant |
+| the request's `spec=` | parsed but does not reach this path |
+| every weight-streaming pass | now 250-380 GB/s, all in one band |
+
+So the single-stream decode sits at 25.3-25.6 tok/s against 20.0, and the remaining 22 ms of it is the per-window
+fixed cost plus the latency of thirty-odd small kernels per layer - none of them individually expensive, which is
+why every pass-level probe came back small.
+
+The honest reading of the 42 tok/s target: at a batch of one, each weight byte is used for at most the eight
+positions of a window, so the ceiling is the weight traffic over the band this engine reaches.  Getting past it needs
+more positions per weight read, and with the speculation already at the model's block limit that means more than one
+sequence in flight - a multi-stream decode - not another kernel.  That is worth saying plainly because it changes
+what the next session should build: concurrent sequences amortise the same weights across their windows, which is
+the only remaining factor of two this arithmetic leaves.
