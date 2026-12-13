@@ -1285,3 +1285,29 @@ So the change to make in `fused_gr.cu` is now measured before it is written: fou
 deterministic reduce, `lo` and the swiglu epilogue unchanged.  In the engine the down half is a part of the 6.08 ms
 a token the pair costs, so this is roughly 1.5-2 ms a token - four to five percent of the decode - and it is the
 smallest change left with a measured payoff.
+
+## After the K split, no pass is out of line with its peers
+
+Re-priced the fused GR read on the build with the split: ms_tok 45.89 at three passes against 39.24 at one, so
+**3.33 ms a token** where it was 6.08 before.  Its traffic is 1.26 GB a token, so that is **378 GB/s** - the same
+band as the dense projections (350) and what the card does in this engine.  The split took 2.75 ms off it, which is
+the 2.9% the decode moved.
+
+With the experts at 4.95 ms for 1.24 GB (250 GB/s), the pass table now reads:
+
+| pass | ms a token | GB/s |
+| --- | --- | --- |
+| experts | 4.95 | 250 |
+| fused GR read | 3.33 | 378 |
+| dense projections | 2.93 | ~790 of their own bytes, 350 effective |
+| plan, head, mixer, QSA, router, combine, k/v append | 5.8 together | - |
+
+Every weight-streaming pass is between 250 and 380 GB/s.  Nothing is four times out of line the way the expert
+gate/up was (88) and the GR down kernel was (207); both were fixed by removing repeated work and by giving the grid
+enough blocks, and both are now ordinary.
+
+So the remaining ~22 ms of a 39.2 ms token is the per-window fixed cost and the latency of the thirty-odd small
+kernels a layer runs, none of which is individually large when priced.  That is a different kind of problem - the
+chain is long and each link is fast - and it needs either a profiler or a redesign of how the layer is scheduled,
+not another pass-level fix.  The two knobs that produced today's 28% are both in the tree and both reversible
+(MAYA_GU_SHARE, MAYA_HC_SPLIT).
