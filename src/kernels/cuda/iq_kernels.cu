@@ -669,6 +669,34 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
 #undef MAYA_GU_HALF
 }
 
+// swiglu + q8_1 in one kernel: `h` is kept (the caller's scratch) and `y` gets the quantised form the down
+// product reads.  The quantisation is quantize_q8_1_kernel's, block for block.
+__global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                    float* __restrict__ h, block_q8_1* __restrict__ y, float limit, long long n) {
+    const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    float hv;
+    if (limit == INFINITY) {
+        const float g = gate[i];
+        hv = (g / (1.0f + __expf(-g))) * up[i];
+    } else {
+        const float g = fminf(gate[i], limit);
+        const float u = fminf(fmaxf(up[i], -limit), limit);
+        hv = (g / (1.0f + expf(-g))) * u;
+    }
+    h[i] = hv;
+    float amax = fabsf(hv), sum = hv;   // the very reduction quantize_q8_1_kernel does
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = fminf(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(hv / d)));
+    const long long ib = i / 32, iqs = i % 32;
+    y[ib].qs[iqs] = q;
+    if (iqs == 0) y[ib].ds = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
 __global__ void swiglu_entries_kernel(const float* __restrict__ gate, const float* __restrict__ up, float* __restrict__ h,
                                       float limit, long long n) {
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
@@ -1282,8 +1310,10 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     }
     check("native_expert_grouped/gu");
     const long long nh = (long long) cap_entries * L.n_ff;
-    swiglu_entries_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, swiglu_limit, nh);
-    quantize_q8_1_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(h, hq, nh);
+    // One launch, not two: the swiglu result is quantised in the same kernel (a warp already holds one 32-value
+    // block, which is what the q8_1 reduction needs).  This is the first of the per-layer fusions: the expert
+    // path was gu, swiglu, quantise, down, and the middle two are the same data twice.
+    swiglu_quant_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, swiglu_limit, nh);
     const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
     switch (L.d_type) {
         case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
