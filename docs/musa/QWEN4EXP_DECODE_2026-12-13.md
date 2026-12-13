@@ -655,3 +655,26 @@ traffic and the experts are a third of it.
 
 Also priced the same way: one pass of the GDN recurrence costs 0.4-0.8 ms a token (1-1.6%), so the parallel-scan
 rewrite was never worth it - recorded so nobody does it.
+
+## The experts are issue-bound, not bandwidth-bound (micro-benchmark, 512 MB working set)
+
+Read the same 512 MB with the three patterns the expert dot could use, so the reads come from DRAM and not from
+L2 (a 3 MB blob re-read lands in cache and measured 316 GB/s for every pattern - the first attempt at this was
+wrong for that reason):
+
+| pattern | DRAM |
+| --- | --- |
+| four bytes a lane (what the expert dot does) | 316 GB/s |
+| sixteen bytes a lane | 340 GB/s |
+| sixteen bytes, four rows a warp | 281 GB/s |
+
+The width is worth 8%, not four times.  And the expert path itself runs at 108 GB/s - a third of the ceiling -
+while using about 2% of the card's arithmetic.  Neither saturated, so it is instruction issue: too many
+instructions for the bytes each one moves, from the dequantise-and-dot structure (a warp a row, ten Q5_K blocks
+a row, five bytes a lane a block, every block unpacked with ~300 operations for 256 weights).
+
+The ceiling that follows: 1.52 GB a token at 316 GB/s is 4.8 ms, against the 14.1 the pass costs, so about 9 ms a
+token is available if the instruction count per byte comes down - 20 to 25 tok/s with nothing else changed.  That
+is what the expert kernel rewrite has to be measured against, and it also means the earlier idea of wider loads
+alone is not the fix: packing four Q5_K blocks behind one instruction is, together with unpacking them in
+registers rather than one block at a time.
