@@ -1198,3 +1198,26 @@ norm and rope, its row copies and gate apply, gr_write, the embedding gather and
 per-window work that the T ladder put at about 6 ms a token (the two prompt GEMMs, the drafter, the handoff, the
 graph launch).  The hyper-connection read is the first thing to look at with the bench method, since it is now the
 largest pass and it streams bf16 at 318 GB/s where the card does 748.
+
+## The one structural lever left: more drafts per window, and why the knobs do not reach it
+
+The window is what costs; the tokens it yields are what the drafter proposes.  Seventeen windows for 128 generated
+tokens and 109 drafts is 7.5 tokens a window at 98% acceptance, so the decode already runs on the drafter's back -
+and a window that yielded fifteen tokens instead of seven would nearly double the throughput for well under double
+the cost, because a window's weight traffic does not grow with the tokens it carries.
+
+Tried, and closed:
+
+- raising `kFusedGrMaxT` and `kVerifyMaxT` from 8 to 16 (both header copies) compiles and runs unchanged - 17
+  windows, 24.6 tok/s, same 107 of 109 drafts.  The window size is not what limits the drafts.
+- the request's `spec=6` and `spec=15` produce identical results: 17 windows, 107 of 109 drafts, 24.3 against 24.4
+  tok/s.  The GEN line's `spec=` is parsed (`generate.cpp:4515`) but does not reach this path.
+
+So the draft count is fixed inside the drafter's pipeline: `glm_dflash.cu` around line 2177 sets `n_max` and caps it
+with `kSplitDrafts = 4` on the batched-split path and `kPipeMax - 1` on the pipelined one, and `p_min` defaults to
+0.95 so a draft is only taken at near-certainty.  Raising those three - `n_max`, the `kPipeMax` slot count, and
+lowering `p_min` - is the change that would get fifteen tokens a window, and it needs the window buffers (raised to
+16 and already compiling) plus a check that each draft slot still lands in its own position.
+
+That is the first thing to do next: it is worth roughly double, and unlike everything else measured today it is a
+scheduling decision rather than a kernel rewrite.
