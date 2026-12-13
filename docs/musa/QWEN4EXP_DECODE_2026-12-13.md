@@ -697,3 +697,24 @@ divergence per byte - more rows a warp so the activation loads and the shuffle a
 with independent partial sums per row slice so the chain is not 16 deep.  Anything that gets the pass from 108 to
 around 300 GB/s takes the experts from 14.1 ms a token to about 5, which is 20 -> 24 tok/s; the number to beat is
 that 316 GB/s DRAM ceiling, measured on this card with a 512 MB working set.
+
+## Five hypotheses about the expert pass, all falsified by measurement
+
+The pass costs 14.1 ms a token (repeat ablation).  What it is not:
+
+| hypothesis | test | result |
+| --- | --- | --- |
+| DRAM bandwidth | 1.52 GB a token at 108 GB/s against a measured 316 GB/s ceiling | 34% used, so no |
+| arithmetic | 7 G ops a token against ~9 T lane-ops | ~2% used, so no |
+| load-issue | 1.9 G loads a token | ~0.4%, so no |
+| instruction issue | 4.7 G instructions a token | ~1%, so no |
+| parallelism | two warps a row, halving the chain per warp (hard-coded probe) | ms_tok 50.27 against 49.5, no |
+
+So the expert kernels stall on something none of those tests can see, and on MUSA there is no profiler of the
+kind that would show it (no ncu).  The one thing that is certain is the size: 14.1 of 49.5 ms, 28% of a token,
+and the only lever measured to move it is fewer bytes (a smaller quantisation tier, which this box does not
+have) or reading each blob once for more tokens (the window already routes about 1.5 tokens to each expert, and
+the grouped kernel does read a row once for all its entries).
+
+That is where the two-card decode stands: 20.0 tok/s, every engineering lever tried and measured, the expert pass
+the largest single item and unexplained beyond its size.
