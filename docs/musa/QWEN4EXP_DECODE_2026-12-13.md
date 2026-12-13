@@ -1379,3 +1379,37 @@ of the 29.5 s any of those take.  So the honest statement is: prefill is at 1104
 and nobody knows yet which part of a prefill step accounts for the difference.  Establish that (a stamp or a
 component ablation on the prompt path, the same method used for decode) before writing a GEMM - the vendor call
 being in place means the defect, if there is one, is more likely in what surrounds it.
+
+## The prefill profile, from the engine's own phase timer (MAYA_PREFILL_TIMING=1)
+
+The engine already had a per-phase event timer on the prompt path; nobody had read it.  One 32K prefill, one card's
+half (layers 0-24, 32767 tokens, GPU timeline 29999 ms):
+
+| phase | ms | share |
+| --- | --- | --- |
+| **qsa attn** | **10632** | **35.4%** |
+| gemm gate/up | 2548 | 8.5% |
+| embed+steps | 2539 | 8.5% |
+| gdn recurrence | 1984 | 6.6% |
+| hc read | 1514 | 5.0% |
+| qsa select | 1456 | 4.9% |
+| wait copy | 1397 | 4.7% |
+| qsa proj | 1395 | 4.6% |
+| dequant | 1169 | 3.9% |
+| gdn | 1060 | 3.5% |
+| combine | 959 | 3.2% |
+| gemm down | 924 | 3.1% |
+| router+shared | 374, gather 523, gdn out proj 531, host grouping 655, ple 185, conv+gates 151 | the rest |
+
+So the prompt path is **not GEMM-bound**: the two GEMMs are 11.6% between them, and the sparse attention is three
+times either.  The earlier note guessing a "15% of tensor peak GEMM rewrite" was wrong in the direction it pointed -
+the vendor GEMM is fine, the attention is what costs.
+
+Its shape is what the number says: each query attends to its selected cells, so the work is a gather over the KV
+pool times a small matmul, and 10.6 s of it cannot be matmul (a few hundred GFLOP).  It is the gather's bandwidth and
+latency.  `MAYA_PROMPT_ATTN_OLD=1` (the decode attention, 32 queries at a time) is 20% slower (878 against 1108
+tok/s), so the tensor-core path is the right one and this is a kernel to write, not a switch to flip.
+
+That is the prefill target's real address: 35% of the path, at a rate that is nowhere near compute-bound.  The same
+question the two decode fixes answered - "is the same data fetched more than once" - applies to a cell gather, and
+that is where to look first.
