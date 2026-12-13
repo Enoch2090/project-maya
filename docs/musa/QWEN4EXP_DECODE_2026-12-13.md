@@ -1038,3 +1038,32 @@ identical).  The down kernel can take the same shape afterwards (IQ4_NL, 360-byt
 
 Everything else measured on this bench is closed: ILP, the min term, wider loads, shared-memory staging, four rows
 a warp, block granularity.  The bench is the place to try the next idea, not the engine.
+
+## After the shared-fragment fix: the expert pass is 5.2 ms, and the budget re-priced
+
+Repeat ablation on the current build (same inputs, same output, so the token stream is unchanged):
+
+- expert pass: ms_tok 45.19 at two passes against 40.02 at one -> **5.17 ms a token**, from 14.1 before the fix.
+  That is 2.7x, better than the bench's 1.35x, because in the engine the per-entry re-read was also going through
+  a colder cache than the bench's single-entry loop.
+
+The budget now reads, in ms a token of the 40.0:
+
+| item | before | now |
+| --- | --- | --- |
+| routed experts | 14.1 | **5.2** |
+| dense projections | 6.67 | 6.67 |
+| hyper-connection read | 3.96 | 3.96 |
+| QSA (indexer, top-k, attention) | 1.93 | 1.93 |
+| output head | 1.57 | 1.57 |
+| combine, router, recurrence, appends | 2.79 | 2.79 |
+| everything else (norms, quantises, gr_write, the plan's waits, the embedding, the sampling) | 18.5 | ~17.9 |
+| **total** | 49.5 | **40.0** |
+
+So the largest single pass is now the dense projections at 350 GB/s - which is the ordinary rate for this engine,
+not an anomaly - and the next largest item is the 17.9 ms spread over the small per-layer kernels, which is where a
+token's time now lives.  The expert kernels are no longer the target they were.
+
+What to look at next with the bench: the dense projections' 350 GB/s against the card's 748 for the same rows.  It
+is the same question the expert pass answered - is one weight fragment being unpacked more than once - and the
+answer for the experts was yes, three times over.
