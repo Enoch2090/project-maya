@@ -421,3 +421,22 @@ To reach 42 tok/s (23.8 ms a token) the serial chain has to fall from 41.3 ms to
 0.35 ms a layer instead of 0.86.  That is the only target with enough room in it, and it is a different set
 of kernels from the ones fused so far: per layer, per position, the GDN step (conv + ab + state + norm),
 the QSA attention and its indexer, the router, the combine, and the hyper-connection read and write.
+
+
+## Two more levers measured and closed on two cards
+
+**Every expert resident (and so no doorbell) is impossible here, by arithmetic.**  `--expert-cache 12288`
+on the two-card split (24 layers a card) needs 24 x 512 x 3.17 MB = 39 GB of expert pool; the process could
+only take 12057 slots (35.65 GiB) and filled 11645 of its 12288 profiled pairs, which left the hit rate at
+99.1%, added 4.8 ms a token of RAM fetches and measured 16.5 tok/s against the 20.7 baseline.  The three-card
+split fits because 16 layers a card is 26 GB.  So on two cards with the Q5_K_M experts the host plan and its
+doorbell stay, and the 0.18 ms a layer of "VRAM hits" plus the 0.06-0.18 of "waitA" cannot be removed this way.
+
+**The CPU pool width makes no difference.**  --pool-workers 3, 4 and 6 measured 16.6, 16.6 and 16.5 tok/s in
+back-to-back runs.  (Those runs generated 48 tokens, so the absolute number is not comparable with the
+128-token baselines - only the equality across the three is the result.)
+
+State of the two-card decode, unchanged: 20.0-20.9 tok/s at 32K, 923-1110 tok/s prefill.  The serial chain is
+41.3 ms of a 47-48 ms token and the pieces inside it that are left are hc-read1+router (0.11 ms a layer),
+shared+quant (0.10) and the per-position GDN steps (0.08), about 0.3 ms a layer that is still reducible by
+fusion; the rest of the chain is the doorbell plan above, which needs a smaller expert or a third card.
