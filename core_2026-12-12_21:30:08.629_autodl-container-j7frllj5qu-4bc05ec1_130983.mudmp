@@ -1,0 +1,63 @@
+[2026-12-12_21:30:08.629] pid:130983, Application: /tmp/dense_bw encountered MUSA_ERROR_ILLEGAL_ADDRESS in stream 2 of context 1 of device 0 when executing a command of type Command Dispatch at void strata::kernels::(anonymous namespace)::native_small_mmvq_kernel<strata::kernels::(anonymous namespace)::Q80Block, 8, false>(strata::kernels::<<<{10240, 1, 1}, {32, 4, 1}>>>(anonymous namespace)::Q80Block const* 0x0000000109580000, strata::kernels::(anonymous namespace)::Q81Block const* 0x000000010ae80000, float* 0x000000010ae80b80, int 0x00000a00, int 0x00002800)
+ExceptionType: IllegalAddress
+Schedule Info: ccbToken:0x0000000166a96445, pageTableRootAddr:0x000000051c4b0000, in process 292792 of Compute queue
+Device Info: PCIe Domain:0000, Bus:28, Device:00, Function:00 (MTT S4000) 
+Core[0]-MMU:[0x011f00010afd6e09|0x00004247],QMASK:1,BIF:4(MPX1 TEXAS0) Reading from 0x00010afd6e00, L1(IP0 MP), Fault (Page Table)
+Core[1]-MMU:[0x031f00010afc8f09|0x00008682],QMASK:1,BIF:8(MPX2 TEXAS0) Reading from 0x00010afc8f00, L1(IP1 MP), Fault (Page Table)
+Core[2]-MMU:[0x031f00010afcb989|0x0000d2d4],QMASK:1,BIF:13(MPX3 TEXAS1) Reading from 0x00010afcb980, L1(IP1 MP), Fault (Page Table)
+Core[3]-MMU:[0x031f00010afde309|0x000052f3],QMASK:1,BIF:5(MPX1 TEXAS1) Reading from 0x00010afde300, L1(IP1 MP), Fault (Page Table)
+Core[4]-MMU:[0x031f00010afc0509|0x0000112f],QMASK:1,BIF:1(MPX0 TEXAS1) Reading from 0x00010afc0500, L1(IP1 MP), Fault (Page Table)
+Core[5]-MMU:[0x031f00010afd3989|0x0000025d],QMASK:1,BIF:0(MPX0 TEXAS0) Reading from 0x00010afd3980, L1(IP1 MP), Fault (Page Table)
+
+pc=0x380, pid:130983 device 0 kernel name:_ZN6strata7kernels12_GLOBAL__N_124native_small_mmvq_kernelINS1_8Q80BlockELi8ELb0EEEvPKT_PKNS1_8Q81BlockEPfii
+mu-wrn: The musaasm can not be opened, if you want to disassemble mp shaders, you should install it.
+warp status:ACTIVE READY, [mpc, mp, wave]:
+[3, 3, 009]	
+pc=0x464, pid:130983 device 0 kernel name:_ZN6strata7kernels12_GLOBAL__N_124native_small_mmvq_kernelINS1_8Q80BlockELi8ELb0EEEvPKT_PKNS1_8Q81BlockEPfii
+mu-wrn: The musaasm can not be opened, if you want to disassemble mp shaders, you should install it.
+warp status:ACTIVE READY, [mpc, mp, wave]:
+[3, 3, 007]	
+pc=0x1e4, pid:130983 device 0 kernel name:_ZN6strata7kernels12_GLOBAL__N_124native_small_mmvq_kernelINS1_8Q80BlockELi8ELb0EEEvPKT_PKNS1_8Q81BlockEPfii
+mu-wrn: The musaasm can not be opened, if you want to disassemble mp shaders, you should install it.
+warp status:WAIT FC ZERO, [mpc, mp, wave]:
+[0, 2, 004]	[0, 2, 011]	[0, 2, 012]	[0, 3, 000]	[0, 3, 001]	[0, 3, 002]	[0, 3, 007]	[0, 3, 008]
+[0, 3, 009]	[0, 3, 013]	[1, 4, 002]	[1, 4, 003]	[1, 4, 004]	[1, 4, 005]	[1, 4, 006]	[1, 4, 011]
+[1, 5, 001]	[1, 5, 002]	[1, 5, 003]	[1, 5, 010]	[1, 5, 011]	[2, 6, 001]	[2, 6, 002]	[2, 6, 003]
+[2, 6, 004]	[2, 6, 005]	[2, 6, 006]	[2, 7, 003]	[2, 7, 004]	[2, 7, 008]	[3, 2, 000]	[3, 3, 013]
+[4, 0, 001]	[4, 0, 002]	[4, 0, 011]	[4, 0, 012]	[4, 1, 012]	[5, 0, 001]	[5, 0, 002]	[5, 0, 003]
+[5, 0, 004]	[5, 0, 014]	[5, 0, 015]	[5, 1, 004]	[5, 1, 005]	[5, 1, 011]	[5, 1, 012]	[5, 1, 013]
+[5, 1, 014]	
+pc=0x474, pid:130983 device 0 kernel name:_ZN6strata7kernels12_GLOBAL__N_124native_small_mmvq_kernelINS1_8Q80BlockELi8ELb0EEEvPKT_PKNS1_8Q81BlockEPfii
+mu-wrn: The musaasm can not be opened, if you want to disassemble mp shaders, you should install it.
+warp status:WAIT FC ZERO, [mpc, mp, wave]:
+[0, 2, 007]	[0, 3, 005]	[0, 3, 010]	[0, 3, 011]	[0, 3, 015]	[1, 4, 000]	[1, 4, 007]	[1, 4, 012]
+[1, 4, 013]	[1, 4, 014]	[1, 4, 015]	[1, 5, 005]	[1, 5, 007]	[2, 6, 007]	[2, 6, 011]	[2, 6, 012]
+[2, 7, 009]	[2, 7, 010]	[3, 2, 003]	[3, 2, 004]	[3, 2, 005]	[3, 2, 006]	[3, 2, 011]	[3, 3, 004]
+[3, 3, 005]	[3, 3, 006]	[3, 3, 008]	[3, 3, 014]	[4, 0, 003]	[4, 0, 013]	[4, 0, 014]	[4, 1, 005]
+[4, 1, 006]	[4, 1, 013]	[4, 1, 014]	[4, 1, 015]	[5, 0, 000]	[5, 0, 012]	[5, 0, 013]	[5, 1, 000]
+[5, 1, 001]	[5, 1, 015]	
+pc=0x648, pid:130983 device 0 kernel name:_ZN6strata7kernels12_GLOBAL__N_124native_small_mmvq_kernelINS1_8Q80BlockELi8ELb0EEEvPKT_PKNS1_8Q81BlockEPfii
+mu-wrn: The musaasm can not be opened, if you want to disassemble mp shaders, you should install it.
+warp status:WAIT WFC ZERO, [mpc, mp, wave]:
+[0, 2, 005]	[0, 2, 006]	[2, 7, 000]	[3, 2, 001]	[3, 2, 002]	
+pc=0x26c, pid:130983 device 0 kernel name:_ZN6strata7kernels12_GLOBAL__N_124native_small_mmvq_kernelINS1_8Q80BlockELi8ELb0EEEvPKT_PKNS1_8Q81BlockEPfii
+mu-wrn: The musaasm can not be opened, if you want to disassemble mp shaders, you should install it.
+warp status:WAIT FC ZERO, [mpc, mp, wave]:
+[0, 2, 003]	[1, 4, 001]	[1, 4, 008]	[1, 4, 009]	[1, 4, 010]	[1, 5, 000]	[2, 6, 000]	[2, 6, 010]
+[2, 7, 014]	[2, 7, 015]	[3, 2, 009]	[3, 2, 010]	[3, 2, 015]	[3, 3, 000]	[3, 3, 001]	[3, 3, 002]
+[3, 3, 003]	[3, 3, 010]	[3, 3, 011]	[3, 3, 012]	[3, 3, 015]	[4, 0, 000]	[4, 0, 008]	[4, 0, 009]
+[4, 0, 010]	[4, 1, 003]	[4, 1, 004]	[4, 1, 010]	[4, 1, 011]	[5, 1, 002]	[5, 1, 003]	
+pc=0x388, pid:130983 device 0 kernel name:_ZN6strata7kernels12_GLOBAL__N_124native_small_mmvq_kernelINS1_8Q80BlockELi8ELb0EEEvPKT_PKNS1_8Q81BlockEPfii
+mu-wrn: The musaasm can not be opened, if you want to disassemble mp shaders, you should install it.
+warp status:WAIT FC ZERO, [mpc, mp, wave]:
+[0, 2, 000]	[0, 2, 001]	[0, 2, 002]	[0, 2, 008]	[0, 2, 009]	[0, 2, 010]	[0, 2, 013]	[0, 2, 014]
+[0, 2, 015]	[0, 3, 006]	[0, 3, 012]	[0, 3, 014]	[1, 5, 008]	[1, 5, 009]	[1, 5, 012]	[1, 5, 013]
+[1, 5, 014]	[1, 5, 015]	[2, 6, 008]	[2, 6, 009]	[2, 6, 013]	[2, 6, 014]	[2, 6, 015]	[2, 7, 001]
+[2, 7, 002]	[2, 7, 005]	[2, 7, 006]	[2, 7, 007]	[2, 7, 011]	[2, 7, 012]	[2, 7, 013]	[3, 2, 007]
+[3, 2, 008]	[3, 2, 012]	[3, 2, 013]	[3, 2, 014]	[4, 0, 004]	[4, 0, 005]	[4, 0, 006]	[4, 0, 007]
+[4, 0, 015]	[4, 1, 000]	[4, 1, 001]	[4, 1, 002]	[4, 1, 007]	[4, 1, 008]	[4, 1, 009]	[5, 1, 009]
+[5, 1, 010]	
+[2026-12-12_21:30:08.644] pid:130983, Application: /tmp/dense_bw encountered MUSA_ERROR_ILLEGAL_ADDRESS in stream 0 of context 1 of device 0 when executing a command of type Command Memcpy
+ExceptionType: None
+Device Info: PCIe Domain:0000, Bus:28, Device:00, Function:00 (MTT S4000) 
+

@@ -963,3 +963,26 @@ So the concrete next step is a rewrite of the expert gate/up and down kernels in
 rows a warp with independent accumulators, the activation block staged once, and the K loop giving the scheduler
 something to overlap.  The peer numbers are the target (318-350 GB/s), 14.1 -> ~3.6 ms, and the repeat ablation is
 the acceptance measurement - with the token stream as the correctness gate.
+
+## The expert pattern reaches 630 GB/s standalone - the cost is the Q5_K unpack
+
+`research/mp22/expert_gemv_pattern_bench.mu` runs the engine's exact expert-GEMV access pattern against variants on
+a 1.08 GB pool so nothing is cached:
+
+| pattern | GB/s |
+| --- | --- |
+| the engine's current one: one sub-warp a row, ten 176-byte blocks, eight bytes a lane | **630.7** |
+| sixteen bytes a lane | 744.0 |
+| four rows a warp, sixteen bytes a lane | 673.1 |
+
+The engine measures 88 GB/s for the same pass.  So the traffic pattern is not the cost, and no variant of it is
+worth porting - which is what the six neutral in-engine changes said, now with the isolated number behind them.
+
+What is left is the Q5_K unpack and its dp4a chain, and the way to work on it is the way the EXP4 GEMM work did:
+measure the real dot on a standalone bench, then walk it up one change at a time there, and only port a variant
+that beats the current one on the bench.  In-engine measurement cannot resolve it.
+
+The next thing to try on that bench, in order: (a) the two-lane use of one weight (VDR 2) - a load and a shuffle
+instead of a duplicated load; (b) the qh path, which is already a shuffle; (c) `__dp4a` grouping so four
+independent accumulator chains exist per row instead of one; (d) the scale unpack, which the roofline document's
+"branch-free scale unpacking" note made cheaper in the COPY path and which is still here in full.
