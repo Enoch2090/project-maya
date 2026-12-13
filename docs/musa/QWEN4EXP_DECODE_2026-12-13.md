@@ -986,3 +986,30 @@ The next thing to try on that bench, in order: (a) the two-lane use of one weigh
 instead of a duplicated load; (b) the qh path, which is already a shuffle; (c) `__dp4a` grouping so four
 independent accumulator chains exist per row instead of one; (d) the scale unpack, which the roofline document's
 "branch-free scale unpacking" note made cheaper in the COPY path and which is still here in full.
+
+## The standalone ladder for the expert dot, and what it now points at
+
+`research/mp22/expert_gemv_real_dot_bench.mu` (build line in the file) runs the engine's real `vec_dot_q5_K_q8_1`
+loop on the engine's shape, 1.08 GB of blobs, and variants of it one change each:
+
+| variant | GB/s |
+| --- | --- |
+| the engine's access pattern, loads and nothing else | 484.3 |
+| the real dot | 179.2 |
+| the real dot with the min term read from the q8_1 sum instead of a second dp4a | 182.0 |
+| the real dot with two independent accumulator chains | 179.4 |
+| the real dot with four | 172.7 |
+
+So the unpack and its dp4a chain cost 2.7x against the same loads, and neither ILP nor the cheaper min term moves it:
+at 1.1 instructions a weight the dot is not instruction-bound in bulk, it is bound by the chain each lane runs.
+
+More useful than the ceiling: the engine gets **88 GB/s where the bench gets 179** for the same dot.  The bench has
+one entry per expert; the engine's `native_gu_kernel` loops the group's entries and re-reads the same weight
+fragment for each of them, about 1.5 entries an expert on this window.  The CPU side already avoids this -
+`s2_expert_vnni_multi`'s header says "the blob is read and its codes unpacked ONCE per block for all tokens" - and
+the GPU side does not.
+
+That is the next change, and it needs no new arithmetic: load the weight fragment once per (row, block) and dot it
+with every entry of the group before moving on, keeping the per-entry accumulation order so the output stays
+token-identical.  Expected from the measurement: about 1.5x on the pass (14.1 -> ~9.4 ms a token), 20 -> 22.6
+tok/s, with the same bench kept as the way to check the next step after it.
