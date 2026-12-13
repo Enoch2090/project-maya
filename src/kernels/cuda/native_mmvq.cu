@@ -1177,6 +1177,11 @@ __global__ void native_mmvq_multi_rows_kernel(const typename F::Block* __restric
     const int row0 = (int(blockIdx.x) * WARPS + warp) * ROWS;
     const int blocks_per_row = n_in / F::DIV;
     const int x_stride = n_in / Q8K;
+    // THE ACTIVATION BLOCK IS THE SAME FOR EVERY WARP OF THE BLOCK and does not fit in L1 (eight columns of a
+    // 2560-value row is 72 KB), so it is staged in shared memory once an iteration instead of being re-read out of
+    // L2 by every warp.  With ROWS rows a warp an SM re-reads it 2560/ROWS times a launch otherwise.
+    extern __shared__ char shraw[];
+    Q81Block* sh = reinterpret_cast<Q81Block*>(shraw);
     float s[ROWS][NCOLS];
 #pragma unroll
     for (int r = 0; r < ROWS; ++r)
@@ -1186,9 +1191,15 @@ __global__ void native_mmvq_multi_rows_kernel(const typename F::Block* __restric
         const int kbx = k / F::T;
         const int kqs = F::kqs(k % F::T);
         const int bq8 = F::bq8off(kqs);
+        // (all threads of the block are at the same kbx: k = lane + 32*i and T = 32, so kbx = i)
+        for (int i = (int) threadIdx.x; i < NCOLS * F::KBY; i += WARPS * WARP) {
+            const int col = i / F::KBY, blk = i % F::KBY;
+            sh[i] = x[(std::size_t) col * x_stride + (std::size_t) kbx * F::KBY + blk];
+        }
+        __syncthreads();
         typename F::A a[NCOLS];
 #pragma unroll
-        for (int j = 0; j < NCOLS; ++j) a[j] = F::loadact(x + (std::size_t) j * x_stride + (std::size_t) kbx * F::KBY, bq8, kqs);
+        for (int j = 0; j < NCOLS; ++j) a[j] = F::loadact(sh + (std::size_t) j * F::KBY, bq8, kqs);
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
             const int row = row0 + r;
@@ -1197,6 +1208,7 @@ __global__ void native_mmvq_multi_rows_kernel(const typename F::Block* __restric
 #pragma unroll
             for (int j = 0; j < NCOLS; ++j) s[r][j] += F::applya(wv, a[j]);
         }
+        __syncthreads();
     }
 #pragma unroll
     for (int r = 0; r < ROWS; ++r)
@@ -1226,7 +1238,8 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         if constexpr (requires { F::share_act; }) {
             constexpr int R = 4;   // rows a warp (4 warps a block, so 16 rows a block)
             const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R - 1) / (WARPS * R));
-            native_mmvq_multi_rows_kernel<F, NCOLS, R><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+            const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
+            native_mmvq_multi_rows_kernel<F, NCOLS, R><<<blocks, WARPS * WARP, shbytes, s>>>(w, x, y, n_in, n_out);
         } else {
             const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
             native_mmvq_multi_row_kernel<F, NCOLS><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
