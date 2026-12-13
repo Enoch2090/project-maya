@@ -1123,3 +1123,19 @@ Two places not to spend time: the dense projections (350 GB/s, ordinary, and its
 fragment across eight columns) and anything about how bytes are moved.  Six variants of that were measured neutral
 in this session, and the expert pass only responded when the repeated work was removed, not when the loads were
 widened.
+
+## Where the repeat ablation does not apply (the mixer is stateful)
+
+Trying to price the whole GDN mixer the same way fails: it updates the recurrence state, so a second pass changes
+every later layer.  The measurement makes that visible - ms_tok 40.72 at one pass, 97.09 at two, with the cache hit
+rate dropping from 0.995 to 0.961, i.e. the tokens changed.  Its cost is therefore only knowable from the layer fit
+(0.86 ms a layer a position, of which the recurrence inside it is 0.4-0.8 ms by the one repeat that is legal -
+repeating only the inner loop from a restored state).
+
+The rule that follows: the repeat ablation is for passes whose output is a pure function of their inputs (the
+projections, the experts, the hyper-connection read, the plan, the quantises, the combine).  Anything that advances
+the K/V or the recurrence state - the mixer, the K/V appends, the QSA attention against a live cache - has to be
+priced another way, and the layer-level fit with its X/T + S shape is what is left for those.
+
+Also measured and closed in this round: the layer-input quantise is 0.033 ms a token (four passes against one moved
+ms_tok by 0.1), so the norms and the quantises are not where the unattributed sixteen milliseconds are.
