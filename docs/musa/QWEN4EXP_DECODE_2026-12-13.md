@@ -289,3 +289,23 @@ per token does not move the argmax, which is exactly why a check on the generate
 2.2 GiB short of that at 11859 slots) or a hybrid handshake: the device plan writes one "host must serve these
 groups" flag per window, the host polls that single flag instead of publishing and being polled per layer, and
 the fence stays only on the groups that need it.  Admissible numbers stay at the default path.
+maya on MUSA: the fusion campaign measures negative, so it stops here
+
+Three fusions were written and each verified teacher-forced 35/39:
+- the expert swiglu quantises in the same kernel (one launch a layer);
+- the GDN output norm quantises the out-projection's input (one);
+- the hyper-connection read's up kernel quantises the projection's input (two).
+
+Four launches a layer removed, 52 -> 48, and the decode measured 19.9 and 19.8 tok/s against 20.0-20.9
+before.  That is not the gain the launch model predicted (4 x ~13 us a layer would be ~2.4 ms a token) and
+it is on the wrong side of zero, so the model is wrong: a layer's time is real work, not per-kernel drain
+and hand-off, and there is nothing to collect by fusing.
+
+Kept: the first two (committed before the batch was measured, exact, neutral).  Reverted: the third, which
+was the one that actually removed two launches.
+
+What this closes, with the measurement that closed it, is in
+docs/musa/QWEN4EXP_DECODE_2026-12-13.md: kernel data movement (8 variants), launch overhead (this), more
+cards, wider windows (the lookup proposes 7 and kVerifyMaxT is 8), and the host handshake (neutral once
+every expert is resident).  The decode has been 20.0-20.9 tok/s at 32K through all of it, against a
+prefill that the third card took from 1110 to 1461.
