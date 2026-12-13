@@ -520,3 +520,31 @@ Why this and not the alternatives that were tried: kernel data movement (8 varia
 BATCHED part (4 launches), more cards, wider windows, the host handshake, per-stage fixed cost, pool width,
 all-expert residency (39 GB needed, 35.65 GiB available on two cards) and graph-segment timing (MUSA drops
 events inside a capture) are each closed by their own measurement, recorded above.
+
+
+## How a decode-path kernel change must be checked (the teacher-forced harness cannot do it)
+
+Learned the hard way: the teacher-forced check runs `--tokens` and scores the PREFILL path's logits.  A change to
+a kernel that only the decode window runs - the GDN conv/alpha/beta, the shared expert, the K/V append - leaves
+teacher forcing at 35/39 while the decode output changes completely.  It is blind exactly where the work is.
+
+What works, and is what the last two merges were checked with:
+
+- generate N tokens from a fixed prompt at temperature 0 on the old and the new build (or on two code paths),
+  and compare the token streams position by position.  Greedy decoding is deterministic (two runs of one binary
+  are bit-identical, measured), so the first differing position is the change;
+- keep a saved stream as the baseline (for the record: `ms_tok 49.75` at commit 1cfaab4f, stream in
+  /tmp/base2.out, and 1236 repeated at the start of the 32K-prompt stream).
+
+Results of the merges with that check:
+
+| merge | 64/128-token stream | ms_tok |
+| --- | --- | --- |
+| shared expert swiglu + quantise (eb7c7879) | identical to baseline | 49.64 |
+| GDN conv + alpha/beta in one launch (3f6feff7) | identical to baseline | 49.48-49.65 |
+| the window's K/V cells in one append | **crashes in the capture** - reverted | - |
+
+So the two merges are exact and worth about 0.4% between them.  That is the measured size of this dimension: a
+launch removed from the serial chain is a few microseconds a layer, and the chain is 0.86 ms a layer.  A 2x needs
+the per-layer kernel count to fall by an order of magnitude (the layer-in-one-kernel rewrite in the previous
+section), not another five pairwise merges.
