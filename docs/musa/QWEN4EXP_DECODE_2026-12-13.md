@@ -1265,3 +1265,23 @@ which also removes the Turing-era chunking comment in the launcher.
 Expected from the ratio: 160 blocks at a similar per-block cost should land near 500-600 GB/s, i.e. 6.08 -> 2.2-2.5
 ms a token, about 10% of the decode.  That is the next change to make, and it wants a bench first - the same
 `research/mp22` shape, the down projection alone at [320][10240] with the chunk split against the current one.
+
+## Bench-validated: splitting the hyper-connection down projection's K dimension is worth 2.3x
+
+`research/mp22/hc_down_bench.mu` runs the down projection - w [320][10240] bf16, eight tokens sharing one read of it
+- in the engine's shape and in a K-split shape that is identical arithmetic with four blocks a row over the four
+2560-wide chunks and a fixed-order reduce:
+
+| variant | GB/s | ms a call |
+| --- | --- | --- |
+| the engine's: one warp a row, eight rows a block, 40 blocks | 42.8 | 0.153 |
+| K split: 160 blocks, one chunk each, then a fixed-order reduce | **97.7** | **0.067** |
+
+2.28x from the grid alone.  (The absolute numbers are an L2-resident bench, not the engine's DRAM case, so they are
+not the engine's 207 GB/s - what transfers is the ratio, and the reason is the one in the note above: 320 warps
+cannot fill this card no matter how the bytes are arranged.)
+
+So the change to make in `fused_gr.cu` is now measured before it is written: four partial-sum blocks a row, a
+deterministic reduce, `lo` and the swiglu epilogue unchanged.  In the engine the down half is a part of the 6.08 ms
+a token the pair costs, so this is roughly 1.5-2 ms a token - four to five percent of the decode - and it is the
+smallest change left with a measured payoff.
