@@ -365,3 +365,29 @@ Whichever stage's 4 sampled values first disagree with the reference is the one 
 place (`MAYA_MTP_PROBE` prints eight stages plus the page table and the pool heads, `MAYA_MTP_CMP` prints
 the draft against the lookup's proposal, `MAYA_MTP_WHY` prints who feeds the draft's K/V), all off by
 default so they cost nothing in a normal run.
+
+
+## Where the decode stands, and the two levers left with numbers
+
+Measured on two cards (cards 2 and 3, the third card is not to be used), 32K prompt, 32K of output, the
+numbers that decide what to try next:
+
+| what | time a token | note |
+| --- | --- | --- |
+| experts | 16.3 ms (33%) | 480 blob reads of 3.17 MB = 1.52 GB a token at ~93 GB/s in the engine; the same kernels isolated reach 149 GB/s, and `vram_hit` is 0.995, so this is VRAM traffic and dequant work, not the RAM transfer |
+| everything else | ~33 ms | real work, not launch overhead: cutting four launches a layer by fusing producers and consumers measured 19.9 and 19.8 tok/s against 20.0-20.9 |
+
+The two levers that remain, and what each is worth if it works:
+
+1. the draft layer (needs a CPU reference for one position; the probes are in place).  A working drafter does
+   not need a new pipeline to pay: at 7 verified positions a window it is already the difference between
+   ~20 and ~28 tok/s, and the cross-window pipeline on top of it is what closes the rest.
+2. the experts' 93 GB/s against their isolated 149 GB/s.  Closing that alone is 6.5 ms a token, i.e. 20.9 to
+   ~27 tok/s.  Shrinking the expert blobs is not available today: the only tier on the box is Q5_K_M (105 GB)
+   and there is no 4-bit copy to compare against.
+
+What is ruled out, each by its own measurement: kernel data movement (eight variants), launch overhead and
+fusion (four launches a layer removed, slower), more cards (decode 20.2 two cards against 20.7 three, and
+three cards are off the table now anyway), wider windows (the lookup proposes 7 and kVerifyMaxT is 8), the
+host handshake (neutral once every expert is resident), per-stage fixed cost (none: two stages 104 ms, three
+99 ms).
