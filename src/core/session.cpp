@@ -59,6 +59,13 @@ uint64_t session_bytes(const ModelGeometry& g, int64_t max_cells, int64_t k) {
 }
 
 uint64_t session_init(const ModelGeometry& g, int64_t max_cells, int64_t k, void* base, SessionState& s) {
+    // A new session starts from zero everywhere.  That used to be left to the allocator: a fresh cudaMalloc'd
+    // block is zero on CUDA, and the batched prompt path (which never reaches session_zero - that is the token
+    // path's position 0) read zeroed GDN states by accident.  On MUSA a fresh block holds whatever was there
+    // before, and the recurrence at layer 0 ran from garbage (65% of the state non-finite).  BEFORE anything is
+    // carved: the QSA states upload their identity page tables and RoPE tables into this arena as they are laid
+    // out, and zeroing afterwards mapped every page to page 0.  Synchronous, so no stream can race it.
+    if (base != nullptr && cudaMemset(base, 0, (size_t) session_bytes(g, max_cells, k)) != cudaSuccess) return 0;
     uint8_t* p = (uint8_t*) base;
     uint64_t used = 0;
     auto take = [&](uint64_t bytes) {

@@ -138,6 +138,8 @@ public:
 
 private:
     bool capture(int T, std::string& err);
+    /// One graph of the window (all of it on CUDA; a segment on MUSA).  slot < 0: exec_[T], else seg_exec_[T][slot].
+    bool capture_one(int T, int slot, std::string& err);
     /// The commit's work, captured into a graph on CUDA and replayed directly where it cannot be.
     bool record_commit(std::string& err);
     strata::kernels::SamplerParams sampling_ = [] {
@@ -183,6 +185,22 @@ private:
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
     bool nograph_ = false;   // (MUSA: graphs cannot be instantiated; record_window/record_commit replay instead)
+    // MUSA refuses to instantiate a window graph of more than ~550 nodes (measured with this engine's own
+    // graphs: 546 instantiate, 594 do not, whichever layers they hold), so the window is captured as several
+    // graphs of at most seg_layers_ layers and run() launches them one after another.  CUDA: one graph,
+    // seg_layers_ == 0 and seg_n_[] == 0.  seg_last_of_[T][i] is segment i's last layer.
+    static constexpr int kMaxSegs = 64;
+    cudaGraphExec_t seg_exec_[9][kMaxSegs] = {};
+    int seg_last_of_[9][kMaxSegs] = {};
+    int seg_n_[9] = {};
+    int seg_layers_ = 0;
+    int seg_last_ = 0;          // the last layer record_window records: a segment's, or the window's
+    int seg_first_layer_ = 0;
+    float* qsa_snap_ = nullptr;   // (diagnostic) layer 3's attention internals, pinned
+    uint32_t* flags_dev_ = nullptr;   // (diagnostic) the A / B / M flags as a kernel saw them after each layer's first wait
+    float* rs_snap_ = nullptr;   // (diagnostic) HC norms + 64 of R a layer, pinned
+    static constexpr int kRsSnapFloats = 5300;   // hc norms + the whole first stream; stamp slots: small fields, then bo and shared
+    static constexpr int kStampSlots = 32;   // (diagnostic) one slot a stamp() of layer 0   // the window's first layer: a continuation segment skips the prologue
 
     // mapped staging (host pointer, device alias)
     int32_t* h_tok_ = nullptr;   int32_t* m_tok_ = nullptr;     // T

@@ -239,6 +239,23 @@
 #define hipHostMallocDefault musaHostAllocDefault
 // HIP_SYMBOL only widens a symbol's visibility on HIP.
 #define HIP_SYMBOL(x) (x)
+#define cudaGraphNodeGetDependencies musaGraphNodeGetDependencies
+#define cudaGraphNodeFindInClone musaGraphNodeFindInClone
+#define cudaGraphClone musaGraphClone
+#define cudaGraphGetRootNodes musaGraphGetRootNodes
+#define cudaGraphDestroyNode musaGraphDestroyNode
+#define cudaPointerGetAttributes musaPointerGetAttributes
+#define cudaPointerAttributes musaPointerAttributes
+#define cudaMemoryTypeDevice musaMemoryTypeDevice
+#define cudaMemoryTypeHost musaMemoryTypeHost
+#define cudaMemcpyKind musaMemcpyKind
+#define cudaGraphKernelNodeSetParams musaGraphKernelNodeSetParams
+#define cudaGraphNodeTypeHost musaGraphNodeTypeHost
+#define cudaGraphNodeTypeGraph musaGraphNodeTypeGraph
+#define cudaGraphNodeGetDependentNodes musaGraphNodeGetDependentNodes
+#define cudaGraphRemoveDependencies musaGraphRemoveDependencies
+#define cudaGraphRetainUserObject musaGraphRetainUserObject
+#define cudaGraphDebugDotPrint musaGraphDebugDotPrint
 #define hipMemcpyFromSymbol musaMemcpyFromSymbol
 #define hipMemcpyToSymbol musaMemcpyToSymbol
 #define hipFuncSetAttribute musaFuncSetAttribute
@@ -255,8 +272,11 @@
 // Upstream renamed the engine namespaces strata:: -> maya::.  The engines we bring over spell maya::, so
 // alias the ones this tree already has; maya::kernels and maya::vramlate come from the upstream headers
 // themselves and keep their own names.
-namespace strata { namespace ds4 {} namespace mm3 {} }
-namespace maya { namespace mm3 = strata::mm3; }   // (platform / kernels / vramlate come from include/maya)
+namespace strata { namespace ds4 {} }
+// This tree's mm3 helpers live in the GLOBAL mm3 namespace (src/mm3/mm3_os.hpp and friends), so the upstream
+// engines' maya::mm3 has to reach that one; an empty strata::mm3 would shadow it.
+namespace mm3 {}
+namespace maya { namespace mm3 = ::mm3; }   // (platform / kernels / vramlate come from include/maya)
 
 // The upstream kernels spell CUDA's WMMA namespace.  MUSA has the same fragment API under mtmusa::wmma
 // (the GLM kernels already use it), so the name is all that has to change.

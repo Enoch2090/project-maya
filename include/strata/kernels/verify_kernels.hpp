@@ -61,6 +61,14 @@ void copy_or_zero_from_mapped(float* dst, const float* src, long long n, const u
 void embedding_gather_dev(const uint8_t* codes, const float* scales, const float* offsets, const int32_t* tokens,
                           int n_tok, int64_t n, int code_bits, int code_bias, int group_elems, uint64_t row_codes,
                           uint64_t row_groups, float* out, void* stream);
+/// `n_rows` rows of `width` bytes, each taken `src_pitch` bytes into the source and written `dst_pitch` bytes into
+/// the destination: what cudaMemcpy2DAsync does.  On MUSA that call, once it is inside a captured graph, copies
+/// only the FIRST row (measured: 24 of 24 rows directly, 1 of 24 in a graph), and the verify window, the token
+/// path and the drafter all split the attention Q from its gate with it - every head but the first read a zero
+/// Q.  So on MUSA this is a kernel, which a graph records faithfully.  False when the launch was refused.
+bool memcpy2d_rows(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t n_rows, void* stream);
+/// (diagnostic) out[0..2] = *a, *b, *c as a kernel reads them now.
+void record_u32x3(const uint32_t* a, const uint32_t* b, const uint32_t* c, uint32_t* out, void* stream);
 /// R[t][c][:] = x[t][:] for the hc streams.
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream);
 /// dst[:n] = src[(*index) * stride + :n]  (index read from device memory; a negative index copies nothing).

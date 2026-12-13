@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "strata/core/native_head.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 #include "strata/kernels/iq_kernels.hpp"
@@ -106,7 +107,7 @@ void set_native_embed(const NativeEmbed* e) { g_embed = e; }
 const NativeEmbed* native_embed() { return g_embed; }
 
 NativeEmbed::~NativeEmbed() {
-    if (dev_copy_) cudaFree(dev_copy_);
+    for (void*& p : dev_copy_) if (p != nullptr) { cudaFree(p); p = nullptr; }
     if (host_) cudaFreeHost(host_);
 }
 
@@ -138,15 +139,22 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
 #if defined(STRATA_USE_MUSA)
         // MUSA's kernels cannot read mapped host memory ("operation not supported" at the first gather), so the
         // table is also put in device memory and the kernels read that copy.  It costs the table's size in VRAM.
-        if (cudaMalloc(&dev_copy_, bytes_) != cudaSuccess) {
+        int dev_now = 0;
+        cudaGetDevice(&dev_now);
+        if (dev_now < 0 || dev_now >= 16) {
+            err = "native embedding: device " + std::to_string(dev_now) + " is out of range";
+            return false;
+        }
+        if (dev_copy_[dev_now] == nullptr && cudaMalloc(&dev_copy_[dev_now], bytes_) != cudaSuccess) {
             err = "native embedding: cannot put " + std::to_string(bytes_ >> 20) + " MiB on the device";
             return false;
         }
-        if (cudaMemcpy(dev_copy_, gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
+        if (cudaMemcpy(dev_copy_[dev_now], gguf.tensor_data(*t), bytes_, cudaMemcpyHostToDevice) != cudaSuccess) {
             err = "native embedding: the device copy failed";
             return false;
         }
-        d = dev_copy_;
+        dev_alias_[dev_now] = dev_copy_[dev_now];
+        d = dev_copy_[dev_now];
 #endif
         dev_ = d;
         type_ = (int) t->type;
@@ -160,17 +168,44 @@ bool NativeEmbed::load(const std::string& path, int64_t n_embd, int64_t n_vocab,
 }
 
 void NativeEmbed::gather_dev(const int32_t* tokens, int64_t n_tok, float* out, void* stream) const {
-    // The setup before the first prompt leaves an error set (a call that returns "operation not supported" and is
-    // recovered from).  Without clearing it here the gather's own check reports that stale error and the run stops.
+    // (the setup before the first prompt leaves an error set: a call that returns "operation not supported"
+    //  and is recovered from - without clearing it here, the gather's own check reports that one instead)
     (void) cudaGetLastError();
-    if (std::getenv("MAYA_MUSA_TRACE"))
-        std::fprintf(stderr, "maya dbg: embed gather type=%d dev=%p row=%zu n_tok=%lld\n", type_, dev_, row_,
-                     (long long) n_tok);
-    strata::kernels::iq_embed_rows(type_, dev_, row_, tokens, n_tok, n_embd_, out, stream);
-    if (std::getenv("MAYA_MUSA_TRACE")) {
-        std::fprintf(stderr, "maya dbg: embed gather done, err=%s\n", cudaGetErrorString(cudaGetLastError()));
-    }
+    const void* table = dev_;
+#if defined(STRATA_USE_MUSA)
+    table = device_table();   // this device's copy (a layer split runs this on more than one GPU)
+    if (table == nullptr) return;
+#endif
+    strata::kernels::iq_embed_rows(type_, table, row_, tokens, n_tok, n_embd_, out, stream);
 }
+
+#if defined(STRATA_USE_MUSA)
+bool NativeEmbed::prepare_on_device() const {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16 || host_ == nullptr) return false;
+    if (dev_alias_[dev] != nullptr) return true;
+    void* copy = nullptr;
+    if (cudaMalloc(&copy, bytes_) != cudaSuccess) return false;
+    if (cudaMemcpy(copy, host_, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(copy); return false; }
+    const_cast<NativeEmbed*>(this)->dev_copy_[dev] = copy;
+    const_cast<NativeEmbed*>(this)->dev_alias_[dev] = copy;
+    return true;
+}
+
+// The table in this device's memory, copied from the host's on first use.  A stage that runs on another GPU has
+// its own context and cannot read device 0's copy.
+const void* NativeEmbed::device_table() const {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 16 || host_ == nullptr) return nullptr;
+    if (dev_alias_[dev] != nullptr) return dev_alias_[dev];
+    void* copy = nullptr;
+    if (cudaMalloc(&copy, bytes_) != cudaSuccess) return nullptr;
+    if (cudaMemcpy(copy, host_, bytes_, cudaMemcpyHostToDevice) != cudaSuccess) { cudaFree(copy); return nullptr; }
+    const_cast<NativeEmbed*>(this)->dev_copy_[dev] = copy;
+    const_cast<NativeEmbed*>(this)->dev_alias_[dev] = copy;
+    return copy;
+}
+#endif
 
 void NativeEmbed::gather_one(int64_t token, float* out, void* stream) const {
     strata::kernels::iq_dequant_f32(type_, (const uint8_t*) dev_ + (size_t) token * row_, n_embd_, out, stream);

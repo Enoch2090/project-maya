@@ -89,6 +89,47 @@ const WeightRef* need(const LayerView& v, const char* suffix, std::string& err) 
     return r;
 }
 
+// (diagnostic) layer 3's K and V as they sit in the KV cache, positions 0..15, fp16 -> fp32:
+// [position][kv head][K, V][dim].  MAYA_PROBE_KV_DIR names the directory; `moment` names the file.
+void dump_layer3_kv(const SessionState& ss, const char* moment) {
+    const char* dir = std::getenv("MAYA_PROBE_KV_DIR");
+    if (dir == nullptr || ss.qsa_states == nullptr) return;
+    const QsaState& st = ss.qsa_states[0];          // layer 3 is the first attention layer
+    const int64_t ps = strata::kernels::qsa_real_shapes().page_size, nkv = strata::kernels::qsa_real_shapes().n_head_kv,
+                  hd = strata::kernels::qsa_real_shapes().head_dim;
+    std::vector<int32_t> table(16, -1);
+    if (st.page_table) cudaMemcpy(table.data(), st.page_table, 64, cudaMemcpyDeviceToHost);
+    std::vector<uint16_t> row((size_t) hd);
+    const std::string path = std::string(dir) + "/" + moment + ".bin";
+    if (FILE* tf = std::fopen((std::string(dir) + "/" + moment + ".table.txt").c_str(), "w")) {   // the page table and the state's sizes
+        for (int64_t v : table) std::fprintf(tf, "%d ", (int) v);
+        std::fprintf(tf, "| max_cells %lld, kv_mode %d, n_slots %lld\n", (long long) st.max_cells, (int) st.kv_mode, (long long) st.n_slots);
+        std::fclose(tf);
+    }
+    (void) cudaDeviceSynchronize();
+    if (FILE* f = std::fopen(path.c_str(), "wb")) {
+        for (int64_t pos = 0; pos < 16; ++pos)
+            for (int64_t h = 0; h < nkv; ++h)
+                for (int which = 0; which < 2; ++which) {
+                    const int64_t page = table[(size_t) (pos / ps)];
+                    std::vector<float> out((size_t) hd, 0.0f);
+                    if (page >= 0) {
+                        const int64_t r = (page * nkv + h) * ps + (pos % ps);
+                        const uint16_t* pool = which == 0 ? st.k_pool : st.v_pool;
+                        if (pool && cudaMemcpy(row.data(), pool + (size_t) r * hd, (size_t) hd * 2, cudaMemcpyDeviceToHost) == cudaSuccess)
+                            for (int64_t d = 0; d < hd; ++d) {   // fp16 -> fp32
+                                const uint16_t u = row[(size_t) d];
+                                const uint32_t sgn = (uint32_t) (u >> 15) << 31, ex = (u >> 10) & 0x1Fu, man = (uint32_t) (u & 0x3FFu) << 13;
+                                const uint32_t w = ex == 0 ? sgn : sgn | ((ex + 112u) << 23) | man;
+                                out[(size_t) d] = *(const float*) &w;
+                            }
+                    }
+                    std::fwrite(out.data(), 4, out.size(), f);
+                }
+        std::fclose(f);
+    }
+}
+
 bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
     if (w == nullptr) return false;
     if (w->native_data == nullptr) {
@@ -100,8 +141,19 @@ bool native_of(const WeightRef* w, const std::string& name, std::string& err) {
 
 }  // namespace
 
+
+// (diagnostic) a CUDA error some unchecked call left behind, and where it is first noticed
+void cuda_error_probe(const char* where) {
+    int dev = -1;
+    cudaGetDevice(&dev);
+    if (const cudaError_t e = cudaGetLastError())
+        std::fprintf(stderr, "maya dbg: cuda error first seen at %s (current device %d): %s\n", where, dev, cudaGetErrorString(e));
+}
+
 namespace {
 std::atomic<const Verifier*> g_diag_verifier{nullptr};
+static std::vector<float> g_host_probe;   // (diagnostic) [layer][16]: 10 ids as bits, 4 of the activation
+static std::vector<uint32_t> g_flag_probe;   // (diagnostic) [layer][4]: counter, A, B, M at the start of serving
 void diag_active_verifier(std::FILE* f) {
     if (const Verifier* v = g_diag_verifier.load()) v->diag(f);
 }
@@ -115,6 +167,10 @@ void Verifier::diag(std::FILE* f) const {
 }
 
 Verifier::~Verifier() {
+    if (prof_on_ && prof_windows_ > 0) {   // (diagnostic) the window's GPU stages, per window
+        const std::string pr = profile_report();
+        if (!pr.empty()) std::fprintf(stderr, "maya decode GPU stages (ms/window):%s\n", pr.c_str());
+    }
     const Verifier* self = this;
     g_diag_verifier.compare_exchange_strong(self, nullptr);
     if (cs_) cudaStreamSynchronize(cs_);
@@ -162,6 +218,12 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     if (le_ < 0) le_ = g.n_layers;
+#if defined(STRATA_USE_MUSA)
+    seg_layers_ = 10;   // ~50-70 nodes a layer: a segment stays under MUSA's ~550-node limit with margin
+    if (const char* sl = std::getenv("MAYA_SEG_LAYERS")) seg_layers_ = std::atoi(sl);   // (diagnostic) the segment size
+#else
+    seg_layers_ = 0;
+#endif
     if (lb_ < 0 || lb_ >= le_ || le_ > g.n_layers || (lb_ > 0 && hand_in_ == nullptr) ||
         (le_ < g.n_layers && hand_out_ == nullptr)) {
         err = "verify: the stage's layer range or its hand-off buffers are wrong";
@@ -266,6 +328,35 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         return false;
     }
     cudaMemset(arena_, 0, count.used);
+    if (std::getenv("MAYA_PROBE_RS") != nullptr) {   // (diagnostic) a pinned slot a layer: HC rs values + 64 of R
+        rs_snap_ = nullptr;
+        if (cudaHostAlloc((void**) &rs_snap_, (size_t) (g.n_layers + 12 * kStampSlots) * kRsSnapFloats * 4, cudaHostAllocMapped) != cudaSuccess) {
+            rs_snap_ = nullptr; (void) cudaGetLastError();
+        } else std::memset(rs_snap_, 0, (size_t) (g.n_layers + 12 * kStampSlots) * kRsSnapFloats * 4);
+        if (cudaHostAlloc((void**) &qsa_snap_, (size_t) 22528 * 4, cudaHostAllocMapped) != cudaSuccess) { qsa_snap_ = nullptr; (void) cudaGetLastError(); }
+        else std::memset(qsa_snap_, 0, (size_t) 22528 * 4);
+        if (cudaMalloc((void**) &flags_dev_, (size_t) g.n_layers * 64) != cudaSuccess) { flags_dev_ = nullptr; (void) cudaGetLastError(); }
+        dump_layer3_kv(*ss_, "after_prefill");
+        if (ss_ != nullptr && ss_->gdn_state != nullptr) {   // (diagnostic) what prefill left in every GDN layer
+            (void) cudaDeviceSynchronize();
+            const size_t nst = (size_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
+            const size_t gf = nst + (size_t) g.ssm_conv_channels * (size_t) (g.ssm_d_conv - 1);
+            std::vector<float> a(nst);
+            int64_t shown = 0;
+            for (int64_t gi = 0; gi < g.n_gdn_layers() && shown < 6; ++gi) {
+                if (cudaMemcpy(a.data(), ss_->gdn_state + (size_t) gi * gf, nst * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    std::fprintf(stderr, "maya dbg: after prefill, gdn state #%lld: read failed (%s)\n", (long long) gi, cudaGetErrorString(cudaGetLastError()));
+                    break;
+                }
+                int bad = 0; double mx = 0, sum = 0;
+                for (size_t i = 0; i < nst; ++i) { if (!std::isfinite(a[i])) ++bad; else { const double v = std::fabs((double) a[i]); mx = std::fmax(mx, v); sum += v; } }
+                std::fprintf(stderr, "maya dbg: after prefill, gdn state #%lld: nonfinite %d of %zu, max|.| %.4g, mean|.| %.4g, first %.4g %.4g %.4g %.4g\n",
+                             (long long) gi, bad, nst, mx, sum / (double) nst, (double) a[0], (double) a[1], (double) a[2], (double) a[3]);
+                ++shown;
+            }
+            std::fflush(stderr);
+        }
+    }
     prof_on_ = std::getenv("MAYA_VERIFY_PROFILE") != nullptr;
     if (prof_on_) {
         const size_t np = (size_t) g.n_layers * kProfPer + 4;
@@ -286,11 +377,14 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         err = "verify: stream create failed";
         return false;
     }
-    // E-6: a layer whose routed experts are all resident is planned on the device (MAYA_VERIFY_DEVICE_PLAN=1: on;
-    // exact, but neutral on RIBPC 1-2 GPUs: off by default)
+    // E-6: a layer whose routed experts are all resident is planned on the device.  This was opt-in and off by
+    // default ("exact, but neutral on RIBPC 1-2 GPUs"); it is not neutral here: the host publishing a plan a
+    // layer costs two PCIe round trips, and with the whole model resident the device can decide the same plan
+    // itself.  Measured 110 -> 72 ms/token on the 4K window.  A group whose experts are not all resident makes
+    // resident_plan clear `skip` and the layer falls back to the host's plan, so the fallback is exact.
     {
         const char* v = std::getenv("MAYA_VERIFY_DEVICE_PLAN");
-        device_plan_ = v != nullptr && std::atoi(v) != 0;
+        device_plan_ = v == nullptr || std::atoi(v) != 0;
     }
     if (device_plan_) {
         bool ok2 = cudaMalloc((void**) &skip_, 64) == cudaSuccess && cudaMemset(skip_, 0, 64) == cudaSuccess;
@@ -353,11 +447,71 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const int G = (split_ && T >= 2) ? 2 : 1;
     static const bool dec_batch = [] { const char* v = std::getenv("MAYA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    auto stamp = [&](int64_t l, int i, int grp) { if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs); };
+    auto stamp = [&](int64_t l, int i, int grp) {
+        if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
+        if (rs_snap_ != nullptr && l < 11 && grp == 0 && i < kStampSlots) {   // (diagnostic) layers 0..6 at every stamp
+            float* dst = rs_snap_ + ((size_t) (g.n_layers + (int) l * kStampSlots + i)) * kRsSnapFloats;
+            cudaMemcpyAsync(dst, w_, 16, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(dst + 4, shared_, 16, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(dst + 8, mixed_, 16, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(dst + 12, logits_, 16, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(dst + 16, hit_out_, 16, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(dst + 20, parts_, 16, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(dst + 24, bo_, 16, cudaMemcpyDeviceToHost, cs);
+            if (l == 0 && i == 6) {   // what the GDN was given and produced (layer 0: its state index is 0)
+                cudaMemcpyAsync(dst + 28, y_, 16, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 32, z_, 16, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 36, gate_L_, 16, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 40, beta_L_, 16, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 44, h_L_, 16, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 48, qkv_L_, 16, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 52, mixed_, 16, cudaMemcpyDeviceToHost, cs);
+            }
+            if (flags_dev_ != nullptr) {   // (diagnostic) the doorbell counter at three points of the layer
+                if (i == 1) record_u32x3(m_seq_, m_seq_, m_seq_, flags_dev_ + (size_t) l * 16 + 11, cs);
+                if (i == 18) record_u32x3(m_seq_, m_seq_, m_seq_, flags_dev_ + (size_t) l * 16 + 3, cs);
+                if (i == 22) record_u32x3(m_flagA_, m_flagB_, m_flag_, flags_dev_ + (size_t) l * 16 + 8, cs);
+                if (i == 24) record_u32x3(m_seq_, m_seq_, m_seq_, flags_dev_ + (size_t) l * 16 + 7, cs);
+            }
+            if (i == 19 && flags_dev_ != nullptr) record_u32x3(m_flagA_, m_flagB_, m_flag_, flags_dev_ + (size_t) l * 16, cs);   // (diagnostic) did the wait wait?
+            if (i == 17 || i == 18) cudaMemcpyAsync(dst + 40, ids_, (size_t) K * 4, cudaMemcpyDeviceToHost, cs);   // (diagnostic) the ids at the doorbell
+            if (i == 22) {   // (diagnostic) the plan this layer's post() used, and the skip flag
+                cudaMemcpyAsync(dst + 300, plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), 96, cudaMemcpyDeviceToHost, cs);
+                if (skip_ != nullptr) cudaMemcpyAsync(dst + 324, skip_ + grp, 4, cudaMemcpyDeviceToHost, cs);
+            }
+            if (i == 24) {   // after the combine: every slot's expert id, weight, output; the block output and the shared expert's, whole
+                cudaMemcpyAsync(dst + 28, w_, 40, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 38, ids_, 40, cudaMemcpyDeviceToHost, cs);
+                for (int e = 0; e < (int) K; ++e) cudaMemcpyAsync(dst + 48 + e, parts_ + (size_t) e * N, 4, cudaMemcpyDeviceToHost, cs);
+                for (int e = 0; e < (int) K; ++e) cudaMemcpyAsync(dst + 58 + e, hit_out_ + (size_t) e * N, 4, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 96, bo_, (size_t) N * 4, cudaMemcpyDeviceToHost, cs);
+                cudaMemcpyAsync(dst + 96 + N, shared_, (size_t) N * 4, cudaMemcpyDeviceToHost, cs);
+            }
+        }
+            if (qsa_snap_ != nullptr && l == 3 && grp == 0) {   // (the first window is one token: tb = 0)   // (diagnostic) layer 3's attention internals
+                float* q = qsa_snap_;
+                auto cp = [&](const float* src, int64_t n, int64_t off) { cudaMemcpyAsync(q + off, src, (size_t) n * 4, cudaMemcpyDeviceToHost, cs); };
+                const int64_t NKVd = NKV, NHd = NH, HDd = HD, IQd = IQ, IDd = ID, Nd = N;
+                if (i == 8) { cp(kcur_, NKVd * HDd, 0); cp(vcur_, NKVd * HDd, 512); }
+                if (i == 10) { cp(qidx_, IQd * IDd, 1024); cp(qcur_, NHd * HDd, 1536); }
+                if (i == 13) cp(attn_, NHd * HDd, 7680);
+                if (i == 14) cp(attn32_, NHd * HDd, 13824);
+                if (i == 16) cp(bo_, Nd, 19968);
+            }
+    };
     const int tb_[2] = {0, (T + 1) / 2}, te_[2] = {G == 2 ? (T + 1) / 2 : T, T};
     groups_[T] = G;
     if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: record_window enter T=%d\n", T);
 
+    // ---- the window's inputs, from mapped staging.  The window's FIRST graph alone records these and the
+    // embeddings below: a later segment starts at a layer whose residual already holds the previous
+    // segment's result, and broadcasting the embedding over it would discard that.
+    const bool seg_first = seg_layers_ <= 0 || lb_ == seg_first_layer_;
+    // (pure index arithmetic the layers and the epilogue use, defined for every segment)
+    const int64_t HB = Verifier::handoff_floats(g);
+    const int32_t* pos_k = pos_ + MT * NH;
+    const int32_t* pos_i = pos_ + MT * (NH + NKV);
+    if (seg_first) {
     // ---- the window's inputs, from mapped staging
     copy_i32_from_mapped(tok_, h_tok_, T, cs);
     copy_i32_from_mapped(step_, h_step_, (int64_t) T * kStepCount, cs);
@@ -366,9 +520,6 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                      cudaGetErrorString(cudaGetLastError()), *(volatile uint32_t*) h_seq_);
     }
     copy_i32_from_mapped(pos_, h_pos_, (int64_t) MT * (NH + NKV + IQ), cs);
-    // per-ROW positions of the K rows [t][NKV] and the indexer query rows [t][IQ] (for batched RoPE)
-    const int32_t* pos_k = pos_ + MT * NH;
-    const int32_t* pos_i = pos_ + MT * (NH + NKV);
     if (ple_on) copy_from_mapped(ple_, h_ple_, (int64_t) T * N, cs);
 
     // ---- the embeddings, broadcast to the hc streams - or, in a later stage of a layer split, the previous stage's
@@ -400,6 +551,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     }
 
     if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: rw emb done\n");
+
+    }   // (end of the first segment's prologue)
 
     // per-layer state indices (GDN and QSA layers are numbered separately)
     std::vector<int64_t> gdn_idx((size_t) g.n_layers, -1), qsa_idx((size_t) g.n_layers, -1);
@@ -463,6 +616,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         };
         gr_read_group(0, pending, inj2_, inj_);
         stamp(l, 1, grp);
+        if (rs_snap_ != nullptr && grp == 0) {   // (diagnostic: MAYA_PROBE_RS=1) what layer l's GR read saw
+            float* dst = rs_snap_ + (size_t) l * kRsSnapFloats;
+            cudaMemcpyAsync(dst, rs_, (size_t) HC * 4, cudaMemcpyDeviceToHost, cs);
+            cudaMemcpyAsync(dst + HC, Rt(0), (size_t) N * 4, cudaMemcpyDeviceToHost, cs);
+        }
         float* xm = mixed_ + tb * N;
         try {
             if (!is_qsa_layer(g, l)) {
@@ -496,6 +654,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 stamp(l, 5, grp);
                 if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: pre l=%lld C (mixer enter)\n", (long long) l);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
+                if (rs_snap_ != nullptr && l == 0 && grp == 0)   // (diagnostic) the GDN output norm's weights, by a graph copy
+                    cudaMemcpyAsync(rs_snap_ + ((size_t) (g.n_layers + 6)) * kRsSnapFloats + 56, wnm->data, 16, cudaMemcpyDefault, cs);
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
                                     (int) HV, te, nullptr, cs, tb);
                 stamp(l, 6, grp);
@@ -567,8 +727,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
                             n, cs);
                 if (qb) {
-                    if (cudaMemcpy2DAsync(qcur_ + tb * NH * HD, (size_t) HD * 4, qfull_ + tb * NH * 2 * HD, (size_t) HD * 2 * 4,
-                                          (size_t) HD * 4, (size_t) (n * NH), cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    if (!strata::kernels::memcpy2d_rows(qcur_ + tb * NH * HD, (size_t) HD * 4, qfull_ + tb * NH * 2 * HD, (size_t) HD * 2 * 4,
+                                          (size_t) HD * 4, (size_t) (n * NH), cs)) {
                         err = "verify: the q/gate split failed";
                         return false;
                     }
@@ -579,8 +739,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 } else {
                 for (int t = tb; t < te; ++t) {
                     float* qc = qcur_ + t * NH * HD;
-                    if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4,
-                                          (size_t) HD * 4, (size_t) NH, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+                    if (!strata::kernels::memcpy2d_rows(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4,
+                                          (size_t) HD * 4, (size_t) NH, cs)) {
                         err = "verify: the q/gate split failed";
                         return false;
                     }
@@ -652,7 +812,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             resident_plan(ids_ + tb * K, n * (int) K, (int) K, hits_.d_res + l * g.n_expert, (int) g.n_expert,
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
-                          (uint32_t) ((l - lb_) * G + grp + 1), cs);
+                          (uint32_t) ((l - (int64_t) seg_first_layer_) * G + grp + 1), cs);   // from the window's first layer, as the host counts
         if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: post l=%lld resident_plan ok\n", (long long) l);
         doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                          m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
@@ -693,9 +853,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     // ---------------------------------------------------------------- post(l, group): experts, combine
     auto post = [&](int64_t l, int grp) -> bool {
         const int tb = tb_[grp], te = te_[grp], n = te - tb;
-        const uint32_t ring = (uint32_t) ((l - lb_) * G + grp + 1);
+        // The window's first layer, not this segment's: lb_ sits at the segment's start while a continuation
+        // segment is recorded, and the host numbers the layers over the whole window.
+        const uint32_t ring = (uint32_t) ((l - (int64_t) seg_first_layer_) * G + grp + 1);
         const int64_t cap = (int64_t) n * K, capx = (int64_t) max_t_ * K;
         int32_t* pl = plan_ + (size_t) grp * (size_t) (plan_i32_ + 16);
+        if (flags_dev_ != nullptr) record_u32x3(m_seq_, m_flagA_, m_flagB_, flags_dev_ + (size_t) l * 16 + 4, cs);   // (diagnostic) before the first wait
         if (device_plan_) {   // E-6: skipped when the device planned this group (all its experts resident)
             wait_flag_ge_or(m_flagA_, ring, skip_ + grp, cs);
             copy_i32_from_mapped_unless(pl, h_plan_ + (size_t) grp * (size_t) plan_i32_, plan_i32_, skip_ + grp, ring, cs);
@@ -778,10 +941,11 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         return true;
     };
 
-    for (int grp = 0; grp < G; ++grp)
-        if (!pre(lb_, grp)) return false;
+    if (seg_first)     // a continuation segment's first layer had its pre() recorded by the segment before
+        for (int grp = 0; grp < G; ++grp)
+            if (!pre(lb_, grp)) return false;
     const bool trace_l = std::getenv("MAYA_MUSA_TRACE") != nullptr;
-    for (int64_t l = lb_; l < le_; ++l)
+    for (int64_t l = lb_; l <= seg_last_ && l < le_; ++l)
         for (int grp = 0; grp < G; ++grp) {
             const auto _t0 = std::chrono::steady_clock::now();
             if (!post(l, grp)) return false;
@@ -794,6 +958,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                              std::chrono::duration<double, std::milli>(_t2 - _t1).count());
             }
         }
+    if (seg_last_ + 1 < le_) return true;   // a middle segment ends here: the epilogue belongs to the last
     if (le_ < g.n_layers) {   // a layer split's earlier stage: hand the residual on, no head
         for (int t = 0; t < T; ++t) {
             copy_from_mapped(hand_out_ + (size_t) t * HB, Rt(t), HC * N, cs);
@@ -841,6 +1006,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     return true;
 }
 
+// The stamps hold clock64 cycles on MUSA (not the ns CUDA's %globaltimer gives): convert with the measured SM
+// frequency.  MAYA_PROF_CYCLE_NS overrides (ns per cycle).
+static double prof_ns_per_cycle() {
+    static const double v = [] {
+        const char* e = std::getenv("MAYA_PROF_CYCLE_NS");
+        return e != nullptr ? std::atof(e) : 0.5612;
+    }();
+    return v;
+}
+static const double g_prof_ns_per_cycle = prof_ns_per_cycle();
+
 std::string Verifier::profile_report() {
     if (!prof_on_ || prof_windows_ == 0) return std::string();
     static const char* names[kProfPer] = {"-", "hc-read0", "q8+qkv/q-idx gemv", "conv", "ab", "z", "rec", "q8+kv-idx",
@@ -856,20 +1032,24 @@ std::string Verifier::profile_report() {
         for (int i = 0; i < kProfPer; ++i) {
             if (prof_sum_[k][i] <= 0) continue;
             total += prof_sum_[k][i];
-            std::snprintf(b, sizeof b, " %s %.2f", names[i], prof_sum_[k][i] / 1e6 / (double) prof_windows_);
+            std::snprintf(b, sizeof b, " %s %.2f", names[i], prof_sum_[k][i] * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_);
             out += b;
         }
     }
-    std::snprintf(b, sizeof b, " | total %.2f ms/window over %lld windows", total / 1e6 / (double) prof_windows_, (long long) prof_windows_);
+    std::snprintf(b, sizeof b, " | total %.2f ms/window over %lld windows", total * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_, (long long) prof_windows_);
     out += b;
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
     return out;
 }
 
-bool Verifier::capture(int T, std::string& err) {
-    if (nograph_) return true;   // (MUSA: run() replays the recorded window)
-    if (exec_[T] != nullptr) return true;
+bool Verifier::capture_one(int T, int slot, std::string& err) {
+#if defined(STRATA_USE_MUSA)
+    // A MUSA stream that captured a graph wants its status queried before it captures again: without this
+    // the next BeginCapture "succeeds" and nothing the window records reaches the graph.
+    (void) cudaGetLastError();
+    (void) cudaStreamQuery(cs_);
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin capture failed";
         return false;
@@ -921,7 +1101,11 @@ bool Verifier::capture(int T, std::string& err) {
         std::fprintf(stderr, "\n");
     }
 #endif
-    const cudaError_t ie = cudaGraphInstantiate(&exec_[T], graph, 0);
+    musaGraphExec_t* const slot_ptr = slot < 0 ? (musaGraphExec_t*) &exec_[T] : (musaGraphExec_t*) &seg_exec_[T][slot];
+    (void) cudaGetLastError();   // (an earlier call's stale error would be reported as this one's refusal)
+    musaGraphInstantiateParams ip{};
+    ip.result_out = musaGraphInstantiateSuccess;
+    const cudaError_t ie = (cudaError_t) musaGraphInstantiateWithParams(slot_ptr, (musaGraph_t) graph, &ip);
     cudaGraphDestroy(graph);
     if (ie != cudaSuccess && std::getenv("STRATA_MUSA_NO_VERIFY_GRAPH") != nullptr) {
         nograph_ = true;   // (diagnostic: replay the window without a graph)
@@ -931,10 +1115,35 @@ bool Verifier::capture(int T, std::string& err) {
         err = std::string("verify: instantiate: ") + cudaGetErrorString(ie);
         return false;
     }
-    const cudaError_t ue = cudaGraphUpload(exec_[T], cs_);
+    // MUSA answers "operation not supported" for cudaGraphUpload; the launch uploads the graph itself.
     const cudaError_t us = cudaStreamSynchronize(cs_);
-    std::fprintf(stderr, "maya verify: captured the %d-token window (upload %s, sync %s)\n", T,
-                 cudaGetErrorString(ue), cudaGetErrorString(us));
+    if (slot < 0)
+        std::fprintf(stderr, "maya verify: captured the %d-token window (sync %s)\n", T, cudaGetErrorString(us));
+    return true;
+}
+
+bool Verifier::capture(int T, std::string& err) {
+    if (nograph_) return true;   // (MUSA: run() replays the recorded window)
+    if (exec_[T] != nullptr || seg_n_[T] > 0) return true;
+    if (seg_layers_ <= 0 || le_ - lb_ <= seg_layers_) {
+        seg_last_ = le_ - 1;
+        seg_first_layer_ = (int) lb_;
+        return capture_one(T, -1, err);
+    }
+    seg_n_[T] = 0;
+    seg_first_layer_ = (int) lb_;
+    for (int64_t a = lb_; a < le_; a += seg_layers_) {
+        const int64_t b = std::min<int64_t>(le_, a + seg_layers_) - 1;    // this segment's last layer
+        if (seg_n_[T] >= kMaxSegs) { lb_ = seg_first_layer_; err = "verify: too many window segments"; return false; }
+        seg_last_ = (int) b;
+        seg_last_of_[T][seg_n_[T]] = (int) b;
+        if (!capture_one(T, seg_n_[T], err)) { lb_ = seg_first_layer_; return false; }
+        ++seg_n_[T];
+        lb_ = b + 1;                 // the next segment starts after this one's last layer
+    }
+    lb_ = seg_first_layer_;
+    seg_last_ = le_ - 1;
+    dump_layer3_kv(*ss_, "after_capture");
     return true;
 }
 
@@ -948,10 +1157,8 @@ bool Verifier::record_commit(std::string& err) {
                                 (uint64_t) g.ssm_conv_channels * (g.ssm_d_conv - 1);
     const int64_t TS = (s.idx_block - 1) * ID;
     const int64_t HS = (int64_t) NG_HIST * NG_HC_DIM;
-    if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
-        err = "verify: begin commit capture failed";
-        return false;
-    }
+    // (the caller owns the capture: capture_commit() began it, or the no-graph replay has none.  A capture
+    //  begun inside a capture is refused by MUSA.)
     bool ok = true;
     try {
         copy_i32_from_mapped(commit_, m_commit_, 2 + MT, cs_);
@@ -994,6 +1201,10 @@ bool Verifier::record_commit(std::string& err) {
 bool Verifier::capture_commit(std::string& err) {
     if (nograph_) return true;   // (MUSA: commit() replays record_commit instead of a graph)
     if (commit_exec_ != nullptr) return true;
+    (void) cudaGetLastError();   // (the window's capture may have left an error set; report this call's own)
+#if defined(STRATA_USE_MUSA)
+    (void) cudaStreamQuery(cs_);
+#endif
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) {
         err = "verify: begin commit capture failed";
         return false;
@@ -1021,6 +1232,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                    std::string& err) {
     using namespace strata::kernels;
     const OnDevice on_device(device_);
+    cuda_error_probe("Verifier::run entry");
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
     const ModelGeometry& g = *g_;
     SessionState& ss = *ss_;
@@ -1075,9 +1287,50 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     ms_host += ms_since(t0);
     VDBG("staged; launching\n");
     std::string rerr;
-    if (nograph_ && !record_window(T, cs_, rerr)) { err = rerr; return false; }
-    const cudaError_t le = nograph_ ? cudaSuccess : cudaGraphLaunch(exec_[T], cs_);
+    int seg_next = 0;   // the next segment to launch
+    if (nograph_) {
+        seg_last_ = (int) le_ - 1;   // (the replay is one pass over the whole window)
+        seg_first_layer_ = (int) lb_;
+        if (!record_window(T, cs_, rerr)) { err = rerr; return false; }
+    }
+    // The segments are launched one after another from the host loop below, when it has served a segment's
+    // last layer: by then nothing in that segment waits on the host any more, and the next segment's first
+    // layers are about to.  Launching them all here is what deadlocks - the launch queue fills, and the host
+    // blocks before it can serve the first wait the queued kernels are stuck on.
+    static double g_launch_ms = 0, g_launch_max = 0, g_wall = 0;   // (diagnostic) cudaGraphLaunch's host time
+    static int g_launch_n = 0, g_win = 0;
+    // (diagnostic) one event after each segment launch, created per DEVICE: an event belongs to the context it was
+    // created in, so a split's stages cannot share them.
+    static const bool g_ev_on = std::getenv("MAYA_LAUNCH_TIMING") != nullptr;
+    static cudaEvent_t g_ev_dev[8][kMaxSegs + 1] = {};
+    static bool g_ev_ok = false;
+    if (g_ev_on && !g_ev_ok) {
+        g_ev_ok = true;
+        int dev = 0;
+        cudaGetDevice(&dev);
+        if (dev < 0 || dev >= 8) g_ev_ok = false;
+        else if (g_ev_dev[dev][0] == nullptr)
+            for (auto& e : g_ev_dev[dev]) if (cudaEventCreate(&e) != cudaSuccess) { g_ev_ok = false; break; }
+    }
+    int g_dev = 0;
+    cudaGetDevice(&g_dev);
+    cudaEvent_t* const g_ev = (g_ev_ok && g_dev >= 0 && g_dev < 8) ? g_ev_dev[g_dev] : nullptr;
+    const double _win_ms0 = ms_since(t0);
+    auto _lt = Clock::now();
+    cudaError_t le = cudaSuccess;
+    if (!nograph_) {
+        if (seg_n_[T] == 0) {
+            le = cudaGraphLaunch(exec_[T], cs_);
+        } else {
+            le = cudaGraphLaunch(seg_exec_[T][0], cs_);
+            seg_next = 1;
+        }
+    }
     if (le != cudaSuccess) { err = std::string("verify: launch: ") + cudaGetErrorString(le); return false; }
+    if (!nograph_) {
+        const double _m = ms_since(_lt); g_launch_ms += _m; if (_m > g_launch_max) g_launch_max = _m; ++g_launch_n;
+        if (g_ev != nullptr) cudaEventRecord(g_ev[0], cs_);
+    }
     (void) cudaStreamQuery(cs_);
     VDBG("launched\n");
     volatile uint32_t* const seq = h_seq_;
@@ -1113,6 +1366,17 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                          std::chrono::duration<double, std::milli>(b - a).count());
         VDBG("layer %lld rang\n", (long long) l);
         cur_layer_ = want - 1;
+        if (std::getenv("MAYA_PROBE_HOSTIDS") != nullptr) {   // (diagnostic) the host's view of this doorbell
+            if (g_host_probe.empty()) g_host_probe.assign((size_t) g.n_layers * 16, 0.0f);
+            float* hp = &g_host_probe[(size_t) l * 16];
+            const int tb0 = gtb[grp];
+            for (int e = 0; e < (int) ss.k && e < 10; ++e) { const int32_t v = h_ids_[(size_t) tb0 * ss.k + e]; std::memcpy(hp + e, &v, 4); }
+            for (int e = 0; e < 4; ++e) hp[10 + e] = h_x_[(size_t) tb0 * g.n_embd + e];
+            hp[14] = (float) (int32_t) *seq;   // how far the GPU is when the host starts serving this layer
+            if (g_flag_probe.empty()) g_flag_probe.assign((size_t) g.n_layers * 4, 0u);
+            g_flag_probe[(size_t) l * 4] = *seq; g_flag_probe[(size_t) l * 4 + 1] = *(volatile uint32_t*) h_flagA_;
+            g_flag_probe[(size_t) l * 4 + 2] = *(volatile uint32_t*) h_flagB_; g_flag_probe[(size_t) l * 4 + 3] = *(volatile uint32_t*) flag;
+        }
         set_plan_slot(grp);
         const int tb = gtb[grp], n = gte[grp] - gtb[grp];
         progress_at("verify window: the CPU experts of layer", l);
@@ -1136,12 +1400,161 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         *flag = want;
         ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
         ms_pool += ms_since(b);
+        if (seg_next < seg_n_[T] && grp == G - 1 && l == seg_last_of_[T][seg_next - 1]) {
+            // this layer ends segment seg_next - 1 and its flag is up: the next one can go in
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            _lt = Clock::now();
+            le = cudaGraphLaunch(seg_exec_[T][seg_next], cs_);
+            if (le != cudaSuccess) {
+                err = std::string("verify: segment launch: ") + cudaGetErrorString(le);
+                return false;
+            }
+            { const double _m = ms_since(_lt); g_launch_ms += _m; if (_m > g_launch_max) g_launch_max = _m; ++g_launch_n; }
+            if (g_ev != nullptr && seg_next < kMaxSegs) cudaEventRecord(g_ev[seg_next], cs_);
+            ++seg_next;
+        }
     }
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (std::getenv("MAYA_LAUNCH_TIMING") != nullptr) {   // (diagnostic) the launches against the window's wall time
+        ++g_win; g_wall += ms_since(t0);
+        if (g_ev != nullptr && g_win % 4 == 0 && !nograph_) {
+            cudaEventRecord(g_ev[seg_n_[T] < kMaxSegs ? seg_n_[T] : kMaxSegs], cs_);
+            (void) cudaEventSynchronize(g_ev[seg_n_[T] < kMaxSegs ? seg_n_[T] : kMaxSegs]);
+            float seg_ms[kMaxSegs + 1] = {};
+            for (int i = 0; i <= seg_n_[T] && i < kMaxSegs; ++i) (void) cudaEventElapsedTime(&seg_ms[i], g_ev[i], g_ev[i + 1]);
+            std::fprintf(stderr, "      segments on the GPU timeline (ms, launch to launch):");
+            for (int i = 0; i < seg_n_[T] && i < kMaxSegs; ++i) std::fprintf(stderr, " %d:%.1f", i, seg_ms[i]);
+            std::fprintf(stderr, "  | whole window wall %.1f ms\n", ms_since(t0));
+        }
+        if (g_win % 4 == 0)
+            std::fprintf(stderr, "      window timing: last window %.1f ms wall, of which the prologue before the launch %.1f ms; cudaGraphLaunch host time per window %.1f ms over %d launches (slowest single launch %.1f ms); T %d, segments %d, nograph %d; windows since the last print %d, launches %d, segments launched in this window %d\n",
+                         ms_since(t0), _win_ms0, g_launch_ms / 4, g_launch_n / 4, g_launch_max, T, seg_n_[T], (int) nograph_, g_win, g_launch_n, seg_next);
+        g_launch_ms = 0; g_launch_max = 0; g_launch_n = 0;
+    }
+    if (rs_snap_ != nullptr && T == 1) {   // (diagnostic) R at every layer's entry; layers 0/1 at every stamp
+        static int shown = 0;
+        if (shown++ < 1) {
+            const ModelGeometry& gd = *g_;
+            dump_layer3_kv(*ss_, "after_first_window");
+            if (flags_dev_ != nullptr) {   // (diagnostic) the flags right after each layer's first wait: below the ring means it did not wait
+                std::vector<uint32_t> fl((size_t) g.n_layers * 16);
+                if (cudaMemcpy(fl.data(), flags_dev_, fl.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    for (int l = 7; l < 15 && l < (int) g.n_layers; ++l) {
+                        const uint32_t* f = fl.data() + (size_t) l * 16;
+                        std::fprintf(stderr, "      layer %2d (ring %u): BEFORE the first wait: counter %u, A %u, B %u | AFTER it: A %u B %u M %u | at stamp 22: A %u B %u M %u | counter after the doorbell %u, at the end of post %u\n",
+                                     l, (unsigned) l + 1, f[4], f[5], f[6], f[0], f[1], f[2], f[8], f[9], f[10], f[3], f[7]);
+                    }
+                    int nowait = 0;
+                    for (int l = 0; l < (int) g.n_layers; ++l) {
+                        const uint32_t ring = (uint32_t) l + 1;
+                        if (l < 11 && fl[(size_t) l * 16] < ring) {
+                            ++nowait;
+                            if (nowait <= 12) std::fprintf(stderr, "      layer %2d: after its first wait the flags were A %u, B %u, M %u (ring %u) - it did not wait\n", l, fl[(size_t) l * 16], fl[(size_t) l * 16 + 1], fl[(size_t) l * 16 + 2], ring);
+                        }
+                    }
+                    std::fprintf(stderr, "      layers whose first wait did not wait: %d of %d\n", nowait, (int) g.n_layers);
+                }
+            }
+            if (!g_host_probe.empty()) {   // (diagnostic) the host's doorbell view against the device's
+                int bad = 0;
+                for (int l = 0; l < 11 && l < (int) g.n_layers; ++l) {
+                    const float* st = rs_snap_ + ((size_t) (g.n_layers + l * kStampSlots + 24)) * kRsSnapFloats;
+                    const int32_t* dev_ids = (const int32_t*) (st + 38);
+                    const int32_t* host_ids = (const int32_t*) &g_host_probe[(size_t) l * 16];
+                    bool same = true;
+                    for (int e = 0; e < (int) ss.k && e < 10; ++e) same = same && dev_ids[e] == host_ids[e];
+                    const float* mx = rs_snap_ + ((size_t) (g.n_layers + l * kStampSlots + 18)) * kRsSnapFloats + 8;
+                    const int32_t* bell_ids = (const int32_t*) (rs_snap_ + ((size_t) (g.n_layers + l * kStampSlots + 17)) * kRsSnapFloats + 40);
+                    const int32_t* dev_ids2 = (const int32_t*) (rs_snap_ + ((size_t) (g.n_layers + l * kStampSlots + 24)) * kRsSnapFloats + 40);
+                    bool bell_same = true;
+                    for (int e = 0; e < (int) ss.k && e < 10; ++e) bell_same = bell_same && bell_ids[e] == dev_ids[e] && dev_ids2[e] == dev_ids[e];
+                    if (!bell_same)
+                        std::fprintf(stderr, "      the ids on the device changed after the doorbell of layer %d: at the doorbell %d %d %d %d %d | stamp 24 %d %d %d %d %d\n", l,
+                                     bell_ids[0], bell_ids[1], bell_ids[2], bell_ids[3], bell_ids[4], dev_ids2[0], dev_ids2[1], dev_ids2[2], dev_ids2[3], dev_ids2[4]);
+                    if (!same)
+                        std::fprintf(stderr, "      doorbell view differs at layer %d: host ids %d %d %d %d %d | device ids %d %d %d %d %d | host x[0..2] %g %g %g | device %g %g %g\n",
+                                     l, host_ids[0], host_ids[1], host_ids[2], host_ids[3], host_ids[4], dev_ids[0], dev_ids[1], dev_ids[2], dev_ids[3], dev_ids[4],
+                                     g_host_probe[(size_t) l * 16 + 10], g_host_probe[(size_t) l * 16 + 11], g_host_probe[(size_t) l * 16 + 12], mx[0], mx[1], mx[2]);
+                    else if (std::fabs(g_host_probe[(size_t) l * 16 + 10] - mx[0]) > 1e-6f)
+                        std::fprintf(stderr, "      doorbell x differs at layer %d (ids same): host x[0..2] %g %g %g | device %g %g %g\n", l,
+                                     g_host_probe[(size_t) l * 16 + 10], g_host_probe[(size_t) l * 16 + 11], g_host_probe[(size_t) l * 16 + 12], mx[0], mx[1], mx[2]), ++bad;
+                    bad += same ? 0 : 1;
+                }
+                for (int l = 7; l < 14 && l < (int) g.n_layers; ++l)
+                    std::fprintf(stderr, "      layer %2d: when the host began serving, counter %u, flag A %u, flag B %u, flag M %u\n", l,
+                                 g_flag_probe[(size_t) l * 4], g_flag_probe[(size_t) l * 4 + 1], g_flag_probe[(size_t) l * 4 + 2], g_flag_probe[(size_t) l * 4 + 3]);
+                std::fprintf(stderr, "      doorbell view: %d of 11 layers differ; GPU counter when the host began serving layers 8..10: %d %d %d\n", bad, (int) g_host_probe[8 * 16 + 14], (int) g_host_probe[9 * 16 + 14], (int) g_host_probe[10 * 16 + 14]);
+            }
+            if (const char* mf = std::getenv("MAYA_PROBE_MOE_FILE")) {   // (diagnostic) the stamp slots of layers 0..6, raw
+                if (FILE* f = std::fopen(mf, "wb")) { for (int l = 0; l < 11; ++l) std::fwrite(rs_snap_ + ((size_t) (gd.n_layers + l * kStampSlots)) * kRsSnapFloats, 4, (size_t) kStampSlots * kRsSnapFloats, f); std::fclose(f); }
+            }
+            if (const char* qf = std::getenv("MAYA_PROBE_QSA_FILE")) {   // (diagnostic) layer 3's attention internals
+                if (qsa_snap_) if (FILE* f = std::fopen(qf, "wb")) { std::fwrite(qsa_snap_, 4, 22528, f); std::fclose(f); }
+            }
+            if (const char* rf = std::getenv("MAYA_PROBE_RS_FILE")) {   // (diagnostic) every layer's entry snapshot, raw
+                if (FILE* f = std::fopen(rf, "wb")) { std::fwrite(rs_snap_, 4, (size_t) gd.n_layers * kRsSnapFloats, f); std::fclose(f); }
+            }
+            for (int64_t l = 0; l < gd.n_layers; ++l) {
+                const float* q = rs_snap_ + (size_t) l * kRsSnapFloats;
+                const int hc = (int) gd.hc;
+                int bad = 0; double mx = 0;
+                for (int i = 0; i < hc; ++i) if (!std::isfinite(q[i])) ++bad;
+                for (int i = hc; i < hc + 64; ++i) { const double v = std::fabs((double) q[i]); if (std::isfinite(v)) mx = std::fmax(mx, v); else ++bad; }
+                std::fprintf(stderr, "maya dbg: L%02lld entry: rs=%s%.4g R[0..3]=%.4g %.4g %.4g %.4g max|.| %.3g %s\n", (long long) l, bad ? "NaN(" : "",
+                             (double) q[0], (double) q[hc], (double) q[hc + 1], (double) q[hc + 2], (double) q[hc + 3], mx, bad ? ")" : "");
+            }
+            {   // (diagnostic) what prefill left in layer 0's GDN state and conv history
+                SessionState& s0 = *ss_;
+                const int64_t S = gd.ssm_state_size, HVv = gd.ssm_v_heads, Cc = gd.ssm_conv_channels, DC = gd.ssm_d_conv;
+                const size_t nst = (size_t) S * HVv * (size_t) S, ncv = (size_t) Cc * (size_t) (DC - 1);
+                std::vector<float> a(nst + ncv);
+                if (cudaMemcpy(a.data(), s0.gdn_state, a.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    int bad = 0; double mx = 0;
+                    for (size_t i = 0; i < nst; ++i) { if (!std::isfinite(a[i])) ++bad; else mx = std::fmax(mx, std::fabs((double) a[i])); }
+                    int badc = 0; double mxc = 0;
+                    for (size_t i = nst; i < a.size(); ++i) { if (!std::isfinite(a[i])) ++badc; else mxc = std::fmax(mxc, std::fabs((double) a[i])); }
+                    std::fprintf(stderr, "maya dbg: L0 gdn state after the window: nonfinite %d of %zu, max|.| %.4g, first %.4g %.4g %.4g %.4g | conv history: nonfinite %d, max|.| %.4g, first %.4g %.4g\n",
+                                 bad, nst, mx, (double) a[0], (double) a[1], (double) a[2], (double) a[3], badc, mxc, (double) a[nst], (double) a[nst + 1]);
+                } else {
+                    std::fprintf(stderr, "maya dbg: L0 gdn state read failed: %s\n", cudaGetErrorString(cudaGetLastError()));
+                }
+            }
+            for (int l = 0; l < 11; ++l)
+                for (int i = 1; i < kStampSlots; ++i) {
+                    const float* c = rs_snap_ + ((size_t) (gd.n_layers + l * kStampSlots + i)) * kRsSnapFloats;
+                    double sum = 0; for (int j = 0; j < 28; ++j) sum += std::fabs((double) c[j]);
+                    if (sum == 0) continue;
+                    std::fprintf(stderr, "   L%d stamp %2d: w=%.4g %.4g | shared=%.4g %.4g | mixed=%.4g %.4g | logits=%.4g %.4g | hit_out=%.4g | parts=%.4g | bo=%.4g\n",
+                                 l, i, (double) c[0], (double) c[1], (double) c[4], (double) c[5], (double) c[8], (double) c[9], (double) c[12], (double) c[13],
+                                 (double) c[16], (double) c[20], (double) c[24]);
+                    if (false && i == 24) {
+                        std::fprintf(stderr, "      w[0..9]:"); for (int e = 0; e < 10; ++e) std::fprintf(stderr, " %.4f", (double) c[28 + e]);
+                        std::fprintf(stderr, "\n      ids[0..9]:"); for (int e = 0; e < 10; ++e) { int32_t id; std::memcpy(&id, &c[38 + e], 4); std::fprintf(stderr, " %d", id); }
+                        std::fprintf(stderr, "\n      parts first value by slot[0..9]:"); for (int e = 0; e < 10; ++e) std::fprintf(stderr, " %.4g", (double) c[48 + e]);
+                        std::fprintf(stderr, "\n      hit_out first value by slot[0..9]:"); for (int e = 0; e < 10; ++e) std::fprintf(stderr, " %.4g", (double) c[58 + e]);
+                        std::fprintf(stderr, "\n");
+                    }
+                    if (l == 0 && i == 6)
+                        std::fprintf(stderr, "      GDN given/produced: mixed=%.4g %.4g | qkv=%.4g %.4g | h(conv)=%.4g %.4g | gate=%.4g %.4g | beta=%.4g %.4g | z=%.4g %.4g | y=%.4g %.4g | gamma=%.4g %.4g\n",
+                                     (double) c[52], (double) c[53], (double) c[48], (double) c[49], (double) c[44], (double) c[45], (double) c[36], (double) c[37],
+                                     (double) c[40], (double) c[41], (double) c[32], (double) c[33], (double) c[28], (double) c[29], (double) c[56], (double) c[57]);
+                }
+            std::fflush(stderr);
+        }
+    }
     progress_at("verify window: waiting for the expert copies", (int64_t) T);
-    cudaStreamSynchronize(copy_);   // no host function of this window may raise flag B in the next one
+    if (const cudaError_t q = cudaStreamQuery(cs_); q != cudaSuccess && q != cudaErrorNotReady) {   // (diagnostic)
+        int dev = -1; cudaGetDevice(&dev);
+        std::fprintf(stderr, "maya dbg: window end: cudaStreamQuery(cs_) -> %s (device %d, verifier device %d, cs_ %p)\n",
+                     cudaGetErrorString(q), dev, device_, (void*) cs_);
+    }
+    if (const cudaError_t ce = cudaStreamSynchronize(copy_); ce != cudaSuccess) {   // (diagnostic)
+        int dev = -1; cudaGetDevice(&dev);
+        std::fprintf(stderr, "maya dbg: window end: cudaStreamSynchronize(copy_) -> %s (device %d, verifier device %d, copy_ %p)\n",
+                     cudaGetErrorString(ce), dev, device_, (void*) copy_);
+    }
     if (prof_on_ && G == 1) {       // the window's GPU stage stamps
         cudaMemcpy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
         const int64_t L = g.n_layers;
@@ -1263,6 +1676,7 @@ void Verifier::publish_plan(void* ctx) {
 
 bool Verifier::commit(int n_keep, std::string& err) {
     const OnDevice on_device(device_);
+    cuda_error_probe("Verifier::commit entry");
     if (n_keep < 1 || n_keep > last_t_) { err = "verify: commit count out of range"; return false; }
     const Clock::time_point t0 = Clock::now();
     h_commit_[0] = n_keep;

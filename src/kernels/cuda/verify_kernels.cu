@@ -111,7 +111,8 @@ __global__ void __launch_bounds__(256) gdn_ab_multi_kernel(const float* __restri
     }
 }
 
-__global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __restrict__ state,
+template <int RGv>
+__global__ void __launch_bounds__(S * RGv) gdn_step_norm_multi_kernel(float* __restrict__ state,
                                                                      const float* __restrict__ hbuf, int C,
                                                                      const float* __restrict__ gate,
                                                                      const float* __restrict__ beta,
@@ -120,8 +121,8 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
                                                                      const int32_t* __restrict__ n_keep, int t_out_begin) {
     __shared__ float sk[S], sq[S];
-    __shared__ float red[RG][S];
-    __shared__ float wsum[S * RG / 32];
+    __shared__ float red[RGv][S];
+    __shared__ float wsum[S * RGv / 32];
     const int head = blockIdx.x;
     const int col = threadIdx.x;
     const int rg = threadIdx.y;
@@ -130,11 +131,12 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     const int qk = S * h_k;             // q at [0, qk), k at [qk, 2qk), v at [2qk, ...)
     const int value_dim = S * h_v;
     const int n = n_keep ? *n_keep : T;
-    float s[RPG];
-    float* base = state + ((size_t) (rg * RPG) * h_v + head) * S + col;
+    constexpr int RPGv = S / RGv;
+    float s[RPGv];
+    float* base = state + ((size_t) (rg * RPGv) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
-    for (int r = 0; r < RPG; ++r) s[r] = base[r * row_stride];
+    for (int r = 0; r < RPGv; ++r) s[r] = base[r * row_stride];
     for (int t = 0; t < n; ++t) {
         const float* ht = hbuf + (size_t) t * C;
         __syncthreads();                // the previous token is done with sk/sq/red/wsum
@@ -143,23 +145,25 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         const float g = __expf(gate[(size_t) t * h_v + head]);
         float kv = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) kv = fmaf(s[r], sk[rg * RPG + r], kv);
+        for (int r = 0; r < RPGv; ++r) kv = fmaf(s[r], sk[rg * RPGv + r], kv);
         red[rg][col] = kv;
         __syncthreads();
-        const float kv_col = red[0][col] + red[1][col] + red[2][col] + red[3][col];
+        float kv_col = 0;
+        for (int q = 0; q < RGv; ++q) kv_col += red[q][col];
         const float delta = (ht[2 * qk + head * S + col] - g * kv_col) * beta[(size_t) t * h_v + head];
         float o = 0.0f;
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) {
-            s[r] = fmaf(g, s[r], sk[rg * RPG + r] * delta);
-            o = fmaf(s[r], sq[rg * RPG + r], o);
+        for (int r = 0; r < RPGv; ++r) {
+            s[r] = fmaf(g, s[r], sk[rg * RPGv + r] * delta);
+            o = fmaf(s[r], sq[rg * RPGv + r], o);
         }
         __syncthreads();
         red[rg][col] = o;
         __syncthreads();
         float oc = 0.0f, sq_part = 0.0f;
         if (rg == 0) {
-            oc = (red[0][col] + red[1][col] + red[2][col] + red[3][col]) * rsqrtf((float) S);
+            for (int q = 0; q < RGv; ++q) oc += red[q][col];
+            oc *= rsqrtf((float) S);
             sq_part = oc * oc;
         }
         if (t < t_out_begin) continue;   // a replayed token: its state update is needed, its output is not
@@ -167,7 +171,8 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
         if ((tid & 31) == 0) wsum[tid >> 5] = sq_part;
         __syncthreads();
         if (rg == 0) {
-            const float ss = wsum[0] + wsum[1] + wsum[2] + wsum[3];
+            float ss = 0;
+            for (int q = 0; q < S * RGv / 32; ++q) ss += wsum[q];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
             y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
@@ -175,7 +180,7 @@ __global__ void __launch_bounds__(S * RG) gdn_step_norm_multi_kernel(float* __re
     }
     if (n_keep != nullptr && n > 0) {
 #pragma unroll
-        for (int r = 0; r < RPG; ++r) base[r * row_stride] = s[r];
+        for (int r = 0; r < RPGv; ++r) base[r * row_stride] = s[r];
     }
 }
 
@@ -416,7 +421,10 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
         std::exit(1);
     }
-    gdn_step_norm_multi_kernel<<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
+    // (MUSA: the upstream 4-row block is what the graph instantiates - a 128-thread block of this kernel is
+    //  refused at instantiation, found by leaving one kernel out at a time - and src/kernels/gdn_multi_parity.cpp
+    //  checks it against the verified single-token kernel.)
+    gdn_step_norm_multi_kernel<4><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
         state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
     check("gdn_step_norm_multi");
 }
@@ -474,6 +482,10 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     __threadfence();
     *skip = ring;
 }
+__global__ void record_u32x3_kernel(const volatile uint32_t* a, const volatile uint32_t* b, const volatile uint32_t* c,
+                                        uint32_t* out) {
+    if (threadIdx.x == 0) { out[0] = *a; out[1] = *b; out[2] = *c; }
+}
 __global__ void wait_flag_ge_or_kernel(const volatile uint32_t* flag, uint32_t value, const volatile uint32_t* skip) {
     if (*skip == value) return;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 700
@@ -503,6 +515,10 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                                                              blob, plan, capx, skip, ring);
     check("resident_plan");
 }
+void record_u32x3(const uint32_t* a, const uint32_t* b, const uint32_t* c, uint32_t* out, void* stream) {
+    record_u32x3_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(a, b, c, out);
+}
+
 void wait_flag_ge_or(const uint32_t* flag, uint32_t value, const uint32_t* skip, void* stream) {
     wait_flag_ge_or_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(flag, value, skip);
     check("wait_flag_ge_or");
@@ -537,6 +553,33 @@ void embedding_gather_dev(const uint8_t* codes, const float* scales, const float
     check("embedding_gather_dev");
 }
 
+__global__ void strided_rows_copy_kernel(float* __restrict__ dst, size_t dst_pitch, const float* __restrict__ src,
+                                         size_t src_pitch, size_t n_float) {
+    const size_t r = blockIdx.y;
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n_float)
+        *(float*) ((unsigned char*) dst + r * dst_pitch + i * 4) = *(const float*) ((const unsigned char*) src + r * src_pitch + i * 4);
+}
+
+bool memcpy2d_rows(void* dst, size_t dst_pitch, const void* src, size_t src_pitch, size_t width, size_t n_rows, void* stream) {
+#if defined(STRATA_USE_MUSA)
+    if (n_rows == 0 || width == 0) return true;
+    if (width % 4 == 0 && dst_pitch % 4 == 0 && src_pitch % 4 == 0) {
+        const size_t n_float = width / 4;
+        strided_rows_copy_kernel<<<dim3((unsigned) ((n_float + 255) / 256), (unsigned) n_rows), 256, 0, (cudaStream_t) stream>>>(
+            (float*) dst, dst_pitch, (const float*) src, src_pitch, n_float);
+    } else {   // not float-aligned (none of the callers): row by row on the copy engine
+        for (size_t r = 0; r < n_rows; ++r)
+            if (cudaMemcpyAsync((unsigned char*) dst + r * dst_pitch, (const unsigned char*) src + r * src_pitch, width,
+                                cudaMemcpyDeviceToDevice, (cudaStream_t) stream) != cudaSuccess)
+                return false;
+    }
+    return cudaGetLastError() == cudaSuccess;
+#else
+    return cudaMemcpy2DAsync(dst, dst_pitch, src, src_pitch, width, n_rows, cudaMemcpyDeviceToDevice, (cudaStream_t) stream) == cudaSuccess;
+#endif
+}
+
 void broadcast_streams(const float* x, float* R, int64_t n_embd, int hc, int n_tok, void* stream) {
     broadcast_streams_kernel<<<dim3((unsigned) ((n_embd * hc + 255) / 256), (unsigned) n_tok), 256, 0,
                                (cudaStream_t) stream>>>(x, R, n_embd, hc);
@@ -553,7 +596,7 @@ void copy_indexed(float* dst, const float* src, int64_t stride, const int32_t* i
 namespace { __global__ void gpu_stamp_kernel(unsigned long long* buf, int i) {
     unsigned long long t;
 #if defined(__HIPCC__)
-    t = wall_clock64() * 10ull;   // gfx11: a constant 100 MHz counter, in ns
+    t = wall_clock64();   // MUSA/HIP: SM clock64 cycles, NOT ns (the host converts with the measured rate)
 #else
     asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
 #endif

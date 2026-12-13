@@ -23,6 +23,7 @@
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
 
+#include <cstdlib>
 #include "strata/kernels/native_mmvq.hpp"
 #include "strata/kernels/iq_kernels.hpp"
 
@@ -661,6 +662,78 @@ __global__ void native_q6_k_mmvq_kernel(const Q6KBlock* __restrict__ w,
     }
 }
 
+// Q6_K with SIXTEEN bytes a lane (measured: four bytes a lane tops out at 127 GB/s on this card, sixteen
+// reaches 483).  Eight lanes cover one super-block: a lane owns the dot calls 4c..4c+3, so the uint4 at
+// ql + 16c IS its four `vl` ints (one load instead of four), and the uint4 at qh + 16*((c>>2)*2 + (c>>1)&1) is
+// their four `vh` ints.  vh_shift, bq8_offset and the scale pair are one per chunk of four calls.
+// Index arithmetic is exactly vec_dot_q6_K_q8_1's: iqs = 4c + j, bq8_offset = 4*(iqs/16) + (iqs%16)/8,
+// scale_offset = 8*(iqs/16) + (iqs%16)/4, vh_shift = 2*((iqs%16)/8), u[i] = int (iqs%8) of block bq8+2i.
+__global__ void __launch_bounds__(WARPS * WARP, 1) native_q6k_wide_kernel(
+        const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y, int n_out,
+        int blocks_per_row) {
+    const int lane = int(threadIdx.x) & 31, warp = int(threadIdx.x) >> 5;
+    const int row = int(blockIdx.x) * WARPS + warp;
+    if (row >= n_out) return;
+    const Q6KBlock* wr = w + (std::size_t) row * blocks_per_row;
+    const int c = lane & 7, sub = lane >> 3;
+    const int qh_chunk = (c >> 2) * 2 + (c & 1);   // idx 0..3,4..7,0..3,4..7,8..11,12..15,8..11,12..15
+    const int shift = 2 * ((c >> 1) & 1);
+    const int bq8 = 4 * (c >> 2) + ((c >> 1) & 1);
+    const int sc_off = 8 * (c >> 2) + (c & 3);
+    float s = 0.f;
+    for (int base = 0; base < blocks_per_row; base += WARPS) {
+        const int b = base + sub;
+        if (b >= blocks_per_row) continue;
+        const Q6KBlock* B = wr + b;
+        const uint4 ql4 = *((const uint4*) ((const unsigned char*) B->ql + 16 * c));
+        const uint4 qh4 = *((const uint4*) ((const unsigned char*) B->qh + 16 * qh_chunk));
+        const int vl[4] = {(int) ql4.x, (int) ql4.y, (int) ql4.z, (int) ql4.w};
+        const int vh[4] = {(int) qh4.x >> shift, (int) qh4.y >> shift, (int) qh4.z >> shift, (int) qh4.w >> shift};
+        const int8_t* sc = B->scales + sc_off;
+        const Q81Block* xb = x + (std::size_t) b * 8;
+        const float d8a = __low2float(xb[bq8 + 0].ds);
+        const float d8b = __low2float(xb[bq8 + 2].ds);
+        float bs = 0.f;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int u0 = ((const int*) xb[bq8 + 0].qs)[(4 * c + j) & 7];
+            const int u1 = ((const int*) xb[bq8 + 2].qs)[(4 * c + j) & 7];
+            const int vil = vl[j] & 0x0f0f0f0f;
+            const int vih = (vh[j] << 4) & 0x30303030;
+            const int vi = __vsubss4(vil | vih, 0x20202020);
+            const int vil2 = (vl[j] >> 4) & 0x0f0f0f0f;
+            const int vih2 = ((vh[j] >> 4) << 4) & 0x30303030;
+            const int vi2 = __vsubss4(vil2 | vih2, 0x20202020);
+            bs += d8a * (__dp4a(vi, u0, 0) * sc[0]) + d8b * (__dp4a(vi2, u1, 0) * sc[4]);
+        }
+        s += __half2float(B->d) * bs;
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = s;
+}
+
+// One warp a row, four rows a block: no shared memory and no __syncthreads, so the reduction is a warp
+// shuffle and each lane issues the whole row's loads itself.  Used for ncols == 1 (decode).
+template<typename F>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_mmvq_row_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                       float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31, warp = int(threadIdx.x) >> 5;
+    const int row = int(blockIdx.x) * WARPS + warp;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / F::DIV;
+    const typename F::Block* wr = w + (std::size_t) row * blocks_per_row;
+    float s = 0.0f;
+    for (int k = lane; k < blocks_per_row * F::T; k += WARP) {
+        const int kbx = k / F::T;
+        const int kqs = F::kqs(k % F::T);
+        const typename F::W wv = F::load(wr + kbx, kqs);
+        s += F::apply(wv, x + (std::size_t) kbx * F::KBY, kqs);
+    }
+    s = warp_sum(s);
+    if (lane == 0) y[row] = s;
+}
+
 // The four 32-element formats use native two-byte loads and VDR=2. The affine
 // Q4_0/Q5_0 correction consumes the original-input sum stored in Q8_1, exactly
 // as the pinned CUDA dot does; a signed-integer code substitution would differ.
@@ -1042,6 +1115,38 @@ __global__ void native_mmvq_multi_kernel(const typename F::Block* __restrict__ w
     }
 }
 
+// One warp a row, every column applied to the same loaded weight block: the multi-column twin of
+// native_mmvq_row_kernel.  The weight traffic is the same as the exact block-per-row layout (one load per
+// (row, block)) with a warp shuffle for the reduction instead of shared memory and __syncthreads.
+template<typename F, int NCOLS>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_mmvq_multi_row_kernel(const typename F::Block* __restrict__ w,
+                                             const Q81Block* __restrict__ x, float* __restrict__ y, int n_in,
+                                             int n_out) {
+    const int lane = threadIdx.x & 31, warp = int(threadIdx.x) >> 5;
+    const int row = int(blockIdx.x) * WARPS + warp;
+    if (row >= n_out) return;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    const typename F::Block* wr = w + (std::size_t) row * blocks_per_row;
+    float s[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) s[j] = 0.0f;
+    for (int k = lane; k < blocks_per_row * F::T; k += WARP) {
+        const int kbx = k / F::T;
+        const int kqs = F::kqs(k % F::T);
+        const typename F::W wv = F::load(wr + kbx, kqs);
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j)
+            s[j] += F::apply(wv, x + (std::size_t) j * x_stride + (std::size_t) kbx * F::KBY, kqs);
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        s[j] = warp_sum(s[j]);
+        if (lane == 0) y[(std::size_t) j * n_out + row] = s[j];
+    }
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1053,7 +1158,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return;
     }
     const dim3 threads(WARP, WARPS);
-    if (n_in / F::DIV < F::BPI) {
+    static const bool row_shape = [] {   // MAYA_MMVQ_ROW=0 restores llama.cpp's layouts
+        const char* v = std::getenv("MAYA_MMVQ_ROW");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    if (row_shape && n_in / F::DIV >= F::BPI) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        native_mmvq_multi_row_kernel<F, NCOLS><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+    } else if (n_in / F::DIV < F::BPI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_mmvq_multi_kernel<F, NCOLS, WARPS, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
@@ -1376,7 +1488,25 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
     const auto* x = static_cast<const Q81Block*>(x_q8_1);
     const auto s = static_cast<cudaStream_t>(stream);
     const dim3 threads(WARP, WARPS);
-    if (n_in / 256 < WARPS * WARP / 32) {
+    static const bool row_shape = [] {   // MAYA_MMVQ_ROW=0 restores llama.cpp's layout
+        const char* v = std::getenv("MAYA_MMVQ_ROW");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    // The 16-byte kernel is 1.24x faster in isolation (157.6 against 126.9 GB/s) and bit-equal in accuracy
+    // (teacher-forced 35/39, the same as the 4-byte mapping), but end to end it measured neutral
+    // (69.4 against 69.6 ms/token at 32K): the dense projections are 37% of a layer and in the engine they are
+    // not load-width bound.  Off by default; MAYA_MMVQ_WIDE=1 enables it.
+    static const bool wide = [] {
+        const char* v = std::getenv("MAYA_MMVQ_WIDE");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    if (row_shape && wide) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        native_q6k_wide_kernel<<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_out, (int) (n_in / 256));
+    } else if (row_shape) {
+        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+        native_mmvq_row_kernel<Q6KTraits><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+    } else if (n_in / 256 < WARPS * WARP / 32) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q6_k_mmvq_kernel<true><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {

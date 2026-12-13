@@ -21,9 +21,12 @@ constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows; one mor
 constexpr int UP_COLS = 32;                      // columns d per `up` block (x 4 streams = 128 rows)
 constexpr int UP_BLOCKS = N / UP_COLS;           // 80
 
+// The width argument is not optional on MUSA: its physical warp is 128 lanes, so a shuffle without one
+// crosses the four 32-lane sub-warps this 256-thread block is laid out over, and every warp's partial sum
+// comes back mixed with three other warps'.  (The GDN and flash-attention kernels pass 32 for this reason.)
 __device__ __forceinline__ float warp_sum(float v) {
 #pragma unroll
-    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 32);
     return v;
 }
 __device__ __forceinline__ float sigmoidf_(float x) { return 1.0f / (1.0f + __expf(-x)); }

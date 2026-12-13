@@ -1,0 +1,291 @@
+# Qwen3.8-Flash-Next on 2x MTT S4000: decode, night of 2026-12-12/13
+
+One card 0 is the user's, so all numbers are cards 2 and 3 (`--layer-split 24 --split-device 1`), serve mode,
+`MAYA_PREFILL_MMQ=0`, all 24576 experts resident in VRAM (100% hit, no RAM fetch).  The machine carries another
+tenant on card 0 part of the time, which moves every engine number by up to 40%; every comparison below was
+measured back to back in one batch.
+
+## Where it stands
+
+| 32K prompt, 64 tokens out | ms/token | tok/s |
+|---|---|---|
+| start of the night | 168 | 5.9 |
+| after the five changes below | 69.6 | **14.4** |
+| 4K prompt, same changes | 68-72 | 13.9-14.6 |
+
+Prefill: 32K prompt = 991-1112 tok/s (batched prompt path).
+
+Teacher-forced accuracy on real text: 28/32 and 48/56 (85-87%), identical to the reference-level accuracy
+measured earlier; every token the window returns is the argmax of its own logits (checked over 21 rows).  The
+raw-text continuations that read as garbage are the model's own behaviour on prompts without the chat template,
+not an engine defect.
+
+## The five changes (all measured back to back)
+
+1. **A window with no drafter is one position.**  The verifier's minimum window is 2 (`S = max(spec, 2)` on
+   MUSA) and the serve loop took `T = S`, so position 1 verified `drafts[0]` - a slot no drafter ever wrote,
+   always rejected - and half of every expert pass was thrown away.  131.8 -> 104.35 ms/token (2 cards, spec 0).
+   `src/program/generate.cpp`.
+2. **The prompt-lookup drafter was gated off without an MTP.**  `sbuf[0] == drafts[0]` exists so the lookup and
+   the MTP cannot propose different tokens; with no MTP `drafts[0]` is 0, so the proposal was used only when it
+   predicted token 0 (15 drafts offered, 0 accepted on a 32K prompt).  With no MTP there is nothing to disagree
+   with: take it.  Then every window offered 1 draft and 98-100% were accepted.
+   `src/program/generate.cpp`.
+3. **Lookup ties prefer the occurrence with room to propose.**  `propose` keeps the longest match and, on a tie,
+   the newest, but the proposal is capped by `cur - best_end`, so ties pinned it at one token.  Average window
+   1.94 -> 2.53 positions at 4K.
+   `src/spec/suffix_drafter.cpp`.
+4. **The dense Q6_K projections: a warp a row instead of four warps a row.**  The engine used llama.cpp's
+   `mmvq` shape: one output row a block, 128 threads splitting the row's 10 super-blocks, then a
+   shared-memory cross-warp sum.  A row is only 2100 B of weight, so each thread got 16 B of load and the
+   block then reduced.  On the exact layer sequence (10240x2560, 6144x2560, 2560x6144, 640x2560, 640x2560 x 24)
+   that shape measures 9.90 ms a window isolated; one warp a row with four rows a block measures 9.40.
+   In the engine the window went 238.5 -> 169.3 ms at 4K (-29%) and the 32K decode 5.9 -> 12.5 tok/s.
+   The multi-column (draft verifying) twin is in too.  `MAYA_MMVQ_ROW=0` restores the old layouts.
+   `src/kernels/cuda/native_mmvq.cu`.
+5. **The device-planned expert group is the default.**  Each layer asked the host to publish its expert plan:
+   two PCIe round trips a layer, 96 a token.  When every routed expert is resident the GPU can build the same
+   plan itself (`resident_plan`), and a group that is not all-resident clears `skip` and falls back to the
+   host's plan, so the fallback is exact.  110 -> 72 ms/token at 4K (9.1 -> 13.8 tok/s).
+   `src/core/verify.cpp`.
+
+## What a token costs now (4K window, T ~ 1.9, measured by doubling each call and by switching it off)
+
+| part | ms/token | note |
+|---|---|---|
+| routed experts | 22 | 1.54 GB, 70 GB/s |
+| dense projections | 20 | 1.18 GB, 59 GB/s |
+| shared expert + router + topk | 10 | |
+| QSA attention | 2 | |
+| GDN recurrence | < 1 | the state stays in cache |
+| hyper-connections (gr_read x2 + gr_write) | < 1 | |
+| activation quantisation | < 1 | |
+| rest (combine, copies, commit, head) | ~15 | |
+| doorbell waits | ~0 with the device plan (was ~38) | |
+
+The same kernels measure 128-195 GB/s in isolation on the shapes the engine uses, so the two GEMV families still
+run at about half the rate their own kernels achieve.  That half is the next target, and after it the
+per-position small-op tail.
+
+## Where the remaining speed has to come from
+
+A token's critical path runs through all 48 layers, so with a layer split the wall is `48 x per-layer` no matter
+how many cards: more cards buy memory, not latency.  The per-layer chain is ~25 dependent small kernels, and the
+whole chain averages ~25-40 GB/s where its kernels alone do 128-195.
+
+1. Make the per-layer chain run at its kernels' rate (2x on the GEMV part, then the small-op tail).
+2. Speculative windows: each extra position costs ~32% of a pass (weights read once, experts once per position),
+   so a working MTP drafter with 3 drafts would take 4 positions a window.
+3. Prefill is 991-1112 tok/s against the 1650 target; it is a separate path (`MAYA_PREFILL_MMQ=0`).
+
+## State of the tree
+
+Uncommitted, as instructed (nothing is committed or pushed before the speed target is met).  Diagnostic
+switches that must be removed before any commit: `MAYA_ABL_*` (phase ablations, in native_mmvq.cu, iq_kernels.cu,
+shared_expert.cu, native_bf16.cu, native_router.cu, qsa_decode_attn.cu, verify_kernels.cu, fused_gr.cu, gr.cu,
+verify.cpp), `MAYA_MMVQ_STATS` and `MAYA_MMVQ_SHAPES` (byte and shape counters), `MAYA_SAMPLE_CHECK` (readback
+against the logits), `MAYA_EXPERT_IQ4NL` (the shared-codebook down dot, a real change from the previous round,
+default on).
+
+## Addendum 2 (morning): where the remaining time actually is
+
+Two measurements settled it.
+
+**The layer count is a straight line.** `MAYA_ABL_LAYERS=N` truncates each stage to its first N layers. Wall time per
+token at 4K, T=1, 32 tokens: N=1 60.6 ms, N=8 75.6 ms, N=24 108.7 ms. Slope (N=8 to N=24) = **2.07 ms per layer
+count, i.e. 1.03 ms per layer per stage**; the intercept is 59 ms, and most of that intercept is the one-time
+graph capture plus first-touch warm-up of the whole path, amortised over 32 tokens (the `cudaStreamSynchronize`
+inside the window owns it, which is why verify reads 58.4 ms with one layer).
+
+**Graph replay is not slower than stream launches.** The same 144 real kernels that make a 24-layer window of
+dense projections: 10.519 ms launched from the host in a stream (126.3 GB/s), 10.444 ms replayed from one captured
+graph node-for-node (127.2 GB/s). So the engine's graph path costs nothing extra, and the old worry that the
+per-node dispatch was the wall is wrong (a node costs 1.7 us, measured separately).
+
+**So the budget is now fully accounted for.** At 4K, T=1: 48 layers x 1.03 ms = ~50 ms, plus ~15 ms of per-token
+work (head 3, commit 2, PLE gather 2, two graph launches 4, sampler) = ~65 ms, which is the 14.4-15 tok/s
+measured. Inside a layer the ablated pieces add up to about the same 1.03 ms:
+dense 0.38 (48.6 MB at 127 GB/s), experts 0.25, QSA attention 0.28, shared expert + router 0.21, GDN 0.05.
+There is no hidden tail left: the layer takes what its kernels take.
+
+Which means the next 2.5x has to come from the kernels' own throughput, not from the architecture:
+* the dense Q6_K GEMV does 127 GB/s and the expert GEMVs 128-195, against 686 GB/s of streaming read this card
+  measures - so a 3.5-5x is still on the table in the operators themselves;
+* speculative windows amortise the dense part (a position costs ~30% of a pass), so a working drafter is worth
+  ~1.2-1.4x on top, not more, because the experts and the attention do not amortise;
+* the per-token 15 ms (head 437 MB + commit + PLE + 4 launches) is worth another ~20%.
+
+## The next kernel: one Q6_K super-block per warp (the 3.5-5x that is left)
+
+Why the Q6_K GEMV stops at 127 GB/s: it is INSTRUCTION bound, not bandwidth bound.  `Q6KBlock` is 210 bytes, so
+a block is not 4-byte aligned on odd super-blocks and every weight int has to be fetched as two 2-byte loads
+(`load_int_b2`).  The engine's mapping is `iqs = lane` (32 dot calls a super-block, 8 values each): per call a
+lane issues 4 load instructions (2 for `ql`, 2 for `qh`) for 6.6 bytes of useful weight, and a warp walks the
+block 32 calls deep.  That is ~128 load instructions for a 210-byte block whose ideal is 3 loads.
+
+The mapping that fixes it: **a warp owns one super-block.**  Each lane loads 4 bytes of `ql` (128 B / 32 lanes
+= one int each), 2 bytes of `qh` (64 B / 32 lanes), and 4 lanes share the 16 scale bytes; `d` is one load for
+the warp.  That is 3 load instructions for the whole 210-byte block instead of ~128, and every read is one
+coalesced transaction (ql: 128 B contiguous, qh: 64 B contiguous).  Then each lane holds the 8 weight values it
+is responsible for, takes the matching 8 activation values from the q8_1 block, does 1-2 `dp4a`, and the warp
+reduces once per 32-value sub-block scale.  Arithmetic is identical to llama.cpp's, so the parity test holds.
+
+Two things to keep in mind while writing it: the 6-bit scales are packed 16 bytes per super-block (each lane
+0-15 holds one scale byte and needs its 6 bits unpacked exactly as `vec_dot_q6_K_q8_1` does), and the q8_1
+activation for a 256-value block is 8 blocks of 36 bytes = 288 B, which also wants one coalesced load per warp
+(9 B per lane).
+
+The same treatment applies to Q5_K (176 B a block) and to the IQ4_NL down projection (18 B blocks, where the
+shared-memory codebook already took it from 36 to 88 GB/s; the block-per-warp mapping is what would take it
+further).
+
+CORRECTION to the note above, after counting the instructions properly: a warp already processes a WHOLE
+super-block in one SIMT pass (32 lanes = the 32 `iqs` of the block, one call each), so "a block per warp" is
+what the engine does and my first sketch would have issued MORE instructions, not fewer.  The real waste is
+inside that pass: `vl[0]=ql[0]` and `vl[1]=ql[4]` read 8 bytes a lane for a 128-byte `ql` (2x redundant), and
+`vh[0]=qh[0]`/`vh[1]=qh[4]` read 8 bytes a lane for a 32-byte `qh` - **8x redundant**, because every one of the
+32 calls re-reads the same 32 bytes of high bits with a different shift.  Minimum for a block is ~2 load
+instructions (4 B of `ql` and 2 B of `qh` a lane); the kernel issues 4, so the instruction-count headroom is
+about 2x, matching the 127 measured against the ~250-300 GB/s a load-bound version should reach.  The mapping
+that gets there has to give each lane the high-bit bits for exactly the values it owns (2 bytes a lane instead
+of 8), and hoist `d` and the scale bytes out of the loop.
+
+## Kernel rewrite, measured (not proposed)
+
+The Q6_K GEMV was rewritten and measured on the layer's real matrix sizes.  What the sweeps say:
+
+| arm | GB/s |
+|---|---|
+| engine mapping, 4 bytes a lane (base) | 126.9 - 127.1 |
+| 8 rows a block / 2 rows a block / 2 rows a warp | 124.1 / 93.4 / 108.1 |
+| 2 or 4 super-blocks a lane per iteration | 127.5 / 126.8 |
+| minBlocksPerMultiprocessor 1 / 4 / 8 / 16 | 127.1 / 127.1 / 126.9 / 127.0 |
+| **a uint4 (16 bytes a lane) read of the SAME bytes** | **483.1** |
+| **wide mapping, 16 bytes a lane, 8 lanes a super-block** | **157.6** |
+
+So neither the scheduling nor the register budget moves it: it is the LOAD WIDTH.  A 4-byte-a-lane coalesced read
+tops out at ~127 GB/s on this card where 16 bytes a lane reaches 483 GB/s.  The wide mapping (each lane loads one
+uint4 of `ql` - the 4 dot calls 4c..4c+3 - and one uint4 of `qh` at chunk (c/4)*2 + c%2, eight lanes a super-block,
+four blocks a warp) takes the same kernel to **157.6 GB/s, 1.24x**, and it is correct in shape but its index
+arithmetic still has to be finished against `vec_dot_q6_K_q8_1` before it can go in.
+
+It does not reach the 483 GB/s ceiling because the activation side then takes over: the wide mapping still reads
+the q8_1 block's 288 bytes once per LANE (8 redundant reads a block), and that is the next redundancy to remove
+(the 8 lanes of a block should load the q8_1 block once, cooperatively, and read it back from shared memory).
+
+## The speculative window was capped at two positions (fixed) and the operators are now the budget
+
+`MAYA_SFX_TRACE=1` printed `sfx: k 1 match 3..17` every round: the prompt lookup proposed ONE draft however
+long its match was, so the verifier window could never exceed two positions and the whole amortisation story was
+never in play.  Two things held it:
+
+* `propose()` preferred the LONGEST match, and on periodic text the longest one sits one token back, so the
+  proposal was capped by `cur - best_end`.  It now picks the occurrence that can propose the MOST (ties by
+  match length).
+* the trigram index kept only `WAYS = 4` end positions per key, all of them recent, so the room was 3 tokens
+  however high the window ceiling was.  `WAYS = 16` reaches further back: 7 drafts a round.
+* the cost policy would not try a window it had no measured cost for; the whole proposal is now verified
+  (`MAYA_SFX_FULL`, on by default) and `--spec` no longer caps the lookup ceiling (it is 8, the verifier's).
+
+Measured at 32K, 32K prompt, all experts resident:
+
+| window | tok/s | ms/token | drafts |
+|---|---|---|---|
+| T 2 (before) | 15.19 | 65.84 | 100% |
+| T 4 | 18.9 | 52.59 | 116/118 |
+| T 8 | **21.1** | **47.21** | 219/221 |
+
+`prefill` 925-1110 tok/s.  With a T~7 window a position costs ~39 ms against 69 for a pass, so the amortisation
+is weaker at 32K than the 32% measured at 4K: the experts and the attention scale with positions, only the dense
+projections amortise.
+
+## The operators, measured (this is the budget now)
+
+At T~7 a token is 47.2 ms: routed experts ~22 (46%), QSA attention (second, grows with the window), dense ~10
+(21%, amortised), shared expert + router + topk ~10, per-token fixed ~15 (head 437 MB, commit, PLE gather, two
+graph launches).
+
+* **Q5_K (expert gate/up, 195 GB/s) is already 4-byte aligned**: 176-byte blocks, `qs` at 48, `qh` at 16, so it
+  issues plain `int` loads (unlike Q6_K's 210-byte and IQ4_NL's 18-byte blocks, which are 2-aligned).  Its waste
+  is that a block's 32 bytes of `qh` are read twice by the eight threads that share the block (+18% traffic);
+  staging them in shared memory should take it to ~225 GB/s.
+* **IQ4_NL (expert down, 88 GB/s) cannot be fixed without a repack**: 18-byte blocks with `qs` at offset 2, so no
+  width above 2 bytes is legal.  The fix is a 20-byte padded native layout (or a 4-byte-aligned requant of the
+  down matrix) in `NativePack` plus the loader.
+* **Q6_K** already has the 16-byte version (`MAYA_MMVQ_WIDE`, 157.6 GB/s isolated, teacher-forced 35/39 identical),
+  neutral end to end because the dense part is amortised down to 21% of a token.
+* **QSA attention** is the second item and scales with the window and the context; its paged gather runs far
+  below the card's rate, and CHUNK 16 (4x the blocks) could not be measured on a comparable cache yet.
+
+## IQ4_NL repack probe: same size, split the scales from the codes
+
+The repack does not need padding.  An 18-byte block is `d` (2 bytes) + 16 code bytes; storing all the `d` in one
+stream and all the code bytes in another keeps the size identical and makes every code block 16-byte aligned, so
+a lane can take one block as a single uint4.  Probe (`/tmp/iq4nl_repack.mu`, the two real expert shapes, one
+window = 240 x 2 matrices = 442 MB), same harness for all three arms:
+
+| layout | GB/s |
+|---|---|
+| interleaved 18-byte blocks, 2-byte loads (what the engine does) | 5.5 |
+| split streams, int loads, same thread mapping | 5.0 |
+| split streams, one uint4 a lane (a block a lane) | **24.2** |
+
+The probe's absolute numbers are low (the per-row atomicAdd and a small grid are in them) so only the ratio is
+readable: the split layout with one uint4 a lane is **3.7x** the interleaved 2-byte mapping in the same
+harness, which is the same direction as the Q6_K result (16 bytes a lane 157.6 against 4 bytes a lane 126.9).
+Doing it for real costs a `NativePack` layout change: the loader writes the split streams and the expert kernel
+reads them, and the parser version has to be bumped so an old pack is refused rather than misread.
+
+## At the eight-position window: the experts are the item, the attention is not
+
+Same batch, 32K context, 32K prompt, all experts resident, T~7 window:
+
+| run | ms/token | tok/s |
+|---|---|---|
+| base | 49.79 | 20.09 |
+| QSA attention ablated | 48.77 | 20.51 |
+| routed experts ablated | **33.45** | **29.90** |
+
+Two things fall out.  The routed experts are **16.3 ms a token (33% of the budget)** - removing them alone
+reaches 29.9 tok/s.  And the QSA attention costs about **1 ms a token** however large the context is: its sparse
+selection attends to a fixed top_k of 2048 cells, so at 32K it is not the item it looked like at 4K.
+
+The experts read 1.05 GB a token and spend 16.3 ms on it, i.e. ~90 GB/s, against 195 GB/s for the same kernel
+shape measured in isolation and 88 GB/s for the IQ4_NL down.  That is where the next 2x sits: the gate/up half
+is 72% of the expert bytes and it runs at half its isolated rate.
+
+One real find on the way: `native_down_iq4nl_kernel` filled its 256-entry shared-memory codebook and paid a
+block barrier BEFORE checking whether its group existed, and the grid's y dimension is the capacity
+(`cap_groups`), not the number of groups a window makes.  Moved the check first (correct either way, worth
+about 1.5 ms/token measured: 49.79 -> 48.25).
+
+Current: **20.7 tok/s at 32K (48.25 ms/token), prefill 1112 tok/s, drafts 135/137 accepted.**
+
+## The per-layer host handshake is worth 9% at a wide window
+
+`MAYA_NO_DOORBELL=1` (the window's layers are planned on the device, so the host does not publish or walk them;
+the segments are launched back to back and waited for once) measured at 32K, T~7, same batch:
+
+| run | ms/token | tok/s |
+|---|---|---|
+| default (host serves every layer) | 48.21 | 20.74 |
+| `MAYA_NO_DOORBELL=1` | **43.79** | **22.83** |
+
+Teacher-forced accuracy with the flag on: 35/39, identical to the default - so the device plan produces the same
+numbers, and the 4.4 ms the doorbell costs is the publish (a mapped write plus a system fence) and the per-layer
+round trip.
+
+It stays opt-in because it is only exact while every routed expert is device-readable: with the disk tier empty
+(the STAT shows `disk=0.000`) both the VRAM and the pinned RAM tiers are device-visible, but a run that spills to
+disk would need the host's plan for the spilled group and would silently use the previous one.  Making it the
+default needs a residency pre-check (the first disk-backed group switches the window back to the doorbell).
+
+CORRECTION to the paragraph above, and it matters: that 22.83 tok/s run is **not exact for this cache size**.
+The VRAM cache holds 11859 of the 12288 experts a stage has, so about 3.5% of them are not VRAM-resident and the
+host's plan is what serves them; with the doorbell off, those groups read the previous plan instead.  The output
+still looked right (teacher-forced 35/39, drafts 135/137) because a fraction of a percent of the routed pairs
+per token does not move the argmax, which is exactly why a check on the generated text cannot catch it.  So the
+4.4 ms is a real cost of the handshake, but collecting it needs either every expert VRAM-resident (the card is
+2.2 GiB short of that at 11859 slots) or a hybrid handshake: the device plan writes one "host must serve these
+groups" flag per window, the host polls that single flag instead of publishing and being polled per layer, and
+the fence stays only on the groups that need it.  Admissible numbers stay at the default path.

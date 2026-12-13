@@ -18,7 +18,10 @@ namespace strata::spec {
 
 class SuffixDrafter {
 public:
-    static constexpr int WAYS = 4;
+    // 4 kept only the four most recent occurrences of a trigram, and on periodic text those sit one or two
+    // tokens back, so the proposal (capped by `cur - best_end`) was 3 tokens however long the window ceiling
+    // was; 16 reaches further back and lets the window grow.
+    static constexpr int WAYS = 16;
 
     explicit SuffixDrafter(int min_match = 3, int max_match = 32, size_t capacity_tokens = 1u << 19);
 

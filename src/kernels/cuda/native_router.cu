@@ -20,6 +20,7 @@
 // LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 // OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 // SOFTWARE.
+#include <cstdlib>
 #include "strata/kernels/native_router.hpp"
 #include <cuda_runtime.h>
 #include <atomic>
@@ -30,6 +31,19 @@
 
 namespace strata::kernels {
 namespace {
+
+// The block the router runs with.  CUDA: the pinned 32x8 geometry, whose rows 1..7 return at once.  MUSA: a
+// physical warp is 128 lanes, so in that block the live row shares its warp with three rows that have exited,
+// and the row's __syncthreads() / full-mask shuffles then wait for lanes that never come - the kernel hangs
+// when it runs from a CUDA graph (launched on its own it happens to complete).  One 32-lane block with every
+// lane live is the shape both the barriers and the shuffles are written for, and the arithmetic is unchanged.
+static inline dim3 route_block() {
+#if defined(STRATA_USE_MUSA)
+    return dim3(32, 1);
+#else
+    return dim3(32, 8);
+#endif
+}
 std::atomic<bool> enabled{false};
 __device__ __forceinline__ float warp_sum(float value) {
 #pragma unroll
@@ -112,7 +126,7 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
         || overlap(ids, 10 * 4, weights, 10 * 4))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<<<1, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    route<<<1, route_block(), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -120,7 +134,7 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    route<<<(unsigned) n_tok, dim3(32, 8), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    route<<<(unsigned) n_tok, route_block(), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

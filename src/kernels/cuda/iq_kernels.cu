@@ -533,6 +533,69 @@ __global__ void __launch_bounds__(128) mmvq_kernel(const uint8_t* __restrict__ w
 // ---------------------------------------------------------------- grouped native experts
 constexpr int GU_ROWS = 8;     // rows per block (one warp each)
 
+// IQ4_NL's dot through a 256-entry shared-memory table instead of __byte_perm.  Measured on this card over one
+// layer's 25600 down rows of 360 B (9.2 MB): __byte_perm 0.256 ms (36 GB/s), the table 0.105 ms (88 GB/s), 2.44x -
+// the same ratio GLM's IQ4_XS moe_down measured here (0.759 -> 0.362 ms).  `s_tab[b]` holds the two codebook values
+// of byte b (two 4-bit indices) as int8 pairs XORed with 0x80, so the dp4a works on them directly and the 128 bias
+// is subtracted back (the identity get_int_from_table_16's callers use).
+__device__ __forceinline__ void iq4nl_table_init(uint16_t* s_tab, int tid, int nthreads) {
+    const int8_t* kv = (const int8_t*) kvalues_iq4nl;
+    for (int i = tid; i < 256; i += nthreads) {
+        const uint32_t u0 = (uint32_t) ((uint8_t) kv[i & 15] ^ 0x80u);
+        const uint32_t u1 = (uint32_t) ((uint8_t) kv[(i >> 4) & 15] ^ 0x80u);
+        s_tab[i] = (uint16_t) (u0 | (u1 << 8));
+    }
+}
+
+// The down product for IQ4_NL: one warp a row, the codebook in shared memory.
+template<int NR>
+__global__ void __launch_bounds__(32 * NR) native_down_iq4nl_kernel(const unsigned long long* __restrict__ grp_ptr,
+                                                                   const int32_t* __restrict__ grp_start,
+                                                                   const int32_t* __restrict__ n_groups,
+                                                                   const int32_t* __restrict__ ent_dst,
+                                                                   const block_q8_1* __restrict__ hq,
+                                                                   NativeExpertLayout L, float* __restrict__ out) {
+    // THE GROUP CHECK COMES FIRST.  The grid's y dimension is the CAPACITY (`cap_groups`), not the number of
+    // groups a window actually has: at a T~8 window the grouping makes about 74 groups while the grid reserves
+    // the capacity, so a large majority of the launched blocks have no group to compute.  Filling the 256-entry
+    // codebook table and paying a block barrier before finding that out costs every one of those idle blocks a
+    // real prologue, and this kernel is the default IQ4_NL down path.
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    __shared__ uint16_t s_tab[256];
+    iq4nl_table_init(s_tab, (int) threadIdx.x, 32 * NR);
+    __syncthreads();
+    const int warp = (int) (threadIdx.x >> 5), lane = (int) (threadIdx.x & 31);
+    const int r = blockIdx.x * NR + warp;
+    if (r >= (int) L.n_embd) return;
+    const int nb = (int) (L.n_ff / 32), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r * L.d_row;
+    for (int e = e0; e < e1; ++e) {
+        const block_q8_1* hrow = hq + (size_t) e * hb;
+        float acc = 0.0f;
+        for (int k = lane; k < nb * 2; k += 32) {          // Fmt<20>: ipb = 2, step = 2
+            const int kbx = k / 2, iqs = 2 * (k % 2);
+            const block_iq4_nl* b = (const block_iq4_nl*) wr + kbx;
+            const int* q8 = (const int*) hrow[kbx].qs + iqs;
+            int sumi = 0;
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int aux = (int) (((const unsigned short*) b->qs)[iqs + l]);
+                const uint32_t w4 = (uint32_t) aux;
+                const uint32_t p0 = (uint32_t) s_tab[(w4 >> 0) & 0xFFu] | ((uint32_t) s_tab[(w4 >> 8) & 0xFFu] << 16);
+                const uint32_t p1 = (uint32_t) s_tab[(w4 >> 16) & 0xFFu] | ((uint32_t) s_tab[(w4 >> 24) & 0xFFu] << 16);
+                sumi = __dp4a((int) p0, q8[l + 0], sumi) - 128 * __dp4a(0x01010101, q8[l + 0], 0);
+                sumi = __dp4a((int) p1, q8[l + 4], sumi) - 128 * __dp4a(0x01010101, q8[l + 4], 0);
+            }
+            acc += __half2float(b->d) * __low2float(hrow[kbx].ds) * (float) sumi;
+        }
+        acc = warp_sum(acc);
+        if (lane == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = acc;
+    }
+}
+
+
 template<int TG>
 __global__ void __launch_bounds__(256) native_gu_kernel(const unsigned long long* __restrict__ grp_ptr,
                                                         const int32_t* __restrict__ grp_start,
@@ -1149,6 +1212,16 @@ size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {
     return 3 * ((f + 255) & ~(size_t) 255) + (((size_t) cap * (size_t) (n_ff / 32) * sizeof(block_q8_1) + 255) & ~(size_t) 255);
 }
 
+// IQ4_NL's dot through a shared-memory codebook table is the default (measured 2.44x on this card);
+// MAYA_EXPERT_IQ4NL=0 restores the __byte_perm version.
+static bool iq4nl_smem() {
+    static const bool v = [] {
+        const char* e = std::getenv("MAYA_EXPERT_IQ4NL");
+        return e == nullptr || std::atoi(e) != 0;
+    }();
+    return v;
+}
+
 bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long* grp_ptr, const int32_t* grp_start,
                            const int32_t* n_groups, const int32_t* ent_dst, const int32_t* ent_tok, int64_t cap_groups,
                            int64_t cap_entries, const void* x_q8_1, void* scratch, float* out, void* stream,
@@ -1205,7 +1278,11 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     switch (L.d_type) {
         case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 18: native_down_kernel<18><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 20: native_down_kernel<20><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
+        case 20: if (iq4nl_smem()) {
+                     const dim3 gq((unsigned) ((L.n_embd + 3) / 4), (unsigned) cap_groups);
+                     native_down_iq4nl_kernel<4><<<gq, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                 } else native_down_kernel<20><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                 break;
         case 23: native_down_kernel<23><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 42: native_down_kernel<42><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 10: native_down_kernel<10><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;

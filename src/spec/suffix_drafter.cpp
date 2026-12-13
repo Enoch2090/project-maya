@@ -68,16 +68,26 @@ int SuffixDrafter::propose(int max_k, int32_t* out) {
     const size_t cur = n - 1;
     const Slot* s = find_slot(key_at(cur), false);
     if (s == nullptr) return 0;
+    // The proposal is capped by `cur - best_end`, so pick the occurrence that can PROPOSE the most, not the
+    // longest match: with periodic text every candidate is a long match and the longest one can sit one token
+    // back, which proposed a single draft a round (measured: k 1 with match lengths 3..17) and capped the
+    // verify window at two positions.
     size_t best_end = 0;
-    int best_len = 0;
+    int best_len = 0, best_k = 0;
     for (int w = 0; w < s->n; ++w) {
         const size_t p = s->pos[w];
         if (p >= cur) continue;                             // the current suffix itself
         int len = 0;
         while (len < max_match_ && len <= (int) p && hist_[p - len] == hist_[cur - len]) ++len;
-        if (len > best_len) { best_len = len; best_end = p; }   // most recent first, so ties keep the newer
+        if (len < min_match_) continue;
+        const int k = (int) std::min<std::size_t>((std::size_t) max_k, cur - p);
+        if (k > best_k || (k == best_k && len > best_len)) {
+            best_k = k;
+            best_end = p;
+            best_len = len;
+        }
     }
-    if (best_len < min_match_) return 0;
+    if (best_k <= 0) return 0;
     last_match_ = best_len;
     int k = 0;
     // The continuation may run into the current suffix (periodic text); reading history up to `cur` is valid.

@@ -1345,6 +1345,22 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 }
                 stats_.ms_ple += ms_since(tp);
             }
+            auto pfchk = [&](const char* what, const float* d, int64_t n) {   // (diagnostic) MAYA_PF_DBG=1: layer 0, step by step
+                static int prints = 0;
+                if (std::getenv("MAYA_PF_DBG") == nullptr || l != 0 || prints > 16) return;
+                ++prints;
+                cudaStreamSynchronize(m.cs);
+                const int64_t take = std::min<int64_t>(n, 1 << 22);
+                std::vector<float> h((size_t) take);
+                if (cudaMemcpy(h.data(), d, (size_t) take * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                    std::fprintf(stderr, "pf dbg L0: %s: read failed: %s\n", what, cudaGetErrorString(cudaGetLastError())); return;
+                }
+                int64_t bad = 0; double mx = 0, sum = 0;
+                for (float v : h) { if (!std::isfinite(v)) ++bad; else { const double a = std::fabs((double) v); mx = std::max(mx, a); sum += a; } }
+                std::fprintf(stderr, "pf dbg L0: %-16s nonfinite %lld of %lld, max|.| %.4g, mean|.| %.4g, first %.4g %.4g %.4g %.4g\n", what, (long long) bad,
+                             (long long) take, mx, sum / (double) take, (double) h[0], (double) h[1], (double) h[2], (double) h[3]);
+                std::fflush(stderr);
+            };
             for (int half = 0; half < 2; ++half) {
                 // ---- the hyper-connection read of this half
                 const char* pre = half == 0 ? "hc_attn_" : "hc_ffn_";
@@ -1376,16 +1392,23 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     float* state = ss.gdn_state + (size_t) gdn_index * gdn_floats;
                     float* conv = state + (uint64_t) g.ssm_state_size * g.ssm_v_heads * g.ssm_state_size;
                     if (!native_proj(m.gemm, wqkv, m.mixed_h, m.qkv, T, v.name("attn_qkv.weight"), err)) return false;
+                    pfchk("mixed (GR out)", m.mixed, T * g.n_embd); pfchk("qkv", m.qkv, T * g.ssm_conv_channels);
                     if (!native_proj(m.gemm, wg, m.mixed_h, m.z, T, v.name("attn_gate.weight"), err)) return false;
+                    pfchk("z", m.z, T * g.ssm_value_dim);
                     if (!bf16_proj(m.gemm, wa, m.mixed_bf, m.ab, T, v.name("ssm_alpha.weight"), err, 2 * HV)) return false;
                     if (!bf16_proj(m.gemm, wb, m.mixed_bf, m.ab + HV, T, v.name("ssm_beta.weight"), err, 2 * HV)) return false;
+                    pfchk("ab (alpha,beta)", m.ab, T * 2 * HV);
                     pt.mark(kPfGdnConv, cs);   // "gdn" is the projections in; the rest on their own lines
                     gdn_gates(m.ab, (const float*) wdt->data, (const float*) wsa->data, m.gate, m.beta, T, m.cs);
+                    pfchk("gate", m.gate, T * HV); pfchk("beta", m.beta, T * HV);
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
+                    pfchk("hbuf (conv out)", m.hbuf, T * g.ssm_conv_channels);
                     pt.mark(kPfGdnRec, cs);
                     gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs);
+                    pfchk("y (GDN out)", m.y, T * g.ssm_value_dim); pfchk("gdn state", state, (int64_t) g.ssm_state_size * HV * g.ssm_state_size);
                     pt.mark(kPfGdnOut, cs);
                     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
+                    pfchk("bo (attn out)", m.bo, T * g.n_embd);
                     ++gdn_index;
                 } else if (half == 0) {
                     // ======================= QSA =======================

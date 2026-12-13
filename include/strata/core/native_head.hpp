@@ -50,11 +50,18 @@ public:
     void gather_one(int64_t token, float* out, void* stream) const;
     uint64_t bytes() const { return bytes_; }
     int type() const { return type_; }
+    /// Make this device's copy of the table NOW: the first gather may run inside a graph capture, where the
+    /// allocation and the copy the lazy path needs are refused.  Cheap after the first call.
+    bool prepare_on_device() const;
 
 private:
     void* host_ = nullptr;
     const void* dev_ = nullptr;
-    void* dev_copy_ = nullptr;   // (MUSA: the table on the device; its kernels cannot read mapped host memory)
+    // (MUSA: the table in device memory - its kernels cannot read mapped host memory.  One copy per device: a
+    // layer split's later stages, and the draft layer with them, run on other GPUs and can only read their own.)
+    void* dev_copy_[16] = {};
+    const void* device_table() const;   // this device's copy of the table, made on first use
+    mutable const void* dev_alias_[16] = {};   // this device's copy, once made
     uint64_t bytes_ = 0;
     size_t row_ = 0;
     int64_t n_embd_ = 0, n_vocab_ = 0;

@@ -29,6 +29,7 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <dlfcn.h>   // (diagnostic) the captured kernels by symbol
 #include <cstring>
 #include <exception>
 #include <fstream>
@@ -348,6 +349,16 @@ bool MtpDrafter::bind(const WeightTable& wt, const NativeHead* head, const float
     wt_ = &wt;
     head_ = head;
     window_R_ = window_R;
+    {
+        cudaPointerAttributes a{};
+        const cudaError_t e = window_R != nullptr ? cudaPointerGetAttributes(&a, window_R) : cudaSuccess;
+        std::fprintf(stderr, "maya dbg: mtp bind: window_R %p -> %s, device %d; the drafter's device %d; head weights %p, weights table %p\n",
+                     (const void*) window_R, e == cudaSuccess ? "known" : cudaGetErrorString(e),
+                     e == cudaSuccess ? (int) a.device : -9, device_, head != nullptr ? (const void*) head->weights() : nullptr,
+                     (const void*) &wt);
+        (void) cudaGetLastError();
+        std::fflush(stderr);
+    }
     const WeightRef* wo = wt.find("output.weight");
     if (!wo) { err = "mtp: output.weight is missing"; return false; }
     n_vocab_ = wo->ne1;
@@ -396,6 +407,17 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
     try {
         // ---- the two input branches
         const WeightRef* we = wt_->find("token_embd.weight");
+    {
+        cudaPointerAttributes ea{};
+        const cudaError_t ee = we != nullptr && we->data != nullptr ? cudaPointerGetAttributes(&ea, we->data) : cudaSuccess;
+        std::fprintf(stderr, "maya dbg: record_forward: token_embd.weight data %p -> %s, device %d, native %d\n",
+                     we != nullptr ? (const void*) we->data : nullptr,
+                     ee == cudaSuccess ? "known" : cudaGetErrorString(ee),
+                     ee == cudaSuccess ? (int) ea.device : -9,
+                     we != nullptr ? (int) (we->native_data != nullptr) : -1);
+        (void) cudaGetLastError();
+        std::fflush(stderr);
+    }
         if (!we) { err = "mtp: token_embd.weight is missing"; return false; }
         if (const NativeEmbed* ne = native_embed()) {   // plan v0.3 P6: the GGUF-form table
             ne->gather_dev(tok_, T, emb_, cs);
@@ -457,8 +479,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
         native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
         for (int t = 0; t < T; ++t) {
             float* qc = qcur_ + t * NH * HD;
-            if (cudaMemcpy2DAsync(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
-                                  (size_t) NH, cudaMemcpyDeviceToDevice, cs) != cudaSuccess) {
+            if (!strata::kernels::memcpy2d_rows(qc, (size_t) HD * 4, qfull_ + t * NH * 2 * HD, (size_t) HD * 2 * 4, (size_t) HD * 4,
+                                  (size_t) NH, cs)) {
                 err = "mtp: q split failed";
                 return false;
             }
@@ -540,6 +562,15 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
 }
 
 namespace {
+// (diagnostic) the function a captured kernel node runs, by its address, as far as the symbol table goes
+
+std::string sym_of(const void* fn) {
+    Dl_info info{};
+    if (dladdr(fn, &info) != 0 && info.dli_sname != nullptr) return info.dli_sname;
+    char b[32];
+    std::snprintf(b, sizeof b, "%p", fn);
+    return b;
+}
 bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char* what, std::string& err) {
     cudaGraph_t graph = nullptr;
     const cudaError_t ce = cudaStreamEndCapture(cs, &graph);
@@ -547,22 +578,64 @@ bool finish_capture(cudaStream_t cs, bool ok, cudaGraphExec_t& exec, const char*
         if (graph) cudaGraphDestroy(graph);
         return false;
     }
-    if (ce != cudaSuccess || cudaGraphInstantiate(&exec, graph, 0) != cudaSuccess) {
+    if (ce != cudaSuccess) {
         if (graph) cudaGraphDestroy(graph);
-        err = std::string("mtp: ") + what + " capture: " + cudaGetErrorString(ce);
+        err = std::string("mtp: ") + what + " capture ended with: " + cudaGetErrorString(ce);
+        return false;
+    }
+    {
+        size_t nn = 0;
+        (void) cudaGraphGetNodes(graph, nullptr, &nn);
+        std::vector<cudaGraphNode_t> ns(nn);
+        (void) cudaGraphGetNodes(graph, ns.data(), &nn);
+        std::fprintf(stderr, "maya dbg: %s captured %zu nodes; the kernels, in order:\n", what, nn);
+        for (size_t i = 0; i < nn && i < 60; ++i) {
+            cudaGraphNodeType t{};
+            if (cudaGraphNodeGetType(ns[i], &t) != cudaSuccess) continue;
+            if (t != cudaGraphNodeTypeKernel) { std::fprintf(stderr, "maya dbg:   %zu: (not a kernel, type %d)\n", i, (int) t); continue; }
+            cudaKernelNodeParams kp{};
+            if (cudaGraphKernelNodeGetParams(ns[i], &kp) != cudaSuccess || kp.func == nullptr) {
+                std::fprintf(stderr, "maya dbg:   %zu: (kernel params unreadable)\n", i);
+                continue;
+            }
+            const void* fn = (const void*) kp.func;
+            std::fprintf(stderr, "maya dbg:   %zu: %s\n", i, sym_of(fn).c_str());
+        }
+    }
+    const cudaError_t ie = cudaGraphInstantiate(&exec, graph, 0);
+    if (ie != cudaSuccess) {
+        if (graph) cudaGraphDestroy(graph);
+        err = std::string("mtp: ") + what + " capture instantiate: " + cudaGetErrorString(ie);
         return false;
     }
     cudaGraphDestroy(graph);
+#if defined(STRATA_USE_MUSA)
+    // MUSA answers "operation not supported" for cudaGraphUpload, and the refused call leaves its error behind
+    // for the next check to trip on (the launch uploads the graph itself).
+    (void) cs;
+#else
     // an explicit upload: the first launch's implicit one blocked behind a device-side spin (verify.cpp)
     cudaGraphUpload(exec, cs);
     cudaStreamSynchronize(cs);
+#endif
     return true;
 }
 }  // namespace
 
+// The runtime's error slot must be clean before cudaStreamBeginCapture: a leftover from a refused setup call
+// ("operation not supported" is answered for several MUSA calls the code recovers from) makes the whole capture
+// fail with "operation failed due to a previous error during capture".
+static void mtp_clear_error(const char* what) {
+    static const bool on = std::getenv("MAYA_MTP_STEPS") != nullptr;
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess && on) std::fprintf(stderr, "maya dbg: cleared a leftover error before %s: %s\n", what, cudaGetErrorString(e));
+}
+
 bool MtpDrafter::capture_prefill(int T, std::string& err) {
+    if (const NativeEmbed* ne = native_embed()) (void) ne->prepare_on_device();   // before the capture: it may not allocate inside one
     if (prefill_exec_[T]) return true;
     using namespace strata::kernels;
+    mtp_clear_error("capture_prefill");   // (the slot must be clean or the capture fails as a whole)
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
     copy_i32_from_mapped(step_, m_step_, (int64_t) T * 4, cs_);
@@ -572,16 +645,20 @@ bool MtpDrafter::capture_prefill(int T, std::string& err) {
 }
 
 bool MtpDrafter::capture_prefill_dev(int T, std::string& err) {
+    if (const NativeEmbed* ne = native_embed()) (void) ne->prepare_on_device();   // before the capture: it may not allocate inside one
     if (prefill_dev_exec_[T]) return true;
+    mtp_clear_error("capture_prefill_dev");
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     const bool ok = record_forward(T, -1, cs_, err);   // K/V only, rows [0, T); tok_/step_/pos_ filled before launch
     return finish_capture(cs_, ok, prefill_dev_exec_[T], "prefill (device inputs)", err);
 }
 
 bool MtpDrafter::capture_round(int T, std::string& err) {
+    if (const NativeEmbed* ne = native_embed()) (void) ne->prepare_on_device();   // before the capture: it may not allocate inside one
     if (round_exec_[T]) return true;
     using namespace strata::kernels;
     const int64_t HCN = g_->hc * g_->n_embd;
+    mtp_clear_error("capture_round");
     if (cudaStreamBeginCapture(cs_, cudaStreamCaptureModeThreadLocal) != cudaSuccess) { err = "mtp: begin capture"; return false; }
     bool ok = true;
     copy_i32_from_mapped(tok_, m_tok_, T, cs_);
@@ -629,8 +706,37 @@ void MtpDrafter::kv_restore(int64_t upto) {
     cudaStreamSynchronize(cs_);
 }
 
+void cuda_error_probe(const char* where);
+
+
+// (diagnostic) the runtime's error after a step of the drafter's prefill
+static void mtp_step(const char* what) {
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        int dev = -1;
+        cudaGetDevice(&dev);
+        std::fprintf(stderr, "maya dbg: mtp prefill step '%s' on device %d -> %s\n", what, dev, cudaGetErrorString(e));
+    }
+}
+
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    cuda_error_probe("MtpDrafter::prefill entry");
+    {
+        int cur = -1;
+        cudaGetDevice(&cur);
+        auto where = [](const void* p) {
+            if (p == nullptr) return -2;
+            cudaPointerAttributes a{};
+            if (cudaPointerGetAttributes(&a, p) != cudaSuccess) { (void) cudaGetLastError(); return -3; }
+            return (int) a.device;
+        };
+        std::fprintf(stderr, "maya dbg: mtp prefill entry: current device %d, the drafter's device %d, its session %p; buffers: Rin_ %p (dev %d), tok_ %p (%d), pf_dev_ %p (%d), R_rows %p (%d), cs_ %p\n",
+                     cur, device_, (void*) ss_, (void*) Rin_, where(Rin_), (void*) tok_, where(tok_), (void*) pf_dev_, where(pf_dev_),
+                     (const void*) R_rows, where(R_rows), (void*) cs_);
+        std::fflush(stderr);
+    }
     const OnDevice on_device(device_);
+    mtp_step("right after the device switch");
     const Clock::time_point t0 = Clock::now();
     const int64_t HCN = g_->hc * g_->n_embd;
     // cells the window can never reach again need no K/V
@@ -665,6 +771,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
             stp[i * 4 + 3] = (int32_t) (cell + 1);
             for (int64_t h = 0; h < NHp; ++h) ps[i * NHp + h] = (int32_t) cell;
         }
+        mtp_step("before the record upload");
         if (cudaMemcpyAsync(pf_dev_, rec.data(), rec.size() * sizeof(int32_t), cudaMemcpyHostToDevice, cs_) != cudaSuccess) {
             err = "mtp prefill: the input records upload failed";
             return false;
@@ -672,10 +779,12 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
         const int32_t* d_tk = pf_dev_;
         const int32_t* d_stp = d_tk + n;
         const int32_t* d_ps = d_stp + 4 * n;
+        mtp_step("after the record upload");
         for (int64_t c = 0; c < n; c += max_t_) {
             const int T = (int) std::min<int64_t>(max_t_, n - c);
             if (cell0 + c + T <= first_needed) continue;
             if (!capture_prefill_dev(T, err)) return false;
+            mtp_step("after capture_prefill_dev");
             if (cudaMemcpyAsync(tok_, d_tk + c, (size_t) T * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(step_, d_stp + c * 4, (size_t) T * 16, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
                 cudaMemcpyAsync(pos_, d_ps + c * NHp, (size_t) (T * NHp) * 4, cudaMemcpyDeviceToDevice, cs_) != cudaSuccess ||
@@ -686,10 +795,13 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
                 return false;
             }
         }
-        if (cudaStreamSynchronize(cs_) != cudaSuccess) {
-            err = std::string("mtp prefill: ") + cudaGetErrorString(cudaGetLastError());
+        mtp_step("after the copies and the launch");
+        const cudaError_t sy = cudaStreamSynchronize(cs_);
+        if (sy != cudaSuccess) {
+            err = std::string("mtp prefill: ") + cudaGetErrorString(sy) + " (T " + " (n " + std::to_string(n) + ", max_t " + std::to_string(max_t_) + ")";
             return false;
         }
+        mtp_step("after the sync");
         ms_prefill += ms_since(t0);
         return true;
     }
@@ -720,6 +832,7 @@ bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_
 
 bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* drafts, std::string& err,
                        float* probs, float min_p, int* n_drafts) {
+    cuda_error_probe("MtpDrafter::draft entry");
     const OnDevice on_device(device_);
     if (T < 1 || T > max_t_ || a < 0 || a >= T) { err = "mtp: draft arguments out of range"; return false; }
     if (!capture_round(T, err)) return false;

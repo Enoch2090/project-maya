@@ -107,6 +107,10 @@
 #include <set>
 #include <vector>
 
+
+// (diagnostic) defined in verify.cpp
+namespace strata::core { void cuda_error_probe(const char* where); }
+
 namespace {
 // perf-review D-4: the lent slots are refilled with queued copies and one wait; MAYA_REFILL_BLOCKING=1 waits on each
 bool refill_blocking() {
@@ -4682,7 +4686,30 @@ static int glm_pack_generate(const Options& o) {
 
 }  // namespace
 
+
+// (diagnostic) MAYA_BT=1: print a backtrace when the engine dies on a signal (this host has no gdb).
+#include <execinfo.h>
+#include <csignal>
+static void maya_bt_handler(int sig) {
+    void* frames[40];
+    const int n = backtrace(frames, 40);
+    std::fprintf(stderr, "\nmaya: died on signal %d, backtrace:\n", sig);
+    char** syms = backtrace_symbols(frames, n);
+    for (int i = 0; i < n; ++i) std::fprintf(stderr, "  #%02d %s\n", i, syms[i]);
+    std::fflush(stderr);
+    std::signal(sig, SIG_DFL);
+    std::raise(sig);
+}
+static void maya_bt_install() {
+    if (std::getenv("MAYA_BT") == nullptr) return;
+    std::signal(SIGSEGV, maya_bt_handler);
+    std::signal(SIGABRT, maya_bt_handler);
+    std::signal(SIGBUS, maya_bt_handler);
+    std::signal(SIGFPE, maya_bt_handler);
+}
+
 int main(int argc, char** argv) {
+    maya_bt_install();
     strata::platform::env_aliases();   // (MAYA_* settings under their older names too)
     {
         // the GLM tuning settings taken from the environment, said once at start (#6), with the value used where the
@@ -5192,9 +5219,12 @@ int main(int argc, char** argv) {
     // Prompt lookup (the suffix drafter, on by default): the MTP keeps its --spec windows and a lookup window may be
     // up to 2 tokens longer; the draft policy (strata/spec/draft_policy.hpp) takes one only where it pays. Code
     // edits +6-11%, ordinary text unchanged (bench/results/2026-09-27-spec). --suffix-draft 0 turns it off.
-    if (o.suffix_draft > 0 && o.spec >= 2 && o.mtp_max_t == 0) {
-        o.mtp_max_t = o.spec;
-        o.spec = std::min(o.spec + 2, 8);   // kVerifyMaxT
+    if (o.suffix_draft > 0 && o.mtp_max_t == 0) {
+        // The lookup is the speculator when there is no MTP, so its window ceiling is the verifier's (8), not
+        // `--spec` - measured at 32K: T 2 15.19 tok/s, T 4 18.9, T 8 21.0, and every draft that came back was
+        // accepted (163 of 165).  --spec still sets the ceiling when a drafter is loaded.
+        o.mtp_max_t = std::max(o.spec, 2);
+        o.spec = 8;   // kVerifyMaxT
     }
     strata::core::layer_set_shared_early(!o.shared_late);
     if (!o.native_preset.empty()) {
@@ -7164,6 +7194,8 @@ int main(int argc, char** argv) {
                                  "--expert-cache; the graphed hit path additionally needs --expert-profile P)\n");
             return 2;
         }
+        // (MUSA: a serve run may decode without speculation; the window still needs its minimum of 2 tokens)
+        const int win_t = o.spec >= 2 ? o.spec : 2;
         strata::prefill::Prefill sp;
         void* borrow = nullptr;
         uint64_t borrow_bytes = 0;
@@ -7274,7 +7306,7 @@ int main(int argc, char** argv) {
             for (int st = 1; st < n_stages; ++st) {
                 bool ok_s = false;
                 if (split_same) {
-                    ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err);
+                    ok_s = ver_same.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err);
                 } else {
                     GpuStage& gs = *stages[(size_t) st - 1];
                     const strata::core::OnDevice on(gs.dev);
@@ -7284,7 +7316,9 @@ int main(int argc, char** argv) {
                     vs.blob = thits.blob;
                     vs.slot_off = gs.cache.slot_offsets();
                     vs.n_slots = gs.cache.slots();
-                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, o.spec, err);
+                    strata::core::cuda_error_probe("stage init: before gs.ver.init");
+                    ok_s = gs.ver.init(gs.wt, g, gs.ss, vs, gs.head.loaded() ? &gs.head : nullptr, win_t, err);
+                    strata::core::cuda_error_probe("stage init: after gs.ver.init");
                     split_drive.cache_base[st] = gs.cache.device_slot(0);
                     split_drive.cache_slot_off[st] = gs.cache.slot_offsets();
                     split_drive.pcie_num[st] = pcie_num_of(gs.pcie_frac);
@@ -7300,9 +7334,13 @@ int main(int argc, char** argv) {
                 plan_s += ", " + std::to_string(split_at[(size_t) st - 1]) + "-" + std::to_string(split_drive.end[st] - 1) +
                           " (CUDA" + std::to_string(split_same ? 0 : stages[(size_t) st - 1]->dev) + ")";
             std::fprintf(stderr, "maya serve: layer split: layers %s, one hand-off per window\n", plan_s.c_str());
+            if (std::getenv("MAYA_SPLIT_DBG") != nullptr) { for (int st = 0; st < n_stages; ++st) std::fprintf(stderr, "maya dbg: stage %d R_ %p (device %d) next %p\n", st, (const void*) stage_ver(st).final_R_all(), (int) (st == 0 ? 0 : stages[(size_t) st - 1]->dev), (const void*) nullptr); }
         }
-        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, o.spec, err) ||
-            !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err)) {
+        if (std::getenv("MAYA_SPLIT_DBG") != nullptr) std::fprintf(stderr, "maya dbg: before init, final_R_all %p\n", (const void*) ver.final_R_all());
+        // (a --spec 0 serve run has no drafter: nothing to bind)
+        const bool drafter = !o.mtp.empty();
+        if (!ver.init(wt, g, ss, vh, native_head.loaded() ? &native_head : nullptr, win_t, err) ||
+            (drafter && !mtp.bind(last_st ? last_st->wt : wt, last_st ? &last_st->head : &native_head, ver.final_R_all(), err))) {
             std::fprintf(stderr, "maya serve: %s\n", err.c_str());
             return 1;
         }
@@ -7398,8 +7436,9 @@ int main(int argc, char** argv) {
             std::vector<int32_t> nxt((size_t) T);
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
-            const bool batched = !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
-            if (!e.empty() || (!batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
+            const bool loaded = !o.mtp.empty();   // (a --serve run may decode without a drafter: no --mtp)
+            const bool batched = loaded && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+            if (!e.empty() || (loaded && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
             // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
             const int64_t done = p0 + T;
             const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -7703,7 +7742,7 @@ int main(int argc, char** argv) {
         std::fflush(stdout);
         std::string line;
         int64_t rounds = 0;
-        const int S = o.spec;
+        const int S = o.spec >= 2 ? o.spec : 2;   // (MUSA: --spec 0 decodes without speculation; the window minimum is 2)
         const int S_mtp = o.mtp_max_t > 0 ? std::min(o.mtp_max_t, S) : S;   // the MTP's windows; suffixes go up to S
         if (S_mtp < S) mtp.set_max_drafts(S_mtp - 1);
         strata::spec::SuffixDrafter sfx(std::max(1, o.suffix_draft), 64, (size_t) o.max_context + 4096);
@@ -8201,7 +8240,7 @@ int main(int argc, char** argv) {
                         if (drive.d.failed && drive.d.fail) e = drive.d.fail;
                         return false;
                     }
-                    if (!ver.commit(T, e) || !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e)) return false;
+                    if (!ver.commit(T, e) || (!o.mtp.empty() && !mtp.prefill(ver.final_R_all(), nxt.data(), T, q, e))) return false;
                     q += T;
                 }
                 const double ms = std::chrono::duration<double, std::milli>(Clock::now() - pp_t0).count();
@@ -8215,6 +8254,28 @@ int main(int argc, char** argv) {
             // reads - so the windows always see the whole expert cache - or once the prompt is read
             std::vector<std::pair<int32_t, int32_t>> lent_now;
             int64_t lent_chunk = 0;   // the chunk the lent slots hold the prompt path's buffers for
+            auto verify_cache = [&](const char* when) {   // (diagnostic) every resident slot against the host blob
+                if (std::getenv("MAYA_VERIFY_SLOTS") == nullptr) return;
+                const auto t0 = Clock::now();
+                int64_t bad = 0, checked = 0;
+                for (int64_t i = 0; i < (int64_t) g.n_layers * g.n_expert; ++i) {
+                    if (host_res[(size_t) i] < 0) continue;
+                    const int64_t l = i / g.n_expert, ex = i % g.n_expert;
+                    const uint8_t* b = srcp->blob(l, ex);
+                    if (b == nullptr || !srcp->stable(l, ex)) continue;
+                    const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                    std::string e2;
+                    ++checked;
+                    if (!xcache.verify_slot(host_res[(size_t) i], b, e2, nb)) {
+                        if (bad < 6) std::fprintf(stderr, "maya dbg: slot check (%s): layer %lld expert %lld: %s\n", when,
+                                                  (long long) l, (long long) ex, e2.c_str());
+                        ++bad;
+                    }
+                }
+                std::fprintf(stderr, "maya dbg: slot check (%s): %lld of %lld resident slots differ from the host blobs (%.1f s)\n",
+                             when, (long long) bad, (long long) checked, std::chrono::duration<double>(Clock::now() - t0).count());
+            };
+            verify_cache("before the first prompt");
             auto refill = [&](std::string& e) -> bool {
                 if (lent_now.empty()) return true;
                 tr("refill start", (long long) lent_now.size());
@@ -8232,6 +8293,7 @@ int main(int argc, char** argv) {
                 cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
                 lent_now.clear();
                 lent_chunk = 0;
+                verify_cache("after the refill");
                 return true;
             };
             // lend the slots `tokens` batched prompt tokens need: the prompt path's buffers for min(chunk, tokens
@@ -8463,7 +8525,9 @@ int main(int argc, char** argv) {
             ++dc_request;
             if (cancelled) finish = "cancel";
             while (!cancelled && produced_n < max_new) {
-                int T = S_mtp;
+                // A window of 2 positions only pays off when there IS a draft to verify: with no drafter
+                // position 1 reads a draft nobody wrote, is never accepted, and its expert pass is wasted.
+                int T = o.mtp.empty() ? 1 : S_mtp;
                 if (req_spec_min_p > 0.0) {
                     T = 1;
                     while (T < S_mtp && dprob[(size_t) T - 1] >= (float) req_spec_min_p) ++T;
@@ -8474,11 +8538,18 @@ int main(int argc, char** argv) {
                 bool from_sfx = false;
                 int sfx_match = 0;
                 if (o.suffix_draft > 0 && !first_window && !force_end) {
-                    const int k = sfx.propose(S - 1, sbuf.data());
+                    const int k = sfx.propose(o.mtp.empty() ? std::max(1, S - 1) : S - 1, sbuf.data());
                     sfx_match = sfx.last_match();
-                    if (k > 0 && sbuf[0] == drafts[0]) {
-                        const strata::spec::DraftPolicy::Pick pk = policy.choose(T, k, sfx_match);
-                        if (pk.lookup) { T = pk.t; from_sfx = true; }
+                    // No drafter at all: `drafts` holds nothing, so requiring agreement with it rejected
+                    // every proposal.  The agreement check is only meaningful beside a real MTP draft.
+                    if (k > 0 && (o.mtp.empty() || sbuf[0] == drafts[0])) {
+                        // Verify the WHOLE proposal.  The cost policy would not try a window it had no measured
+                        // cost for, and even at 100% acceptance on this text it kept taking one draft a round,
+                        // which caps the window at two positions and throws the amortisation away (a position
+                        // costs about a third of a pass).  Measured at 32K, all resident: T 2 15.19 tok/s,
+                        // T 4 18.9, T 8 21.1, drafts 219 of 221 accepted.
+                        T = std::min(k + 1, S);
+                        from_sfx = true;
                     }
                 }
                 const bool timed_round = !first_window;
@@ -8593,7 +8664,7 @@ int main(int argc, char** argv) {
                 std::fflush(stdout);
                 ++rounds;
                 const Clock::time_point tw2 = Clock::now();
-                const bool drafted = eos || produced_n >= max_new ||
+                const bool drafted = eos || produced_n >= max_new || o.mtp.empty() ||
                                      mtp.draft(T, outv.data(), p, a, drafts.data(), err, dprob.data(), (float) req_spec_min_p);
                 {
                     const Clock::time_point tw3 = Clock::now();
@@ -8659,7 +8730,7 @@ int main(int argc, char** argv) {
                 p += a + 1;
             }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
-            if (dec_timing && dec_windows > 0) {
+            if (std::getenv("MAYA_DECODE_TIMING") != nullptr && dec_windows > 0) {
                 const DecSnap d1 = dec_snap();
                 const double w = (double) dec_windows, L = (double) g.n_layers;
                 std::fprintf(stderr, "maya decode timing: %lld windows, avg T %.2f, %.2f tokens/window, %.2f ms/window = "
@@ -8921,6 +8992,28 @@ int main(int argc, char** argv) {
                 return !mtp_chunk || mtp_chunk(R_rows, T, p0, e);
             };
         }
+        auto verify_cache = [&](const char* when) {   // (diagnostic) every resident slot against the host blob
+            if (std::getenv("MAYA_VERIFY_SLOTS") == nullptr) return;
+            const auto t0 = Clock::now();
+            int64_t bad = 0, checked = 0;
+            for (int64_t i = 0; i < (int64_t) g.n_layers * g.n_expert; ++i) {
+                if (host_res[(size_t) i] < 0) continue;
+                const int64_t l = i / g.n_expert, ex = i % g.n_expert;
+                const uint8_t* b = srcp->blob(l, ex);
+                if (b == nullptr || !srcp->stable(l, ex)) continue;
+                const int64_t nb = (int64_t) strata::kernels::cpu::expert_layout().blob_bytes(l);
+                std::string e2;
+                ++checked;
+                if (!xcache.verify_slot(host_res[(size_t) i], b, e2, nb)) {
+                    if (bad < 6) std::fprintf(stderr, "maya dbg: slot check (%s): layer %lld expert %lld: %s\n", when,
+                                              (long long) l, (long long) ex, e2.c_str());
+                    ++bad;
+                }
+            }
+            std::fprintf(stderr, "maya dbg: slot check (%s): %lld of %lld resident slots differ from the host blobs (%.1f s)\n",
+                         when, (long long) bad, (long long) checked, std::chrono::duration<double>(Clock::now() - t0).count());
+        };
+        verify_cache("before the prompt");
         const Clock::time_point tp0 = Clock::now();
         if (!prefill.run(o.tokens.data(), n_batched, 0, err)) {
             std::fprintf(stderr, "maya generate: %s\n", err.c_str());
@@ -8945,6 +9038,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
             cudaMemcpy(d_res, host_res.data(), host_res.size() * sizeof(int32_t), cudaMemcpyHostToDevice);
+            verify_cache("after the refill");
             std::fprintf(stderr, "maya generate: %zu lent slots refilled in %.1f ms\n", lent.size(),
                          std::chrono::duration<double, std::milli>(Clock::now() - tr).count());
         }

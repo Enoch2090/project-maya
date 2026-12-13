@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include "strata/kernels/bf16_gemv.hpp"
 #include "strata/kernels/bf16_bits.hpp"
 
