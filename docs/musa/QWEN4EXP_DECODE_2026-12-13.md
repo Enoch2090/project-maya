@@ -332,3 +332,36 @@ attention is told to read three cells past the end of the id list.
 So the remaining suspect is the step record's width field, and the probe that settles it is `width` against
 `n_kv - start` for the same position. MAYA_MTP_PROBE now also dumps the page table entry, the step record
 and the slot count.
+
+
+## The draft layer: what is fixed, and the one place left
+
+Fixed and measured this session:
+- its prompt K/V existed nowhere: the batched prefill pass (`Prefill::draft_kv`) wrote a repeated fp16
+  pattern instead of K, so the layer attended over junk and its attention output was exactly 0.  With that
+  pass off (now the default, `MAYA_MTP_BATCH=1` opts in) the pool holds real K (`ad4b 333d 2f3c c277`), the
+  attention produces `0.1421 1.11`, the gate `0.04557 0.2295` and o_proj `-0.04239 -0.09989`;
+- the head's input construction is IDENTICAL to the main model's: `lm_head_mix` is one `gr_read` with
+  output_hc_norm/down/up, no inject, the same eps and the same shapes, and the drafter calls the same
+  `gr_read` with the mixer weights its manifest names; the head object is the same one.
+
+Still wrong, and now the only place it can be: the draft layer's OWN numerics.  Its distribution is nearly
+flat - `draft 97058 (p 0.029)` against the model's own next token 1236, printed by MAYA_MTP_CMP=1 - which
+is what a layer whose output is dominated by the shared expert and the mixer looks like when its attention
+contribution is small and its two input branches are off.
+
+The parity to run next, in this order (a CPU reference for one position, the way the main model's own
+harnesses do it):
+1. `fc_embedding` (Q8_0, 2560x2560) on the token embedding of the candidate token, plus
+   `pre_fc_norm_embedding` (f32, 2560) - the embedding branch, `e2`;
+2. `fc_hidden` (Q8_0, 2560x2560) applied per hyper-connection stream to the final residual after
+   `pre_fc_norm_hidden` (f32, 10240) - the hidden branch, `h2`, and `add_streams_broadcast(h2, e2)`;
+3. the attention hyper-connection read, then the attention itself (now known alive), then the o_proj write;
+4. the MoE through the drafter's OWN 512 experts (`experts.bin`, 707 MB) with the shared expert and the
+   combine, then the mlp hyper-connection;
+5. the mixer (`hyper_connection_mixer.*`) into the head.
+
+Whichever stage's 4 sampled values first disagree with the reference is the one to fix; the probes are in
+place (`MAYA_MTP_PROBE` prints eight stages plus the page table and the pool heads, `MAYA_MTP_CMP` prints
+the draft against the lookup's proposal, `MAYA_MTP_WHY` prints who feeds the draft's K/V), all off by
+default so they cost nothing in a normal run.
