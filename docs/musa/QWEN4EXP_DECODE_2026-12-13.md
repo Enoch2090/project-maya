@@ -718,3 +718,18 @@ the grouped kernel does read a row once for all its entries).
 
 That is where the two-card decode stands: 20.0 tok/s, every engineering lever tried and measured, the expert pass
 the largest single item and unexplained beyond its size.
+
+## A quality number, measured on the engine as it stands
+
+Perplexity of the model under this engine, on 1099 positions of ordinary English technical prose (the MUSA
+README, not a repeated loop):
+
+    mean log-prob -1.955 nats a token   perplexity 7.06   bits a token 2.82
+
+Nothing to do with matching an author's text - it is the model's own likelihood of each next token, so a badly
+broken kernel or a mis-scaled activation shows up in it immediately (hundreds, not seven).  It is also the
+regression baseline the next session wants: any kernel change should keep this within noise, and the
+teacher-forced harness cannot stand in for it, since that one only exercises the prefill path.
+
+The same run also confirms the decode-side numbers are independent of speculation: the logits are dumped from the
+prompt path, one forward pass, no window involved.
