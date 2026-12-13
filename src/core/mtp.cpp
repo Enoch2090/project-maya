@@ -879,6 +879,26 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (std::getenv("MAYA_MTP_PROBE") != nullptr) {   // (diagnostic) do the attention's cells hold data?
+        // what the attention is told to read, and whether the pool it reads really holds the K/V written for
+        // cell 0 (`ident_` is the id list; with kv_int8 the pools are k_q/v_q)
+        int32_t id4[4] = {0, 0, 0, 0};
+        int8_t k4[4] = {0, 0, 0, 0}, v4[4] = {0, 0, 0, 0};
+        (void) cudaMemcpy(id4, ident_, sizeof id4, cudaMemcpyDeviceToHost);
+        if (st_.k_q != nullptr) (void) cudaMemcpy(k4, st_.k_q, sizeof k4, cudaMemcpyDeviceToHost);
+        if (st_.v_q != nullptr) (void) cudaMemcpy(v4, st_.v_q, sizeof v4, cudaMemcpyDeviceToHost);
+        uint16_t kp4[4] = {0, 0, 0, 0}, vp4[4] = {0, 0, 0, 0};   // the fp16 pool the append actually writes
+        if (st_.k_pool != nullptr) (void) cudaMemcpy(kp4, st_.k_pool, sizeof kp4, cudaMemcpyDeviceToHost);
+        if (st_.v_pool != nullptr) (void) cudaMemcpy(vp4, st_.v_pool, sizeof vp4, cudaMemcpyDeviceToHost);
+        std::fprintf(stderr, "mtp pool: k_pool[0..3] %04x %04x %04x %04x | v_pool[0..3] %04x %04x %04x %04x\n",
+                     kp4[0], kp4[1], kp4[2], kp4[3], vp4[0], vp4[1], vp4[2], vp4[3]);
+        std::fprintf(stderr, "mtp cells: ids %d %d %d %d | k_q[0..3] %d %d %d %d | v_q[0..3] %d %d %d %d | "
+                             "kv_int8 %d kv_q4 %d k_pool %p\n",
+                     id4[0], id4[1], id4[2], id4[3], (int) k4[0], (int) k4[1], (int) k4[2], (int) k4[3],
+                     (int) v4[0], (int) v4[1], (int) v4[2], (int) v4[3], (int) st_.kv_int8, (int) st_.kv_q4,
+                     (void*) st_.k_pool);
+        std::fflush(stderr);
+    }
     if (std::getenv("MAYA_MTP_PROBE") != nullptr) {   // (diagnostic) is the page the append writes mapped?
         int32_t tab[4] = {0, 0, 0, 0}, stp[4] = {0, 0, 0, 0}, pgent = -999;
         (void) cudaMemcpy(tab, st_.page_table, sizeof tab, cudaMemcpyDeviceToHost);
