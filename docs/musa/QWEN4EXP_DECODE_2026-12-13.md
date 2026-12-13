@@ -822,3 +822,37 @@ shape (one warp a row, eight rows a block).
 Next session: read `docs/MUSA_MP22_ROOFLINE.md` before touching a MUSA kernel - it has the constants, the two
 hardware rules (physical warp is 128 threads; shared-memory strides must not be multiples of 16 words), and a
 table of ideas that were measured and did not transfer from the community GEMM work.
+
+## The decode is a chain of small-grid kernels - that is the whole story
+
+Arithmetic that settles it: a window moves about 12.2 GB (9.9 of experts, 2.3 of dense projections) and takes
+396 ms.  That is 31 GB/s, four percent of the 748 the card streams.  The bytes are not where the time is.
+
+Where it is: the fit from the T ladder says 41.3 of the 49.5 ms a token is the part that does not batch, i.e. 48
+layers x 0.86 ms of per-position work.  Inside a layer that is a chain of about ten kernels, and every one of them
+has a small grid:
+
+| kernel | blocks | of 48 SMs |
+| --- | --- | --- |
+| the GDN recurrence | 8 (a head each) | 17% |
+| the router's top-10 | 512 rows / 8 | 1.3 waves |
+| norms, quantise, gate-apply | a few hundred elements a block | a handful |
+| the plan and its waits | 1 | - |
+
+Ten latency-bound kernels of 50-90 us each is the 0.86 ms.  This also explains every neutral result of the session:
+fusing the conv, alpha/beta and recurrence into one kernel removed two launches but dropped the conv from
+(C/128) x T blocks to h_v = 8, so the arithmetic it saved was the arithmetic it lost.  Two warps a row, four rows
+a warp, staging rows through shared memory, wider loads - all change how a small-grid kernel moves its bytes, and
+none of them makes its grid bigger.
+
+What follows, and it is not a kernel-internals change:
+
+1. **merge with the LARGEST sub-kernel's grid**, not the smallest: one launch whose block count is the biggest of
+   its parts, with the excess blocks taking the other phases (the combine, the router, the plan, the norms).  That
+   is how a layer stops being ten launches of a sixth of a card and becomes one of the whole card;
+2. **overlap across positions and layers** - layer l+1's batched work running while layer l's serial chain runs -
+   which is what a working draft layer would buy, and is why that path was worth a day.
+
+The measurements that closed the alternatives are above: bytes (34% of a wrong ceiling, then corrected to 14% of
+the real one - the pass is not bandwidth-bound), loads, instruction count, parallelism, block granularity, and
+shared-memory staging all came back neutral, which is exactly what one expects once the chain is latency-bound.
