@@ -879,6 +879,20 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
     }
+    if (std::getenv("MAYA_MTP_PROBE") != nullptr) {   // (diagnostic) is the page the append writes mapped?
+        int32_t tab[4] = {0, 0, 0, 0}, stp[4] = {0, 0, 0, 0}, pgent = -999;
+        (void) cudaMemcpy(tab, st_.page_table, sizeof tab, cudaMemcpyDeviceToHost);
+        (void) cudaMemcpy(stp, step_, sizeof stp, cudaMemcpyDeviceToHost);
+        const int64_t cell = p + a;
+        const int64_t pg = cell / step_shapes.page_size;
+        if (st_.page_table != nullptr && pg >= 0 && pg < st_.n_pages)
+            (void) cudaMemcpy(&pgent, st_.page_table + pg, 4, cudaMemcpyDeviceToHost);
+        std::fprintf(stderr, "mtp page: pos %lld page_size %lld n_pages %lld tab[0..3] %d %d %d %d | page[%lld] %d | "
+                             "step %d %d %d %d | n_slots %lld\n",
+                     (long long) cell, (long long) step_shapes.page_size, (long long) st_.n_pages, tab[0], tab[1], tab[2],
+                     tab[3], (long long) pg, pgent, stp[0], stp[1], stp[2], stp[3], (long long) st_.n_slots);
+        std::fflush(stderr);
+    }
     if (probe_ != nullptr) {
         std::fprintf(stderr, "mtp probe: R %.4g %.4g | kcur %.4g %.4g | qcur %.4g %.4g | attn %.4g %.4g | "
                              "gated %.4g %.4g | bo %.4g %.4g\n",

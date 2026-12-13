@@ -309,3 +309,26 @@ docs/musa/QWEN4EXP_DECODE_2026-12-13.md: kernel data movement (8 variants), laun
 cards, wider windows (the lookup proposes 7 and kVerifyMaxT is 8), and the host handshake (neutral once
 every expert is resident).  The decode has been 20.0-20.9 tok/s at 32K through all of it, against a
 prefill that the third card took from 1110 to 1461.
+maya on MUSA: the drafter's page table and attention mode are both right - the width field is not
+
+Three more hypotheses fall to measurement:
+
+- the page table is the identity (tab[0..3] 0 1 2 3), page_size 4, n_pages 5120, n_slots 5120, and
+  page[pos/4] is the position's own page, so kv_append_kernel's `if (page >= 0)` WRITES - the cells are
+  not skipped;
+- qsa_decode_attn_batch does not take its precondition path either (MAYA_QSA_WHY: zero refusals, and that
+  diagnostic now exits instead of returning silently, so a refused batch would abort);
+- the attention mode is matched: the drafter's state is INT8, kv_append_q8_step writes k_q/v_q/k_scale/v_scale
+  and qsa_attn_pools returns exactly those under st.kv_int8, so kv_mode 1 is what runs.
+
+What the step record shows for a 4096-token prompt with --mtp-window 2048:
+
+    step 4096 4097 1024 2051
+
+st[1] = 4097 is the cell count and st[2] = 1024 the page, both right; window_ids sets st[3] = width for the
+attention to loop over, and the width for that position is 2048, not 2051. Whatever writes 2051, the
+attention is told to read three cells past the end of the id list.
+
+So the remaining suspect is the step record's width field, and the probe that settles it is `width` against
+`n_kv - start` for the same position. MAYA_MTP_PROBE now also dumps the page table entry, the step record
+and the slot count.
