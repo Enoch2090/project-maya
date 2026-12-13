@@ -1,3 +1,50 @@
+# QWEN4EXP DECODE ON MUSA - read this first
+
+**State at the top of this session's end (two cards, cards 2 and 3; the third is not to be used):**
+
+- decode **20.0 tok/s** at a 32K prompt and 32K of output, `ms_tok` 49.8
+- prefill **1107-1110 tok/s** (923-1110 across the day's machine load)
+- quality: perplexity **7.06** (2.82 bits a token) over 1099 positions of natural English
+- teacher-forced 35/39 (the prefill path only - it is BLIND to decode kernels, see below)
+- `main` is clean and nothing is pushed; 34 commits sit on top of the last pushed state
+
+**The two rules that saved this session from chasing ghosts:**
+
+1. **A decode-path change is verified by a token-identical greedy stream, not by teacher forcing.** Teacher
+   forcing runs `--tokens`, i.e. the prefill path, and stayed at 35/39 while a decode kernel change altered the
+   output completely.  Keep a saved 64-128 token stream (one exists at /tmp/det1.out on the box) and diff the ids.
+2. **An ablation repeats the work, it does not skip it.** Skipping the GDN recurrence produced garbage, the drafts
+   stopped being accepted, the window collapsed to one token, and the run measured 7.68 tok/s - a meaningless
+   number.  Repeating the same pass (same inputs, same output buffer) keeps the workload and gives the real cost.
+
+**Where a token's 49.8 ms goes, measured with that repeat ablation:**
+
+| item | ms a token | how it was measured |
+| --- | --- | --- |
+| the expert pass | **14.1** (28%) | repeat the grouped expert call N times |
+| one GDN recurrence pass | 0.4-0.8 (1-1.6%) | repeat the recurrence in the fused mixer kernel |
+| everything else | ~35 | remainder |
+
+**The expert pass is the biggest single item and it is unexplained past its size.** It runs at 108 GB/s against a
+measured 316 GB/s DRAM ceiling, uses ~2% of the arithmetic, ~0.4% of load issue and ~1% of instruction issue, and
+doubling its parallelism (two warps a row) changed nothing (50.27 against 49.5 ms_tok).  Five hypotheses, five
+falsifications, recorded below.  On MUSA there is no ncu; the next thing to try is a hardware counter or a
+different quantisation tier (this box has only the Q5_K_M 105 GB copy).
+
+**Everything already measured and closed - do not repeat these:** kernel data movement (8 variants), kernel count
+and launch overhead (four changes, up to 72 launches a window, 0-0.4%), all-expert residency (2.3% at best, and
+38.9 GB is needed against 36.2 GiB available so it cannot be reached at 32K), the token-group split, the CPU pool
+width, the graph segment size, the speculation width, more cards, wider loads (+8% in a micro-benchmark), the
+parallel-scan rewrite of the recurrence (1.5% of the token).  Also closed: teacher forcing as a decode check, and
+the stage profiler (it covers a tenth of a wall and reports a garbage 1e13 for cross-segment stamps).
+
+**What is left, in the order worth trying:** (1) an expert kernel that reads each blob once for the whole window
+and keeps more than one independent accumulation chain - the ceiling is the measured 316 GB/s, i.e. 4.8 ms a token
+for the pass, 20 -> 24-25 tok/s; (2) a smaller expert quantisation tier, which needs a model file this box does
+not have; (3) the MTP draft layer, which is blocked on a reference implementation - `ref/upstream-llama.cpp` has
+the DeepSeek-style nextn (a concat projection) and not this model's two-branch Qwen-style MTP.
+
+---
 # Qwen3.8-Flash-Next on 2x MTT S4000: decode, night of 2026-12-12/13
 
 One card 0 is the user's, so all numbers are cards 2 and 3 (`--layer-split 24 --split-device 1`), serve mode,
