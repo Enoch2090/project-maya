@@ -1360,3 +1360,22 @@ GEMM at 33 TFLOPS, which is the expert half of a prefill step).  That is a separ
 is where the remaining prefill gap lives.
 
 Tonight's two decode fixes stand: 20.0 -> 25.6 tok/s, perplexity unmoved, token stream identical.
+
+## Correcting the prefill estimate before anyone acts on it
+
+The section above says prefill sits at about 15% of this card's tensor peak, and that the 1650 tok/s target needs a
+GEMM rewrite.  Having read the code, that conclusion is not supported yet:
+
+- `Gemm::bf16` and `Gemm::f16` in `src/prefill/gemm.cu` call **the vendor library** (`cublasGemmEx`, or hipBLASLt
+  where it is available), so the multiply itself is not a hand-written kernel with a bad tile.
+- the dequantisation to FP16 happens once per matrix (`Gemm::native` slices the scratch by rows), and then the whole
+  prompt's tokens go through that copy, so it is amortised over 32K positions rather than repeated per tile.
+- the FP16 expert path is what `MAYA_PREFILL_MMQ=0` selects, and the MMQ alternative is 6.7x slower on this port, so
+  the FP16 path is the right one.
+
+The 4.9 TFLOP/s figure is the model's nominal dense FLOPs over the measured wall time; a prefill step also carries
+the MoE gather and dispatch, the quantisations, the attention and the scheduler, and I have not measured what share
+of the 29.5 s any of those take.  So the honest statement is: prefill is at 1104-1110 tok/s against a 1650 target,
+and nobody knows yet which part of a prefill step accounts for the difference.  Establish that (a stamp or a
+component ablation on the prompt path, the same method used for decode) before writing a GEMM - the vendor call
+being in place means the defect, if there is one, is more likely in what surrounds it.
