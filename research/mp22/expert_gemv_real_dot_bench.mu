@@ -14,6 +14,82 @@
 
 static const int NROWS = 1280, ROWB = 1760, NEXP = 480, KB = 10;
 
+
+// (5) ONE weight read for TWO entries: the engine's kernel calls the whole dot per entry, re-reading and
+// re-unpacking the same weight bytes; here the fragment is loaded once per (kbx, iqs) and applied to both.
+template <int NC>
+__device__ __forceinline__ void row_dot_nc(const block_q5_K* __restrict__ row, const block_q8_1* const* __restrict__ xs,
+                                           int nb, int lane, float* out) {
+    float s[NC];
+#pragma unroll
+    for (int c = 0; c < NC; ++c) s[c] = 0.0f;
+    for (int k = lane; k < nb * 16; k += 32) {
+        const int kbx = k / 16, iqs = k % 16;
+        const block_q5_K* bq5_K = row + kbx;
+        int vl[2], vh[2];
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int* ql = (const int*) (bq5_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+        vl[0] = ql[0];
+        vl[1] = ql[4];
+        const int base16 = lane & 16;
+        const int own = (lane & 8) ? 0 : ((const int*) bq5_K->qh)[lane & 7];
+        const unsigned mask = __activemask();
+        const int o = (iqs / 2) % 4;
+        vh[0] = __shfl_sync(mask, own, base16 + o, 32) >> bq8_offset;
+        vh[1] = __shfl_sync(mask, own, base16 + o + 4, 32) >> bq8_offset;
+        const uint16_t* scales = (const uint16_t*) bq5_K->scales;
+        const int j = bq8_offset / 2, jm = j & 1;
+        const uint32_t s0 = scales[jm + 0], s2 = scales[jm + 2], s4 = scales[jm + 4];
+        const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+        uint16_t aux[2];
+        aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = (uint16_t) (((s2 & 0x3f3f) & ~hi) | (((s4 >> 4) & 0x0f0f) | ((s2 & 0xc0c0) >> 2)) & hi);
+        const uint8_t* sc = (const uint8_t*) aux;
+        const uint8_t* mm = sc + 2;
+        const float2 dm5f = __half22float2(bq5_K->dm);
+#pragma unroll
+        for (int c = 0; c < NC; ++c) {          // the fragment above is shared; only the activation differs
+            const block_q8_1* x = xs[c];
+            int u[2 * QR5_K];
+            float d8[QR5_K];
+#pragma unroll
+            for (int q = 0; q < QR5_K; ++q) {
+                const block_q8_1* bq8i = x + kbx * (QK_K / 32) + bq8_offset + q;
+                d8[q] = __low2float(bq8i->ds);
+                const int* q8 = (const int*) bq8i->qs + ((iqs / 2) % 4);
+                u[2 * q + 0] = q8[0];
+                u[2 * q + 1] = q8[4];
+            }
+            float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+            for (int q = 0; q < QR5_K; ++q) {
+                const int vl0i = (vl[0] >> (4 * q)) & 0x0F0F0F0F, vl1i = (vl[1] >> (4 * q)) & 0x0F0F0F0F;
+                const int vh0i = ((vh[0] >> q) << 4) & 0x10101010, vh1i = ((vh[1] >> q) << 4) & 0x10101010;
+                const int dot1 = ggml_cuda_dp4a(vl0i | vh0i, u[2 * q + 0], ggml_cuda_dp4a(vl1i | vh1i, u[2 * q + 1], 0));
+                const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * q + 0], ggml_cuda_dp4a(0x01010101, u[2 * q + 1], 0));
+                sumf_d += d8[q] * (dot1 * sc[q]);
+                sumf_m += d8[q] * (dot2 * mm[q]);
+            }
+            s[c] += dm5f.x * sumf_d - dm5f.y * sumf_m;
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < NC; ++c) out[c] = s[c];
+}
+
+__global__ void __launch_bounds__(256) two_entries(const unsigned char* __restrict__ p, const block_q8_1* __restrict__ x,
+                                                   float* out) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int e = blockIdx.y, r = blockIdx.x * 8 + warp;
+    if (r >= NROWS) return;
+    const block_q5_K* row = (const block_q5_K*) (p + (size_t) e * NROWS * ROWB + (size_t) r * ROWB);
+    const block_q8_1* xs[2] = {x, x + 2560 / 32 * (size_t) 1};
+    float s[2];
+    row_dot_nc<2>(row, xs, KB, lane, s);
+    if (lane == 0 && s[0] == 1234567.0f) out[0] = s[0] + s[1];
+}
+
+
 __device__ __forceinline__ float row_dot_q5k(const block_q5_K* __restrict__ row, const block_q8_1* __restrict__ x,
                                             int nb, int lane) {
     float s = 0.0f;
@@ -297,6 +373,7 @@ int main() {
     bench("sum term",      [&] { sumterm_kernel<<<g, 256>>>(p, x, out); });
     bench("ILP 2",         [&] { ilp2_kernel<<<g, 256>>>(p, x, out); });
     bench("ILP 4",         [&] { ilp4_kernel<<<g, 256>>>(p, x, out); });
+    bench("2 entries",     [&] { two_entries<<<g, 256>>>(p, x, out); });
     musaFree(p); musaFree(x); musaFree(out);
     return 0;
 }

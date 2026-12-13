@@ -1013,3 +1013,28 @@ That is the next change, and it needs no new arithmetic: load the weight fragmen
 with every entry of the group before moving on, keeping the per-entry accumulation order so the output stays
 token-identical.  Expected from the measurement: about 1.5x on the pass (14.1 -> ~9.4 ms a token), 20 -> 22.6
 tok/s, with the same bench kept as the way to check the next step after it.
+
+## Bench-validated: sharing one weight read across the group's entries is worth 1.35x
+
+`research/mp22/expert_gemv_real_dot_bench.mu`, one variant at a time on the same 1.08 GB:
+
+| variant | GB/s | ms a pass | note |
+| --- | --- | --- | --- |
+| access pattern, loads only | 484.7 | 2.23 | the traffic is not the cost |
+| the real dot, one entry | 179.3 | 6.03 | what the engine's kernel does per entry |
+| min term from the q8_1 sum | 182.1 | 5.94 | 1.5%, inside noise |
+| two independent accumulator chains | 179.4 | 6.03 | no help |
+| four | 173.3 | 6.24 | worse |
+| **the fragment shared by TWO entries** | **121.5** | **8.90** | 2 entries in 1.48x the time = **1.35x an entry** |
+
+So the one change that pays is the one the CPU side already makes (`s2_expert_vnni_multi`: the blob is read and
+unpacked once for all of a group's tokens) and the GPU side does not: the engine's `native_gu_kernel` calls the
+whole dot per entry, re-unpacking the same fragment for each.  Sharing it is worth 1.35x, i.e. the expert pass from
+14.1 to about 10.4 ms a token and the decode from 20 to about 22 tok/s.
+
+What it costs to port: a Q5_K gate/up kernel whose k loop loads one fragment and then runs one accumulation per
+entry of the group, with the per-entry summation order kept exactly as it is (then the token stream stays
+identical).  The down kernel can take the same shape afterwards (IQ4_NL, 360-byte rows).
+
+Everything else measured on this bench is closed: ILP, the min term, wider loads, shared-memory staging, four rows
+a warp, block granularity.  The bench is the place to try the next idea, not the engine.
