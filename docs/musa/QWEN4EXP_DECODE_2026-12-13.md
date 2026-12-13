@@ -570,3 +570,23 @@ serialise, and the profile reads a layer as a sequence of stalls it is not.
 What that leaves: the dense GEMVs and the recurrence's own dependency chain (one block a head, eight blocks on a
 card with forty-eight SMs, eight tokens in sequence).  A 2x from here needs the recurrence reformulated as a
 parallel scan, or the draft layer plus a cross-window pipeline, or more cards - not another kernel merge.
+
+## The stage profiler is not a breakdown (correction)
+
+MAYA_VERIFY_PROFILE's stamps were used above as if they explained a layer.  They do not: on the run that
+produced them the stamped stages summed to 0.85 ms a layer while the same configuration's wall was 8.7 ms a
+layer - about 10% coverage.  The stamps are recorded only for `grp == 0`, the expert GEMMs between the "shared"
+and "copy+combine" stages are not stamped at all, and the cross-segment stamp lands on another SM's clock
+(`(gap)` in the report reads 1e13).  So the per-stage table above is a list of the places a layer spends some
+time, not a partition of its 0.86 ms, and the "the doorbell is 0.36 of 0.86" reading was wrong.  The direct
+measurements - four kernel/launch changes and one residency experiment, all within 2% - are the evidence.
+
+## Where this leaves the two-card decode
+
+20.0-20.1 tok/s, ms_tok 49.5, prefill 1107-1110.  What is measured and closed: kernel data movement (8
+variants), launch count (four changes, up to 72 launches a window removed for nothing), batch-path merging, the
+per-token decode path's divergences, all-expert residency (2.3% at best, and not reachable at 32K), pool width,
+segment size, more cards, wider windows.  What none of those experiments touched, and what a token's time has to
+be in: the per-position work of 48 layers that cannot batch across the window.  Two ways to attack it are
+research-scale rather than engineering-scale - a parallel-scan formulation of the GDN recurrence, or a working
+draft layer plus a cross-window pipeline - and both need a design, not another merge.
