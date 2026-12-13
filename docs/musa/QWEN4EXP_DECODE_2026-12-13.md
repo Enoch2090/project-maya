@@ -1139,3 +1139,15 @@ priced another way, and the layer-level fit with its X/T + S shape is what is le
 
 Also measured and closed in this round: the layer-input quantise is 0.033 ms a token (four passes against one moved
 ms_tok by 0.1), so the norms and the quantises are not where the unattributed sixteen milliseconds are.
+
+## The stateful probe needs a pre-allocated save buffer (and that is infrastructure, not a quick probe)
+
+Saving the mixer's state with `cudaMalloc` inside the window fails: the window is a captured graph and an
+allocation cannot be captured, so the reps=4 run produced nothing.  The probe is right in principle - copy the
+state slice aside, restore it before each extra pass, and the output stays what one pass makes (the reps=1 and
+reps=4 streams compared identical up to the failure) - but the buffer has to be allocated with the rest of the
+window's buffers, outside the capture.
+
+That is the piece of infrastructure the unattributed sixteen milliseconds needs: a scratch buffer plus the same
+save/restore around each stateful pass (the mixer, the K/V appends, the attention against a live cache), so that
+the repeat ablation can price them too.  Until then those passes are only knowable from the layer fit.
