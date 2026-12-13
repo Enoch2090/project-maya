@@ -467,3 +467,24 @@ What cannot be fused away, and why: `VRAM hits` (0.18 ms a layer) and `waitA` (0
 expert plan and its doorbell, which only disappear when every expert of a card's layers is resident - 39 GB
 needed against 35.65 GiB available on a two-card split.  That needs either a smaller expert quantisation
 (no 4-bit copy of this model exists on the box) or a third card (ruled out).
+
+
+## Current numbers before the next session starts
+
+Two cards (2 and 3; the third is not to be used), 32K prompt, 128 tokens generated, `temperature=0`, the
+same command as always:
+
+    MUSA_VISIBLE_DEVICES=2,3 LD_LIBRARY_PATH=/usr/local/musa/lib MAYA_PREFILL_MMQ=0 MAYA_TOPK_OLD=1     MAYA_POOL_SPIN_US=100 ./build-musa/maya --pack .../Qwen38/pack --native .../CYBER-FROST-3.8-PS-GUFF-Q5_K_M.gguf     --ple-gguf <same> --prefill 5120 --max-context 73728 --expert-profile data/expert-profile-qwen.bin     --expert-cache auto --vram-reserve-mib 1200 --serve --layer-split 24 --split-device 1 --pool-workers 2
+
+| | value |
+| --- | --- |
+| prefill | 1107-1110 tok/s (923-1110 across the day's machine load) |
+| decode | 20.0-20.14 tok/s, ms_tok 49.6-49.8 |
+| teacher-forced | 35/39, the two expected bad rows at positions 5 and 37 |
+| lookup drafts | 107 of 109 accepted |
+| serial chain | 41.3 ms of the 49.6 (48 layers x 0.86 ms a layer, per position) |
+| batched | 49 ms a window = 6.1 ms a position |
+
+The two fusions committed today are worth 0.11 ms a token between them (49.75 -> 49.72 -> 49.64).  They are
+proof that the serial chain responds to launch removal, not that 0.1 ms matters: the same method applied to
+twenty launches is 10 ms a token.
