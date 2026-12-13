@@ -68,6 +68,30 @@ __global__ void native_swiglu_kernel(const float* gate, const float* up, float* 
     out[i] = __fdividef(gate[i], 1.0f + __expf(-gate[i])) * up[i];
 }
 
+// silu(gate) * up AND the q8_1 of that result that the down projection reads, in one launch: a warp already
+// holds one 32-value block, which is exactly the reduction the quantise needs.  Same arithmetic as
+// native_swiglu_kernel followed by native_quantize_q8_1, one launch instead of two on the serial chain.
+// `y` is the q8_1 rows: 36 bytes a block (half2 ds + 32 int8).
+__global__ void native_swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up,
+                                           float* __restrict__ out, char* __restrict__ y, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    const float v = __fdividef(gate[i], 1.0f + __expf(-gate[i])) * up[i];
+    out[i] = v;
+    float amax = fabsf(v), sum = v;
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o));
+        sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    }
+    const float d = fminf(amax / 127.0f, 65504.0f);
+    const int8_t q = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(v / d)));
+    const int ib = i >> 5, iqs = i & 31;
+    char* blk = y + (size_t) ib * 36;
+    blk[4 + iqs] = (char) q;
+    if (iqs == 0) *((__half2*) blk) = make_half2(d, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+}
+
 __global__ void to_f16_kernel(const float* __restrict__ in, uint16_t* __restrict__ out, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[i] = f16_from_f32(in[i]);
@@ -176,8 +200,8 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
     native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
     const int n = (int) (n_ff * n_tok);
-    native_swiglu_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(gate, up, gate, n);
-    native_quantize_q8_1(gate, nw.q8_1, (int) n_ff, n_tok, stream);
+    native_swiglu_quant_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
+        gate, up, gate, (char*) nw.q8_1, n);
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     static const bool batch = [] { const char* v = std::getenv("MAYA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), one sigmoid launch
