@@ -657,9 +657,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 if (rs_snap_ != nullptr && l == 0 && grp == 0)   // (diagnostic) the GDN output norm's weights, by a graph copy
                     cudaMemcpyAsync(rs_snap_ + ((size_t) (g.n_layers + 6)) * kRsSnapFloats + 56, wnm->data, 16, cudaMemcpyDefault, cs);
                 gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, nullptr, cs, tb);
+                                    (int) HV, te, nullptr, cs, tb, xq_ + (size_t) tb * (ZV / 32));
                 stamp(l, 6, grp);
-                native_quantize_q8_1(y_ + (size_t) tb * ZV, xq_, (int) ZV, n, cs);
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
             } else {
                 // ======================= QSA =======================

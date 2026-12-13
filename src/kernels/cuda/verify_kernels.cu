@@ -119,7 +119,8 @@ __global__ void __launch_bounds__(S * RGv) gdn_step_norm_multi_kernel(float* __r
                                                                      const float* __restrict__ z,
                                                                      const float* __restrict__ gamma, float eps,
                                                                      float* __restrict__ y, int h_k, int h_v, int T,
-                                                                     const int32_t* __restrict__ n_keep, int t_out_begin) {
+                                                                     const int32_t* __restrict__ n_keep, int t_out_begin,
+                                                                     char* __restrict__ xq) {
     __shared__ float sk[S], sq[S];
     __shared__ float red[RGv][S];
     __shared__ float wsum[S * RGv / 32];
@@ -175,7 +176,24 @@ __global__ void __launch_bounds__(S * RGv) gdn_step_norm_multi_kernel(float* __r
             for (int q = 0; q < S * RGv / 32; ++q) ss += wsum[q];
             const float scale = rsqrtf(ss / (float) S + eps);
             const float zz = z[(size_t) t * value_dim + head * S + col];
-            y[(size_t) t * value_dim + head * S + col] = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+            const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
+            const long long yidx = (long long) t * value_dim + head * S + col;
+            y[yidx] = yv;
+            if (xq != nullptr) {
+                // the out-projection's input, quantised here: a warp's 32 lanes hold exactly one q8_1 block
+                // (S is a multiple of 32 and the blocks run contiguously over value_dim)
+                float amax = fabsf(yv), sum = yv;
+#pragma unroll
+                for (int o3 = 16; o3 > 0; o3 >>= 1) {
+                    amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, o3));
+                    sum += __shfl_xor_sync(0xffffffffu, sum, o3);
+                }
+                const float dq = fminf(amax / 127.0f, 65504.0f);
+                const int8_t q = amax == 0.0f ? 0 : fmaxf(-127.0f, fminf(127.0f, roundf(yv / dq)));
+                char* blk = xq + (yidx / 32) * 36;      // half2 ds + 32 int8
+                blk[4 + (yidx % 32)] = q;
+                if (yidx % 32 == 0) *((__half2*) blk) = make_half2(dq, fmaxf(-65504.0f, fminf(65504.0f, sum)));
+            }
         }
     }
     if (n_keep != nullptr && n > 0) {
@@ -415,7 +433,7 @@ void gdn_ab_multi(const float* x, const uint16_t* w_alpha, const uint16_t* w_bet
 
 void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const float* gate, const float* beta,
                          const float* z, const float* gamma, float eps, float* y, int h_k, int h_v, int n_tok,
-                         const int32_t* n_keep, void* stream, int t_out_begin) {
+                         const int32_t* n_keep, void* stream, int t_out_begin, void* xq_q8_1) {
     if (!state || !h || !gate || !beta || !z || !gamma || !y || h_k <= 0 || h_v % h_k || n_tok < 1 ||
         n_tok > kVerifyMaxT) {
         std::fprintf(stderr, "gdn_step_norm_multi: invalid arguments\n");
@@ -425,7 +443,8 @@ void gdn_step_norm_multi(float* state, const float* h, int conv_channels, const 
     //  refused at instantiation, found by leaving one kernel out at a time - and src/kernels/gdn_multi_parity.cpp
     //  checks it against the verified single-token kernel.)
     gdn_step_norm_multi_kernel<4><<<(unsigned) h_v, dim3(S, RG), 0, (cudaStream_t) stream>>>(
-        state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin);
+        state, h, conv_channels, gate, beta, z, gamma, eps, y, h_k, h_v, n_tok, n_keep, t_out_begin,
+        static_cast<char*>(xq_q8_1));
     check("gdn_step_norm_multi");
 }
 
