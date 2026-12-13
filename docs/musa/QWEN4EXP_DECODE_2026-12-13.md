@@ -440,3 +440,30 @@ State of the two-card decode, unchanged: 20.0-20.9 tok/s at 32K, 923-1110 tok/s 
 41.3 ms of a 47-48 ms token and the pieces inside it that are left are hc-read1+router (0.11 ms a layer),
 shared+quant (0.10) and the per-position GDN steps (0.08), about 0.3 ms a layer that is still reducible by
 fusion; the rest of the chain is the doorbell plan above, which needs a smaller expert or a third card.
+
+
+## The fusion recipe for the serial chain (do this next)
+
+The serial chain is 41.3 ms of a 47-50 ms token: 48 layers x 0.86 ms a layer, per position.  Of that 0.86,
+the parts still removable by fusing are, in the order they should be done:
+
+1. **shared expert: swiglu + the gate path.**  `shared_expert.cu:169` runs quantise (x -> q8_1), gate MMVQ,
+   up MMVQ, `native_swiglu_kernel`, quantise (gate -> q8_1), down MMVQ: five launches for one 2560 -> 640 ->
+   2560 block pair.  The swiglu can fuse into the gate and up kernels by having each warp that finishes a row
+   of gate and a row of up apply silu(gate) * up in registers, which removes one launch and the gate/up
+   intermediate pass.  Same arithmetic, so teacher forcing must stay 35/39.
+2. **hc-read1 + router.**  `fused_gr_read_multi` writes `a.mixed` per token and the router's
+   `bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, ...)` reads it immediately after.  The router is 512 dots of
+   2560 bf16 values (2.6 MB) and it is the only consumer of `mixed_` besides the shared expert, so it can be a
+   second output of the same gr_read pass, or a second phase of the same kernel while `mixed` is still in
+   registers for that column.
+3. **conv + ab in the GDN path.**  `gdn_conv_l2_multi` writes `hb`, and `gdn_ab_multi` reads it next; both are
+   per-position, per-layer work with no other dependency.
+4. **the reference for every one of these is the teacher-forced harness** (35/39 today, with the two expected
+   bad rows at positions 5 and 37), not a parse of the speed number: measure in batches of fusions with a
+   128-token, 32K, two-card run, because one fusion is below this machine's run-to-run spread.
+
+What cannot be fused away, and why: `VRAM hits` (0.18 ms a layer) and `waitA` (0.06-0.18) are the host-side
+expert plan and its doorbell, which only disappear when every expert of a card's layers is resident - 39 GB
+needed against 35.65 GiB available on a two-card split.  That needs either a smaller expert quantisation
+(no 4-bit copy of this model exists on the box) or a third card (ruled out).
