@@ -856,3 +856,29 @@ What follows, and it is not a kernel-internals change:
 The measurements that closed the alternatives are above: bytes (34% of a wrong ceiling, then corrected to 14% of
 the real one - the pass is not bandwidth-bound), loads, instruction count, parallelism, block granularity, and
 shared-memory staging all came back neutral, which is exactly what one expects once the chain is latency-bound.
+
+## Two operators measured at a fraction of this card's rate, and why
+
+Both priced with the repeat ablation (re-issue the same call with the same inputs and output, so the token stream
+stays identical and the difference is exactly one pass):
+
+| operator | ms a token | bytes a token | effective | the card does |
+| --- | --- | --- | --- | --- |
+| the three dense projections (qkv, z, out-proj) | **6.67** (13%) | 0.29 GB | **43 GB/s** | 547-688 GB/s |
+| the routed experts | **14.1** (28%) | 1.24 GB | **88 GB/s** | 547-688 GB/s |
+
+Together 20.8 of the 49.5 ms, at 6-12% of what this card demonstrably does.  The cause is visible in the code, not
+in a profiler: `native_mmvq_row_kernel` gives one warp one row, the row is ten iterations of
+`F::load` (weights) + `F::apply` (activation) with a single serial accumulator, and the expert kernels
+(`native_gu_kernel`, `native_down_kernel`) have the same shape.  One dependent chain per warp with no other
+independent work is a load-latency stall, and it is why every change to how the bytes are moved - wider loads,
+shared-memory staging, rows a warp, two warps a row - came back neutral: none of them gave a warp a second
+independent chain.
+
+The fix that follows from that, and it is the same step the roofline document records for the GEMM work (register
+prefetch over the K loop, a larger warp tile): give each warp two to four independent rows, or split the K loop
+into two independent accumulators with the next block's weights prefetched, so the loads of one chain are in
+flight while the other computes.  Acceptance is unchanged: token-identical output for the scheduling change if the
+summation order is kept, and the repeat ablation to show the pass got cheaper.
+
+At 400 GB/s the two would be 0.7 and 3.1 ms instead of 6.7 and 14.1 - twenty of the forty-nine milliseconds.
