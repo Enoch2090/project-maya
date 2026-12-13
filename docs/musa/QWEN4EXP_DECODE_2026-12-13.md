@@ -2,55 +2,49 @@
 
 **State at the top of this session's end (two cards, cards 2 and 3; the third is not to be used):**
 
-- decode **20.0 tok/s** at a 32K prompt and 32K of output, `ms_tok` 49.8
-- prefill **1107-1110 tok/s** (923-1110 across the day's machine load)
-- quality: perplexity **7.06** (2.82 bits a token) over 1099 positions of natural English
-- teacher-forced 35/39 (the prefill path only - it is BLIND to decode kernels, see below)
-- `main` is clean and nothing is pushed; 34 commits sit on top of the last pushed state
+- decode **25.6 tok/s** (`ms_tok` 39.05) at a 32K prompt and 32K of output, up from 20.0 at the previous close
+- prefill **964-1109 tok/s** depending on the machine's load
+- quality: perplexity **7.061** (2.820 bits a token), unchanged from before either change
+- draft acceptance 107 of 109, 7.5 tokens a window at 98%
+- `main` is clean and nothing is pushed
+
+**The 28% came from two passes, and both were found the same way:**
+
+1. measure every pass with the repeat ablation and find the one whose *rate* is out of line with its peers;
+2. write a standalone bench in `research/mp22/` for that pass and find the defect there (not in the engine);
+3. port the bench's winner and accept it only if the greedy stream is token-identical.
+
+| pass | before | after | what was wrong | bench |
+| --- | --- | --- | --- | --- |
+| expert gate/up | 14.1 ms at 88 GB/s | **4.95 ms at 250** | the group's entries re-unpacked the same weight fragment, one call an entry | `expert_gemv_real_dot_bench.mu` (1.35x) |
+| fused GR read (down half) | 6.08 ms at 207 | **3.33 ms at 378** | a grid of 40 blocks, 320 warps for the whole card | `hc_down_bench.mu` (2.28x) |
+| multi-column GEMV activation | - | +1% | every warp re-read the same activation block from L2 | - |
+
+Both are reversible at run time: `MAYA_GU_SHARE=0` and `MAYA_HC_SPLIT=0`.
+
+**Everything else was measured and closed**, with numbers in the sections below: six ways of moving the same bytes,
+the recurrence's parallel rewrite, expert residency, launch counts, token grouping, pool width, graph segment size,
+the two-card pipelined window (`MAYA_GLM_WIN_PIPE=1`, 39.30 against 39.49), widening the window (capped by the
+model's MTP block, not a constant), and the request-level `spec=`.  Every weight-streaming pass now sits between 250
+and 380 GB/s; nothing is a factor of four out of line the way the experts and the GR down kernel were.
+
+**What is left, and the honest shape of it.**  About 22 of the 39 ms is the per-window fixed cost plus the latency
+of thirty-odd small kernels a layer runs; priced one at a time they are all small, which is what a long chain of
+fast links looks like.  At a batch of one each weight byte serves at most the eight positions of a window, and the
+speculation is already at the model's block limit, so the remaining factor of two is **more than one sequence in
+flight** - concurrent streams amortising the same weights - not another kernel.  That is the architecture change to
+build next; the arithmetic behind it is in the last section.
 
 **The two rules that saved this session from chasing ghosts:**
 
 1. **A decode-path change is verified by a token-identical greedy stream, not by teacher forcing.** Teacher
    forcing runs `--tokens`, i.e. the prefill path, and stayed at 35/39 while a decode kernel change altered the
-   output completely.  Keep a saved 64-128 token stream (one exists at /tmp/det1.out on the box) and diff the ids.
+   output completely.  Keep a saved 128-token stream (/tmp/det1.out on the box) and diff the ids.
 2. **An ablation repeats the work, it does not skip it.** Skipping the GDN recurrence produced garbage, the drafts
    stopped being accepted, the window collapsed to one token, and the run measured 7.68 tok/s - a meaningless
    number.  Repeating the same pass (same inputs, same output buffer) keeps the workload and gives the real cost.
-
-**Where a token's 49.8 ms goes, measured with that repeat ablation:**
-
-| item | ms a token | how it was measured |
-| --- | --- | --- |
-| the expert pass | **14.1** (28%) | repeat the grouped expert call N times |
-| one GDN recurrence pass | 0.4-0.8 (1-1.6%) | repeat the recurrence in the fused mixer kernel |
-| everything else | ~35 | remainder |
-
-**The expert pass is the biggest single item and it is unexplained past its size.** It runs at 108 GB/s against a
-measured 316 GB/s DRAM ceiling, uses ~2% of the arithmetic, ~0.4% of load issue and ~1% of instruction issue, and
-doubling its parallelism (two warps a row) changed nothing (50.27 against 49.5 ms_tok).  Five hypotheses, five
-falsifications, recorded below.  On MUSA there is no ncu; the next thing to try is a hardware counter or a
-different quantisation tier (this box has only the Q5_K_M 105 GB copy).
-
-**Everything already measured and closed - do not repeat these:** kernel data movement (8 variants), kernel count
-and launch overhead (four changes, up to 72 launches a window, 0-0.4%), all-expert residency (2.3% at best, and
-38.9 GB is needed against 36.2 GiB available so it cannot be reached at 32K), the token-group split, the CPU pool
-width, the graph segment size, the speculation width, more cards, wider loads (+8% in a micro-benchmark), the
-parallel-scan rewrite of the recurrence (1.5% of the token).  Also closed: teacher forcing as a decode check, and
-the stage profiler (it covers a tenth of a wall and reports a garbage 1e13 for cross-segment stamps).
-
-**What is left, in the order worth trying:** (1) an expert kernel that reads each blob once for the whole window
-and keeps more than one independent accumulation chain - the ceiling is the measured 316 GB/s, i.e. 4.8 ms a token
-for the pass, 20 -> 24-25 tok/s; (2) a smaller expert quantisation tier, which needs a model file this box does
-not have; (3) the MTP draft layer, which is blocked on a reference implementation - `ref/upstream-llama.cpp` has
-the DeepSeek-style nextn (a concat projection) and not this model's two-branch Qwen-style MTP.
-
----
-# Qwen3.8-Flash-Next on 2x MTT S4000: decode, night of 2026-12-12/13
-
-One card 0 is the user's, so all numbers are cards 2 and 3 (`--layer-split 24 --split-device 1`), serve mode,
-`MAYA_PREFILL_MMQ=0`, all 24576 experts resident in VRAM (100% hit, no RAM fetch).  The machine carries another
-tenant on card 0 part of the time, which moves every engine number by up to 40%; every comparison below was
-measured back to back in one batch.
+   For a pass that advances state (the mixer, the k/v appends) save the state slice aside and restore it before
+   each repeat - `Verifier::state_save_` and `MAYA_MIX_REPS` do exactly that, verified token-identical.
 
 ## Where it stands
 
