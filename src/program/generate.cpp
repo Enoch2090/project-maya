@@ -8552,6 +8552,14 @@ int main(int argc, char** argv) {
                     sfx_match = sfx.last_match();
                     // No drafter at all: `drafts` holds nothing, so requiring agreement with it rejected
                     // every proposal.  The agreement check is only meaningful beside a real MTP draft.
+                    // (diagnostic) the lookup's proposal is the model's own next token 107 times in 109, so it is
+                    // the ground truth the draft layer should agree with: print both.
+                    if (std::getenv("MAYA_MTP_CMP") != nullptr && !o.mtp.empty() && k > 0) {
+                        static int cmpn = 0;
+                        if (cmpn++ < 10)
+                            std::fprintf(stderr, "mtp vs lookup: draft %d (p %.3f) lookup %d\n", (int) drafts[0],
+                                         (double) dprob[0], (int) sbuf[0]);
+                    }
                     if (k > 0 && (o.mtp.empty() || sbuf[0] == drafts[0])) {
                         // Verify the WHOLE proposal.  The cost policy would not try a window it had no measured
                         // cost for, and even at 100% acceptance on this text it kept taking one draft a round,
