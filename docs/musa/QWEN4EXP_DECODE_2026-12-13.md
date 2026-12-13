@@ -1240,3 +1240,28 @@ That closes the last idea that looked like a factor of two, and it closes it for
 rather than in this engine.  What remains for speed is what the budget says: passes at 200-350 GB/s where the card
 does 748 (the hyper-connection read at 6.08 ms is the largest), and the per-window fixed cost.  Both need a rewrite
 with a bench in front of it, not another probe.
+
+## The hyper-connection read is grid-starved: 320 warps on a card that needs thousands
+
+Its arithmetic, from the model and the code: `w_down` is [320][4 x 2560] bf16 (6.55 MB) and `w_up` is [10240][320]
+(6.55 MB), so a call moves 13.1 MB, twice a layer, 96 times a token - 1.26 GB a token, which at 6.08 ms is 207
+GB/s against this card's 748.
+
+The cause is visible in one line of `fused_gr.cu`:
+
+    constexpr int DOWN_BLOCKS = LR / WARPS;          // 40 blocks of 8 rows
+
+Forty blocks of eight warps is 320 warps for the whole grid.  The card wants a few thousand in flight to hide DRAM
+latency (the expert gate/up kernel had 12800 blocks for reference), so the down half runs at about a seventh of the
+occupancy it needs.  Nothing about the bytes or the unpack explains it - there are not enough warps to ask for the
+bytes.
+
+The fix, and it is a kernel change rather than a knob: split the K dimension.  `D = 4 x TILE`, so four blocks can
+each accumulate one 2560-wide chunk of the same row, giving 160 blocks instead of 40, and a small second kernel adds
+the four partials in a fixed order (fixed, not atomic, so the result stays deterministic and the token stream stays
+comparable).  The shared-memory tile shrinks to match, from `T x TILE` (80 KB at eight tokens) to one chunk a block,
+which also removes the Turing-era chunking comment in the launcher.
+
+Expected from the ratio: 160 blocks at a similar per-block cost should land near 500-600 GB/s, i.e. 6.08 -> 2.2-2.5
+ms a token, about 10% of the decode.  That is the next change to make, and it wants a bench first - the same
+`research/mp22` shape, the down projection alone at [320][10240] with the chunk split against the current one.
