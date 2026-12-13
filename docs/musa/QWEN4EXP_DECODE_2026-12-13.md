@@ -391,3 +391,33 @@ fusion (four launches a layer removed, slower), more cards (decode 20.2 two card
 three cards are off the table now anyway), wider windows (the lookup proposes 7 and kVerifyMaxT is 8), the
 host handshake (neutral once every expert is resident), per-stage fixed cost (none: two stages 104 ms, three
 99 ms).
+
+
+## The token's time is the SERIAL chain, not the batched work (a fit, not a guess)
+
+Four measured points, same batch, 32K prompt, decode tok/s and the ms a token they imply:
+
+| window T | tok/s | ms a token | the model X/T + S |
+| --- | --- | --- | --- |
+| 2 | 15.19 | 65.8 | |
+| 7 | 20.7 | 48.3 | |
+| 8 | 21.1 | 47.4 | 49/8 + 41.3 = 47.4 |
+
+Solving the two middle points gives X = 49 ms a window and S = 41.3 ms a token, and the third point falls
+out of them without being fitted.  X is the work that batches over the window (the dense projections and the
+experts, 6.1 ms a position); S is the part that cannot batch - the per-position chain through the 48 layers,
+41.3 ms, i.e. 86% of a token and 0.86 ms a layer.
+
+That reframes everything measured before it:
+
+- fusing producers and consumers did not help because the four launches removed per layer (the expert
+  swiglu, the GDN output quantisation) are in the BATCHED part (X), where 8 positions share the work;
+- the batched part is also where the 93 GB/s expert rate matters: it is worth 6.5 ms of X, but X is only
+  6.1 ms a position, so it is 6.5 ms off a 47 ms token at best;
+- speculation already collected what it can: going from T=2 to T=7 took S from 65.8 to 48.3 by batching more
+  positions, and it is now capped at 8.
+
+To reach 42 tok/s (23.8 ms a token) the serial chain has to fall from 41.3 ms to about 17 ms - 2.5x, i.e.
+0.35 ms a layer instead of 0.86.  That is the only target with enough room in it, and it is a different set
+of kernels from the ones fused so far: per layer, per position, the GDN step (conv + ab + state + norm),
+the QSA attention and its indexer, the router, the combine, and the hyper-connection read and write.
