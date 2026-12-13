@@ -1151,3 +1151,20 @@ window's buffers, outside the capture.
 That is the piece of infrastructure the unattributed sixteen milliseconds needs: a scratch buffer plus the same
 save/restore around each stateful pass (the mixer, the K/V appends, the attention against a live cache), so that
 the repeat ablation can price them too.  Until then those passes are only knowable from the layer fit.
+
+## The K/V append priced, and the caveat that the component table is a map, not a budget
+
+Repeat ablation on the per-token K/V append (it writes the same slot with the same bytes, so repeating it is
+harmless): ms_tok 40.13 at three passes against 39.63 at one, so **0.25 ms a token** for the four or five kernels a
+token a QSA layer runs there.
+
+That closes the last per-token pass that had never been priced, and it leaves the arithmetic short: the components
+priced across this session - dense 6.67, experts 5.2, hyper-connection 3.96, QSA 1.93, plan 1.68, head 1.57,
+combine 1.20, router 0.87, mixer 0.67, recurrence 0.50, appends 0.25 and 0.22, quantise 0.03 - sum to 24.5 against
+a 39.6 total.  They were measured at different times against different baselines (the dense pass was priced when the
+engine ran 49.5 ms a token, the experts after their own fix), so a marginal cost taken then is not the marginal cost
+now; the gap is at least partly that non-additivity rather than an unmeasured pass.
+
+So the table is a map of where the time was, not a budget that adds to today's total.  Re-running the ablation on the
+current build is the only way to get a budget, and that is cheap now: the switches are all in place (MAYA_EXP_REPS,
+MAYA_MIX_REPS, MAYA_KV_REPS, MAYA_PLAN_REPS and the one-shot edits described above).
