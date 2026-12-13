@@ -708,6 +708,7 @@ struct GpuStage {
     cudaStream_t stream = nullptr;
     strata::core::ExpertCache cache;
     std::vector<std::pair<int32_t, int32_t>> profile;   ///< its layers' share of the profile, hottest first
+    bool all_resident = false;   ///< every expert of its layers holds a slot in `cache` (no host plan needed)
     int32_t* d_res = nullptr;                            ///< the residency table on its device
     strata::core::Verifier ver;
     strata::prefill::Prefill sp;
@@ -6328,6 +6329,10 @@ int main(int argc, char** argv) {
                              "(%.2f GiB), %lld of its %zu profiled pairs; slot 0 verified\n",
                      st.dev, (long long) st.lb, (long long) (st.le - 1), (long long) st.cache.slots(), st.cache.gib(),
                      (long long) filled, st.profile.size());
+        // A slot for every expert of its layers means every group can be planned on the device; the window then
+        // needs no host plan at all (see Verifier::set_no_doorbell).
+        st.all_resident = st.cache.slots() >= (int64_t) (st.le - st.lb) * (int64_t) g.n_expert &&
+                          (int64_t) filled == (int64_t) st.profile.size();
     }
     if (multi_gpu)
         std::fprintf(stderr, "maya generate: layer split: CUDA0 runs layers 0-%lld\n", (long long) (split_at[0] - 1));
@@ -7296,6 +7301,11 @@ int main(int argc, char** argv) {
             split_drive.base = &drive;
             split_drive.n = n_stages;
             for (int st = 0; st < n_stages; ++st) {
+                // `stages` holds the LATER stages only (CUDA1, CUDA2, ...); stage 0's experts live in `xcache`.
+                const bool stage_all_resident =
+                    st == 0 ? xcache.slots() >= (int64_t) (st + 1 < n_stages ? split_at[0] : g.n_layers) * (int64_t) g.n_expert
+                            : stages[(size_t) st - 1]->all_resident;
+                stage_ver(st).set_no_doorbell(stage_all_resident);
                 stage_ver(st).set_stage(st == 0 ? 0 : split_at[(size_t) st - 1], st + 1 < n_stages ? split_at[(size_t) st] : -1,
                                         st == 0 ? nullptr : hand[(size_t) st - 1], st + 1 < n_stages ? hand[(size_t) st] : nullptr);
                 split_drive.end[st] = st + 1 < n_stages ? split_at[(size_t) st] : g.n_layers;

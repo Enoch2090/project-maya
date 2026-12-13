@@ -104,6 +104,8 @@ public:
     /// The next stage: `run` and `commit` continue into it (its pool calls get `next_user`); sampling settings
     /// and `final_R` are the last stage's.
     void set_next(Verifier* next, void* next_user) { next_ = next; next_user_ = next_user; }
+    /// Every expert of this stage is device-resident, so the window needs no host plan (see no_doorbell_).
+    void set_no_doorbell(bool v) { no_doorbell_ = v; }
     /// floats per token in a hand-off buffer
     static int64_t handoff_floats(const ModelGeometry& g) { return (int64_t) g.hc * g.n_embd + g.n_embd + g.hc; }
 
@@ -228,6 +230,11 @@ private:
     static void publish_plan(void* ctx);
     void set_plan_slot(int grp);
     bool split_ = false;   // opt-in (--spec-split): exact but slower, see the overlap study
+    // When every routed expert of this stage is in its VRAM cache, the device plan covers every group and nothing
+    // in the window waits for the host: `run` then launches the window's segments and waits once, and the layers
+    // skip the doorbell (a mapped publish plus a system fence each).  The caller sets this only after checking
+    // that the cache holds a slot for every (layer, expert) of the stage.
+    bool no_doorbell_ = false;
     int groups_[9] = {};
     float* h_ymiss_ = nullptr;   float* m_ymiss_ = nullptr;     // T * k * n_embd
 

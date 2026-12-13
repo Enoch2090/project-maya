@@ -814,8 +814,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                           (uint32_t) ((l - (int64_t) seg_first_layer_) * G + grp + 1), cs);   // from the window's first layer, as the host counts
         if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: post l=%lld resident_plan ok\n", (long long) l);
-        doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
-                         m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+        if (!no_doorbell_)   // (all resident: the device plan covers every group, nothing waits for the host)
+            doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
+                             m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
         if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: post l=%lld doorbell ok\n", (long long) l);
         stamp(l, 17, grp);
         {
@@ -1337,6 +1338,16 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    if (no_doorbell_) {   // nothing in the window waits on the host: launch the segments, wait once
+        while (seg_next < seg_n_[T]) {
+            le = cudaGraphLaunch(seg_exec_[T][seg_next], cs_);
+            if (le != cudaSuccess) { err = "verify: segment launch: " + std::string(cudaGetErrorString(le)); return false; }
+            ++seg_next;
+        }
+        const cudaError_t se0 = cudaStreamSynchronize(cs_);
+        if (se0 != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se0); return false; }
+        cur_layer_ = (int) (le_ - lb_);
+    } else
     for (int64_t k = 0; k < (le_ - lb_) * G; ++k) {
         const int64_t l = lb_ + k / G;
         const int grp = (int) (k % G);
