@@ -307,6 +307,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
+        state_save_ = b.take<float>(1u << 20);   // 4 MB: a GDN layer's state slice, for the timing probe
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
         staging_ = b.take<uint8_t>((uint64_t) kStagingBlobs * strata::kernels::cpu::expert_layout().max_blob);
@@ -651,7 +652,22 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 if (rs_snap_ != nullptr && l == 0 && grp == 0)   // (diagnostic) the GDN output norm's weights, by a graph copy
                     cudaMemcpyAsync(rs_snap_ + ((size_t) (g.n_layers + 6)) * kRsSnapFloats + 56, wnm->data, 16, cudaMemcpyDefault, cs);
-                gdn_mixer_fused(state, conv, qkv, (const float*) wc->data, xm, (const uint16_t*) wa->data,
+                // (probe) price the mixer: the state slice is saved aside and restored before each extra pass, so
+                // the output stays what one pass makes.  The buffer is carved with the window's others - a
+                // cudaMalloc cannot be captured.
+                static const int mix_reps = [] { const char* v = std::getenv("MAYA_MIX_REPS"); return v ? std::atoi(v) : 1; }();
+                if (mix_reps > 1 && state_save_ != nullptr) {
+                    const size_t sbytes = (size_t) gdn_floats * 4;
+                    (void) cudaMemcpyAsync(state_save_, state, sbytes, cudaMemcpyDeviceToDevice, cs);
+                    for (int rep = 0; rep < mix_reps; ++rep) {
+                        if (rep > 0) (void) cudaMemcpyAsync(state, state_save_, sbytes, cudaMemcpyDeviceToDevice, cs);
+                                        gdn_mixer_fused(state, conv, qkv, (const float*) wc->data, xm, (const uint16_t*) wa->data,
+                                (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data, z_,
+                                (const float*) wnm->data, hb, gate, beta, EPS, (int) C, y_, (int) HK, (int) HV, te, tb,
+                                tb, xq_ + (size_t) tb * (ZV / 32), (int) N, cs);
+                    }
+                } else
+                                gdn_mixer_fused(state, conv, qkv, (const float*) wc->data, xm, (const uint16_t*) wa->data,
                                 (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data, z_,
                                 (const float*) wnm->data, hb, gate, beta, EPS, (int) C, y_, (int) HK, (int) HV, te, tb,
                                 tb, xq_ + (size_t) tb * (ZV / 32), (int) N, cs);
