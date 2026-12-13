@@ -1168,3 +1168,33 @@ now; the gap is at least partly that non-additivity rather than an unmeasured pa
 So the table is a map of where the time was, not a budget that adds to today's total.  Re-running the ablation on the
 current build is the only way to get a budget, and that is cheap now: the switches are all in place (MAYA_EXP_REPS,
 MAYA_MIX_REPS, MAYA_KV_REPS, MAYA_PLAN_REPS and the one-shot edits described above).
+
+## A coherent budget at last, measured on one build (39.7 ms a token)
+
+All of these are the same build and the same run shape, so they can be added: two cards, 32K prompt, 128 tokens,
+repeat ablation with the switches now in the tree (MAYA_*_REPS).
+
+| component | ms a token | how measured |
+| --- | --- | --- |
+| **hyper-connection read** | **6.08** | 47.82 at three passes against 39.72 at one |
+| experts | 4.95 | 44.86 at two against 39.72 |
+| dense projections | 2.93 | 45.57 at three |
+| plan | 1.57 | 43.04 at three |
+| output head | 1.57 | 41.29 at two |
+| mixer (conv, alpha/beta, recurrence, norm, quantise) | 1.07 | 42.04 at three |
+| QSA (indexer, top-k, attention) | 1.03 | 41.77 at three |
+| router | 0.27 | 40.26 at three |
+| combine | 0.16 | 40.04 at three |
+| k/v append | 0.15 | 40.21 at three |
+| **sum** | **21.7** | |
+
+Two things this changes.  First, the hyper-connection read is now the largest single pass at 6.08 ms, and it was
+3.96 when it was measured on the old build - a quarter more, which is exactly why the old table did not add up.
+Second, the dense projections are 2.93, not the 6.67 they cost when the engine ran 49.5; the expert fix took time
+off them too, because the passes share the memory system.
+
+So 18 of the 39.7 ms is still unattributed.  The candidates left are the ones with no switch yet: the QSA path's
+norm and rope, its row copies and gate apply, gr_write, the embedding gather and the PLE block, the sampler, and the
+per-window work that the T ladder put at about 6 ms a token (the two prompt GEMMs, the drafter, the handoff, the
+graph launch).  The hyper-connection read is the first thing to look at with the bench method, since it is now the
+largest pass and it streams bf16 at 318 GB/s where the card does 748.
