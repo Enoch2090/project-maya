@@ -794,3 +794,31 @@ smaller quantisation tier.  Two facts close it:
 
 So on this machine the expert traffic cannot be reduced.  The two-card decode is what it is until either a hardware
 counter shows where the expert pass stalls, or a different model file arrives.
+
+## Correction: this card streams at 748 GB/s, not 316 - and the repo's own kernels reach 547-688
+
+`docs/MUSA_MP22_ROOFLINE.md` (already in the repo) has the measured hardware constants, and my micro-benchmark's
+316 GB/s "ceiling" was wrong - it was my own kernel, not the card.  The real numbers:
+
+| constant | value |
+| --- | --- |
+| GDDR6 sequential read | 748 GB/s (97% of the 768 spec) |
+| the repo's BF16 dequant stream | 687.9 GB/s (92% of it) |
+| the repo's EXP4-SoA gate/up | 547 GB/s (73%) |
+| INT throughput | 24 ops a cycle an SM; INT+FP mixed 39 (not 24+79) |
+
+So the expert pass at 108 GB/s is at 14% of what this card streams, and at a fifth of what kernels in this same
+repository already do on the same data.  The conclusion "five hypotheses falsified, nothing left" was built on
+that wrong ceiling and does not stand.
+
+The pattern the working kernels use (`deq_exp4_fast_kernel` in src/prefill/moe_mmq.cu) is: one warp a row, stage
+the row into shared memory with SIXTEEN-BYTE uint4 loads (110 of them for a 1760-byte Q5_K row), `__syncwarp`,
+and unpack from shared memory afterwards.  I wired exactly that into `native_gu_half_kernel` for the expert
+gate/up (bit-identical output stream, 49.65 against 49.5 ms_tok) and it changed nothing - so the global reads of
+the Q5_K dot were already coalesced (32 lanes x 5 bytes is a contiguous 160 bytes a instruction), and the gap is
+somewhere else: the number of rows a warp or block processes, the absence of double buffering, or the launch
+shape (one warp a row, eight rows a block).
+
+Next session: read `docs/MUSA_MP22_ROOFLINE.md` before touching a MUSA kernel - it has the constants, the two
+hardware rules (physical warp is 128 threads; shared-memory strides must not be multiples of 16 words), and a
+table of ideas that were measured and did not transfer from the community GEMM work.
