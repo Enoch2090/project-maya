@@ -630,3 +630,28 @@ What is left is either research-scale - a parallel-scan formulation of the GDN r
 enough to feed a cross-window pipeline - or a different model/hardware envelope: the expert working set for this
 two-card split (24 layers x 512 experts x 3.17 MB = 38.9 GB) does not fit the 36.2 GiB the card gives the cache,
 which is why the host plan cannot be removed, and the 105 GB Q5_K_M tier is the only one on the box.
+
+## The experts are the money, and they run at a sixth of this card's bandwidth
+
+A valid ablation (repeat, not skip: the pass is re-issued with the same inputs and the same output buffer, so the
+token stream is identical and the time difference is exactly one pass):
+
+| expert passes a layer | ms_tok |
+| --- | --- |
+| 1 | 49.82 |
+| 2 | 64.05 |
+| 4 | 91.97 |
+
+so one expert pass costs 14.1 ms a token - 28% of the 49.8 - for 1.52 GB a token (480 blobs of 3.17 MB), which is
+108 GB/s.  The same card streams uint4 reads at 686 GB/s (measured, see the bandwidth notes) and the same kernels
+in isolation reach 149 GB/s.  The expert dot reads its blob the slow way: one row of 2560 weights with four bytes
+a lane, the pattern that measured 127 GB/s at best.  At 686 GB/s the expert pass would be 2.2 ms, i.e. 20 -> 31
+tok/s.
+
+That is the lever, and it is a kernel change rather than an architecture: load the expert blob sixteen bytes a lane
+(thirty-two weights a lane, four blocks of Q5_K at a time) instead of four.  The same treatment on the dense
+weights (MAYA_MMVQ_WIDE) was neutral, which is why this was not tried here - but the dense path is a tenth of the
+traffic and the experts are a third of it.
+
+Also priced the same way: one pass of the GDN recurrence costs 0.4-0.8 ms a token (1-1.6%), so the parallel-scan
+rewrite was never worth it - recorded so nobody does it.
