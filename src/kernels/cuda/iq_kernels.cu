@@ -357,11 +357,21 @@ __device__ __forceinline__ float vec_dot_q5_K_q8_1(const void* __restrict__ vbq,
     float d8[QR5_K];
     const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
     const int* ql = (const int*) (bq5_K->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
-    const int* qh = (const int*) (bq5_K->qh + 4 * ((iqs / 2) % 4));
     vl[0] = ql[0];
     vl[1] = ql[4];
-    vh[0] = qh[0] >> bq8_offset;
-    vh[1] = qh[4] >> bq8_offset;
+    // The block's 32 bytes of `qh` are what every call in it shifts, and sixteen calls a block each read eight
+    // bytes of them: 128 bytes of traffic for 32.  Eight lanes of the block's sixteen hold its eight ints (one
+    // each, 32 bytes) and the rest shuffle, which is a pure load replacement - the values are the same ints at
+    // the same offsets, `iqs` decides which.
+    {
+        const int lane = (int) (threadIdx.x & 31);
+        const int base16 = lane & 16;                             // the two halves of a warp hold two blocks
+        const int own = (lane & 8) ? 0 : ((const int*) bq5_K->qh)[lane & 7];
+        const unsigned mask = __activemask();
+        const int o = (iqs / 2) % 4;
+        vh[0] = __shfl_sync(mask, own, base16 + o, 32) >> bq8_offset;
+        vh[1] = __shfl_sync(mask, own, base16 + o + 4, 32) >> bq8_offset;
+    }
     const uint16_t* scales = (const uint16_t*) bq5_K->scales;
     const int j = bq8_offset / 2;
     const int jm = j & 1;
