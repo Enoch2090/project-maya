@@ -210,6 +210,14 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (n_q <= 0) return;
     if (s.head_dim != HD || s.n_head != (int64_t) G * s.n_head_kv || cap <= 0 || !scratch || !ids || !steps ||
         !pools.page_table || n_q > 65535) {
+        // (diagnostic) MAYA_QSA_WHY: which precondition refused the batch - a silent return here leaves the
+        // caller's output untouched, which is what a zero attention looks like
+        if (std::getenv("MAYA_QSA_WHY") != nullptr)
+            std::fprintf(stderr, "qsa_decode_attn_batch refused: hd %lld (want %d), nh %lld kv %lld (want %d), cap %lld, "
+                                 "scratch %p, ids %p, steps %p, page_table %p, n_q %lld\n",
+                         (long long) s.head_dim, HD, (long long) s.n_head, (long long) s.n_head_kv, G * (int) s.n_head_kv,
+                         (long long) cap, (void*) scratch, (const void*) ids, (const void*) steps,
+                         (const void*) pools.page_table, (long long) n_q);
         std::fprintf(stderr, "qsa_decode_attn_batch: unsupported geometry or missing buffers\n");
         std::exit(1);
     }

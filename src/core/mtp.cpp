@@ -858,11 +858,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (!capture_round(T, err)) return false;
     const Clock::time_point t0 = Clock::now();
     const int64_t NH = g_->n_head;
+    // THE STEP RECORD IS THE ENGINE'S, NOT A HAND-WRITTEN GUESS.  These four ints are the cell, the cells the
+    // append and the attention read, and the page / offset the page table is indexed with; writing them by hand
+    // put the K/V in the wrong cell and the attention (which resolves its cells the engine's way) read zeroes -
+    // measured: attn exactly 0 for every window, --mtp-window 2048 and 128 bit-identical, draft acceptance 0.
+    const strata::kernels::QsaShapes step_shapes = shapes_of(*g_);
     auto put = [&](int row, int64_t cell) {
-        h_step_[row * 4 + 0] = (int32_t) cell;
-        h_step_[row * 4 + 1] = (int32_t) (cell + 1);
-        h_step_[row * 4 + 2] = (int32_t) ((cell + 1) / 4);
-        h_step_[row * 4 + 3] = (int32_t) (cell + 1);
+        strata::kernels::qsa_step_fill(h_step_ + (size_t) row * strata::kernels::kStepCount, cell, step_shapes);
         for (int64_t h = 0; h < NH; ++h) h_pos_[row * NH + h] = (int32_t) cell;
     };
     for (int t = 0; t < T; ++t) {
