@@ -1067,3 +1067,16 @@ token's time now lives.  The expert kernels are no longer the target they were.
 What to look at next with the bench: the dense projections' 350 GB/s against the card's 748 for the same rows.  It
 is the same question the expert pass answered - is one weight fragment being unpacked more than once - and the
 answer for the experts was yes, three times over.
+
+## The dense GEMV bench attempt, and why it was not kept
+
+I tried the same treatment for the multi-column dense GEMV (`research/mp22/dense_gemv_bench.mu`, not committed):
+loads-only came out at 534 GB/s but a hand-transcribed Q6_K unpack came out at 39 GB/s, which is my transcription
+being wrong, not the engine.  The engine's own kernel measures 350 GB/s in place (repeat ablation), and 350 is in
+line with the hyper-connection read's 318 - both ordinary for this engine.
+
+So the dense pass is not obviously broken the way the expert pass was, and a bench for it has to reuse the engine's
+own `Q6KTraits` load/apply rather than a copy: that is the first thing to do if it is taken up again.  The lesson
+from the expert pass stands and is cheap to repeat: the defect there was found by asking "is one weight fragment
+unpacked more than once", and the answer for the dense kernel is already visible in its code - one `F::load` per
+(row, k) with every column sharing it, so no.
