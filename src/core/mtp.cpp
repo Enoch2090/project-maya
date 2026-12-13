@@ -296,6 +296,12 @@ bool MtpDrafter::load(const std::string& rt_dir, const ModelGeometry& g, Session
         tok_ = b.take<int32_t>(T); step_ = b.take<int32_t>(R2 * 4); pos_ = b.take<int32_t>(R2 * NH); row_ = b.take<int32_t>(4);
         ident_ = b.take<int32_t>(T * (uint64_t) cap_);
         Rin_ = b.take<float>(T * HC * N); R_ = b.take<float>(T * HC * N);
+    if (std::getenv("MAYA_MTP_PROBE") != nullptr) {
+        void* hp = nullptr;
+        if (cudaHostAlloc(&hp, 32 * sizeof(float), cudaHostAllocMapped | cudaHostAllocPortable) == cudaSuccess &&
+            cudaHostGetDevicePointer(&probe_dev_, hp, 0) == cudaSuccess)
+            probe_ = (float*) hp;
+    }
         emb_ = b.take<float>(T * N); en_ = b.take<float>(T * N); e2_ = b.take<float>(T * N);
         hn_ = b.take<float>(T * HC * N); h2_ = b.take<float>(T * HC * N);
         mixed_ = b.take<float>(T * N); inj_ = b.take<float>(T * HC); inj2_ = b.take<float>(T * HC);
@@ -438,6 +444,7 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             native_mmvq(GGML_Q8_0, q8("fc_hidden.weight"), xq_, h2_ + (size_t) c0 * N, (int) N, (int) N, nc, cs);
         }
         add_streams_broadcast(h2_, e2_, R_, N, (int) HC, T, cs);
+        if (probe_dev_ != nullptr) (void) cudaMemcpyAsync(probe_, R_, 4 * sizeof(float), cudaMemcpyDeviceToHost, cs);
         // ---- the attention hyper-connection
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -474,6 +481,8 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
             else
                 kv_append_step(st_.k_pool, st_.v_pool, st_.page_table, step + t * 4, kcur_ + t * NKV * HD,
                                vcur_ + t * NKV * HD, s, cs, &st_.host);
+            if (probe_dev_ != nullptr && t == 0)
+                (void) cudaMemcpyAsync(probe_ + 16, kcur_, 2 * sizeof(float), cudaMemcpyDeviceToHost, cs);
         }
         if (!full) return true;
         native_mmvq(GGML_Q8_0, q8("self_attn.q_proj.weight"), xq_, qfull_, (int) N, (int) (NH * 2 * HD), T, cs);
@@ -485,16 +494,23 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                 return false;
             }
             norm_rope(qc, f32("self_attn.q_norm.weight"), (int) NH, (int) HD, pos + t * NH);
+            if (probe_dev_ != nullptr && t == 0)
+                (void) cudaMemcpyAsync(probe_ + 18, qc, 2 * sizeof(float), cudaMemcpyDeviceToHost, cs);
             if (st_.kv_q4) fwht256_inplace_cuda(qc, NH, cs);
         }
         const QsaAttnPools pools = qsa_attn_pools(st_);
         if (window_ > 0) window_ids(const_cast<int32_t*>(step), T, (int) window_, ident_, cap_, cs);
         qsa_decode_attn_batch(qcur_, pools, ident_, step, cap_, s, attn_scratch_, attn_, T, cs);
+        if (probe_dev_ != nullptr)
+            (void) cudaMemcpyAsync(probe_ + 20, attn_, 2 * sizeof(float), cudaMemcpyDeviceToHost, cs);
         if (st_.kv_q4) fwht256_inplace_cuda(attn_, (int64_t) T * NH, cs);
         for (int t = 0; t < T; ++t)
             native_qsa_gate_apply(attn_ + t * NH * HD, qfull_ + t * NH * 2 * HD, attn32_ + t * NH * HD, (int) NH, (int) HD, cs);
+        if (probe_dev_ != nullptr)
+            (void) cudaMemcpyAsync(probe_ + 22, attn32_, 2 * sizeof(float), cudaMemcpyDeviceToHost, cs);
         native_quantize_q8_1(attn32_, xq_, (int) (NH * HD), T, cs);
         native_mmvq(GGML_Q8_0, q8("self_attn.o_proj.weight"), xq_, bo_, (int) (NH * HD), (int) N, T, cs);
+        if (probe_dev_ != nullptr) (void) cudaMemcpyAsync(probe_ + 4, bo_, 4 * sizeof(float), cudaMemcpyDeviceToHost, cs);
         // ---- the MLP hyper-connection (the attention write folded in)
         {
             FusedGrArgs fa[kFusedGrMaxT];
@@ -544,6 +560,10 @@ bool MtpDrafter::record_forward(int T, int step_row0, cudaStream_t cs, std::stri
                     bf16("hyper_connection_mixer.input_mix_weight_down.weight"),
                     bf16("hyper_connection_mixer.input_mix_weight_up.weight"), nullptr, EPS, gs, ss.block.gr,
                     sample_ + t * N, dummy_inj_, cs);
+        if (probe_dev_ != nullptr) {
+            (void) cudaMemcpyAsync(probe_ + 8, sample_, 4 * sizeof(float), cudaMemcpyDeviceToHost, cs);
+            (void) cudaMemcpyAsync(probe_ + 12, y_, 4 * sizeof(float), cudaMemcpyDeviceToHost, cs);
+        }
         native_quantize_q8_1(sample_, xq_, (int) N, T, cs);
         const bool sub = dhead_ != nullptr;
         const int64_t nv = sub ? n_dvocab_ : n_vocab_;
@@ -856,6 +876,13 @@ bool MtpDrafter::draft(int T, const int32_t* tokens, int64_t p, int a, int32_t* 
     if (cudaGraphLaunch(round_exec_[T], cs_) != cudaSuccess || cudaStreamSynchronize(cs_) != cudaSuccess) {
         err = std::string("mtp draft: ") + cudaGetErrorString(cudaGetLastError());
         return false;
+    }
+    if (probe_ != nullptr) {
+        std::fprintf(stderr, "mtp probe: R %.4g %.4g | kcur %.4g %.4g | qcur %.4g %.4g | attn %.4g %.4g | "
+                             "gated %.4g %.4g | bo %.4g %.4g\n",
+                     probe_[0], probe_[1], probe_[16], probe_[17], probe_[18], probe_[19], probe_[20], probe_[21],
+                     probe_[22], probe_[23], probe_[4], probe_[5]);
+        std::fflush(stderr);
     }
     drafts[0] = ((volatile int32_t*) h_out_)[0];
     float pj = ((volatile float*) h_prob_)[0];

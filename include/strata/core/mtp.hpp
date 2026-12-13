@@ -155,6 +155,10 @@ private:
     // device
     int32_t *tok_ = nullptr, *step_ = nullptr, *pos_ = nullptr, *row_ = nullptr, *ident_ = nullptr;
     float *Rin_ = nullptr, *R_ = nullptr, *emb_ = nullptr, *en_ = nullptr, *e2_ = nullptr, *hn_ = nullptr, *h2_ = nullptr;
+    // (diagnostic) MAYA_MTP_PROBE: the drafter's own forward, sampled at four stages into pinned memory - the
+    // first look inside the draft layer, which predicts a plausible distribution that never matches.
+    float* probe_ = nullptr;      // host, pinned: 8 stages, 32 values
+    void* probe_dev_ = nullptr;   // its device alias
     float *mixed_ = nullptr, *inj_ = nullptr, *inj2_ = nullptr, *lo_ = nullptr, *rs_ = nullptr, *bo_ = nullptr;
     float* xn_ = nullptr;
     uint8_t* xq_ = nullptr;
