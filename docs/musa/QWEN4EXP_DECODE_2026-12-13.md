@@ -1080,3 +1080,19 @@ own `Q6KTraits` load/apply rather than a copy: that is the first thing to do if 
 from the expert pass stands and is cheap to repeat: the defect there was found by asking "is one weight fragment
 unpacked more than once", and the answer for the dense kernel is already visible in its code - one `F::load` per
 (row, k) with every column sharing it, so no.
+
+## The plan priced, and where the remaining time sits
+
+Repeat ablation on the device-side expert plan (the `resident_plan` launch, one a group a layer): ms_tok 43.04 at
+three passes against 39.69 at one, so **1.68 ms a token** - four percent, and not the thing to attack first.
+
+The budget at 39.7 ms a token now reads: dense projections 6.67, experts 5.2, hyper-connection read 3.96, QSA 1.93,
+the plan 1.68, output head 1.57, combine 1.20, router 0.87, recurrence 0.50, per-token appends 0.22 - about 24 ms
+attributed - and some 16 ms spread over the thirty-odd small kernels a layer runs (three or four norms, two or
+three quantises, gr_write, the mixer's conv and alpha/beta, the embedding gather, the sampler).
+
+That remainder is now the largest single line and it has no single owner.  Pricing it needs the same repeat
+ablation applied one kernel at a time, which is mechanical but slow, and it is the right first job for the next
+session - together with the two facts this session established: a pass is only worth optimising when it is out of
+line with its peers (the experts were 4x, everything else sits at 318-350 GB/s), and a kernel change is accepted
+only with a token-identical stream.
