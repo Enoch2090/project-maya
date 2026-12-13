@@ -749,11 +749,22 @@ int64_t Prefill::chunk() const { return impl_->T; }
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err) {
     Impl& m = *impl_;
-    static const bool off = [] { const char* v = std::getenv("MAYA_MTP_BATCH"); return v != nullptr && v[0] == '0'; }();
+    // OFF BY DEFAULT, and that is the finding, not a preference: this batched pass computes the draft layer's K/V
+    // from its own Q8_0/FP16 products, and measured on a 4095-token prompt it writes garbage - the drafter's pool
+    // comes out as one repeated fp16 pattern (0x7e00) and its attention then has no history at all, so its draft is
+    // never right and the acceptance is 0 of N for every window.  With this off the drafter falls back to its own
+    // MtpDrafter::prefill and the pool holds real K/V (k_pool ad4b 333d 2f3c c277), the attention output becomes
+    // non-zero (0.1421 1.11) and the whole attention path is alive.  MAYA_MTP_BATCH=1 opts back in.
+    static const bool off = [] { const char* v = std::getenv("MAYA_MTP_BATCH"); return v == nullptr || v[0] != '1'; }();
     core::QsaState& st = mtp.kv_state_rw();
     if (off || n <= 0 || m.g == nullptr || m.region == nullptr || st.kv_mode != 0 || st.kv_hybrid ||
-        mtp.device() != m.device)
+        mtp.device() != m.device) {
+        if (std::getenv("MAYA_MTP_WHY") != nullptr)
+            std::fprintf(stderr, "draft_kv decline: off %d n %lld g %d region %d kv_mode %d hybrid %d dev %d/%d\n",
+                         (int) off, (long long) n, (int) (m.g != nullptr), (int) (m.region != nullptr), (int) st.kv_mode,
+                         (int) st.kv_hybrid, mtp.device(), m.device);
         return false;
+    }
     const auto t0 = Clock::now();
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
@@ -776,7 +787,13 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
         return false;
     // the cells the drafter's window can still reach
     const int64_t r0 = std::max<int64_t>(0, mtp.first_needed() - cell0);
-    if (r0 >= n) return true;
+    if (std::getenv("MAYA_MTP_WHY") != nullptr)
+        std::fprintf(stderr, "draft_kv enter: n %lld cell0 %lld first_needed %lld r0 %lld\n", (long long) n,
+                     (long long) cell0, (long long) mtp.first_needed(), (long long) r0);
+    if (r0 >= n) {
+        if (std::getenv("MAYA_MTP_WHY") != nullptr) std::fprintf(stderr, "draft_kv: nothing to do, returning true\n");
+        return true;
+    }
     // per row: emb/e2 (N), en16 (N half), hn/h2/Rm/gated (HCN), hn16/xn16 (HCN half), lo (LR) + lo16, grs, mixed (N) +
     // mixed_h, K and V (KV each), the token id
     // E-9: the drafter's Q8_0 matrices through Q8_1 x Q8_0 MMQ - its own pass's integer dot products (mmvq), so
@@ -786,6 +803,9 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
     const int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);
+    if (std::getenv("MAYA_MTP_WHY") != nullptr)
+        std::fprintf(stderr, "draft_kv: B %lld (region %zu bytes, per row %llu)\n", (long long) B, (size_t) m.region_bytes,
+                     (unsigned long long) per_row);
     if (B < 64) return false;
     uint8_t* q = m.region;
     auto carve = [&](size_t bytes) { void* p = q; q += (bytes + 255) & ~(size_t) 255; return p; };
@@ -886,6 +906,13 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     if (cudaStreamSynchronize(m.cs) != cudaSuccess) {
         err = std::string("prefill: the draft layer's K/V: ") + cudaGetErrorString(cudaGetLastError());
         return false;
+    }
+    if (std::getenv("MAYA_MTP_WHY") != nullptr) {   // (diagnostic) did the append land in the pool the attention reads?
+        uint16_t k0[4] = {0, 0, 0, 0};
+        if (st.k_pool != nullptr && cudaMemcpy(k0, st.k_pool, sizeof k0, cudaMemcpyDeviceToHost) == cudaSuccess)
+            std::fprintf(stderr, "draft_kv wrote: k_pool[0..3] %04x %04x %04x %04x (pool %p, kv_int8 %d)\n", k0[0], k0[1],
+                         k0[2], k0[3], (void*) st.k_pool, (int) st.kv_int8);
+        std::fflush(stderr);
     }
     mtp.ms_prefill += ms_since(t0);
     return true;

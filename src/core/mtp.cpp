@@ -740,6 +740,9 @@ static void mtp_step(const char* what) {
 }
 
 bool MtpDrafter::prefill(const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0, std::string& err) {
+    if (std::getenv("MAYA_MTP_WHY") != nullptr)
+        std::fprintf(stderr, "mtp.prefill enter: n %lld cell0 %lld first_needed %lld window %lld\n", (long long) n,
+                     (long long) cell0, (long long) first_needed(), (long long) window_);
     cuda_error_probe("MtpDrafter::prefill entry");
     {
         int cur = -1;
