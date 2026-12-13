@@ -1342,3 +1342,21 @@ more positions per weight read, and with the speculation already at the model's 
 sequence in flight - a multi-stream decode - not another kernel.  That is worth saying plainly because it changes
 what the next session should build: concurrent sequences amortise the same weights across their windows, which is
 the only remaining factor of two this arithmetic leaves.
+
+## Two more things closed, and the prefill number
+
+- **The MMQ prefill path is not the answer on this port.**  `MAYA_PREFILL_MMQ=1` gives 163.5 tok/s against 1104 for
+  the path the engine runs (`MAYA_PREFILL_MMQ=0`) - 6.7 times slower.  The flag has been off in every run of this
+  log for that reason; now there is a number behind it.
+- **The window's fixed cost is visible in a short run.**  `GEN 8` measures ms_tok 128.7 against 39.7 for `GEN 128`,
+  i.e. the first window carries about 128 ms and the rest amortise it - the same quantity the T ladder fitted at
+  X = 49 ms a window, and the same one that makes up most of the 22 unattributed milliseconds a token.
+
+**Prefill is at about 15% of this card's tensor throughput.**  32K tokens in 29.5 s is 4.9 TFLOP/s over the whole
+machine (24 layers a card, ~94 MFLOP a token a layer in the dense projections), against roughly 32 TFLOP/s of BF16
+peak.  So the 1650 tok/s target is not a tuning problem: the prefill GEMM needs the same treatment the decode
+kernels got, and the repo already has the shape of it in `research/mp22/fused_exp4_gemm.mu` (a fused EXP4 dequant
+GEMM at 33 TFLOPS, which is the expert half of a prefill step).  That is a separate campaign from tonight's and it
+is where the remaining prefill gap lives.
+
+Tonight's two decode fixes stand: 20.0 -> 25.6 tok/s, perplexity unmoved, token stream identical.
