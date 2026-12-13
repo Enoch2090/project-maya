@@ -740,6 +740,39 @@ __global__ void __launch_bounds__(256) native_gu_q5k_entries_kernel(
 
 
 
+// The down projection has the same defect in the other direction: the group's entries share the IQ4_NL row they
+// multiply, and the engine calls the whole dot per entry.  This kernel walks each row's blocks once and applies
+// them to every entry of the group.  The activation of an entry is its own quantised swiglu row, so only the
+// weight side is shared; each entry's accumulation order is row_dot's.
+__global__ void __launch_bounds__(256) native_down_entries_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
+    const block_q8_1* __restrict__ hq, NativeExpertLayout L, float* __restrict__ out) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= L.n_embd) return;
+    const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r * L.d_row;
+    const int nb = (int) (L.n_ff / QK_K), hb = (int) (L.n_ff / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    constexpr int kMaxEnt = 8;
+    float acc[kMaxEnt];
+#pragma unroll
+    for (int i = 0; i < kMaxEnt; ++i) acc[i] = 0.0f;
+    for (int k = lane; k < nb * Fmt<20>::ipb; k += 32) {
+        const int kbx = k / Fmt<20>::ipb, iqs = Fmt<20>::step * (k % Fmt<20>::ipb);
+        for (int e = e0; e < e1; ++e)
+            acc[e - e0] += vec_dot_iq4_nl_q8_1(wr, hq + (size_t) e * hb, kbx, iqs);
+    }
+    for (int i = 0; i < e1 - e0; ++i) {
+        float sv = acc[i];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+        if (lane == 0) out[(size_t) ent_dst[e0 + i] * L.n_embd + r] = sv;
+    }
+}
+
 template<bool UP>
 bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
@@ -1368,6 +1401,9 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) cap_groups);
     // this model's gate and up are both Q5_K: one unpacked fragment serves the group's entries (see the kernel)
     if (L.gu_type == 13 && (L.u_type < 0 || L.u_type == L.gu_type)) {
+        // (the down side of the same layer is launched below through the type switch; its shared-fragment kernel
+        // is dispatched there)
+
         native_gu_q5k_entries_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         return true;
     }
@@ -1409,11 +1445,16 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     switch (L.d_type) {
         case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 18: native_down_kernel<18><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
-        case 20: if (iq4nl_smem()) {
-                     const dim3 gq((unsigned) ((L.n_embd + 3) / 4), (unsigned) cap_groups);
-                     native_down_iq4nl_kernel<4><<<gq, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                 } else native_down_kernel<20><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
-                 break;
+        case 20: {
+                     // (probe) the shared-fragment down kernel against the two paths that were here
+                     static const bool dn_share = [] { const char* v = std::getenv("MAYA_DN_SHARE"); return v == nullptr || v[0] != '0'; }();
+                     if (dn_share) {
+                         native_down_entries_kernel<<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                     } else if (iq4nl_smem()) {
+                         const dim3 gq((unsigned) ((L.n_embd + 3) / 4), (unsigned) cap_groups);
+                         native_down_iq4nl_kernel<4><<<gq, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                     } else native_down_kernel<20><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                 } break;
         case 23: native_down_kernel<23><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 42: native_down_kernel<42><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
         case 10: native_down_kernel<10><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
