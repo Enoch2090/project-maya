@@ -645,19 +645,16 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
                 stamp(l, 2, grp);
                 stamp(l, 3, grp);
-                gdn_conv_ab_multi(conv, qkv, (const float*) wc->data, hb, (int) C, (int) (2 * HK), xm,
-                                  (const uint16_t*) wa->data, (const uint16_t*) wb->data, (const float*) wdt->data,
-                                  (const float*) wsa->data, gate + (size_t) tb * HV, beta + (size_t) tb * HV, (int) N,
-                                  (int) HV, n, EPS, cs, tb);
-                stamp(l, 4, grp);
                 native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
                 stamp(l, 5, grp);
                 if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: pre l=%lld C (mixer enter)\n", (long long) l);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
                 if (rs_snap_ != nullptr && l == 0 && grp == 0)   // (diagnostic) the GDN output norm's weights, by a graph copy
                     cudaMemcpyAsync(rs_snap_ + ((size_t) (g.n_layers + 6)) * kRsSnapFloats + 56, wnm->data, 16, cudaMemcpyDefault, cs);
-                gdn_step_norm_multi(state, hb, (int) C, gate, beta, z_, (const float*) wnm->data, EPS, y_, (int) HK,
-                                    (int) HV, te, nullptr, cs, tb, xq_ + (size_t) tb * (ZV / 32));
+                gdn_mixer_fused(state, conv, qkv, (const float*) wc->data, xm, (const uint16_t*) wa->data,
+                                (const uint16_t*) wb->data, (const float*) wdt->data, (const float*) wsa->data, z_,
+                                (const float*) wnm->data, hb, gate, beta, EPS, (int) C, y_, (int) HK, (int) HV, te, tb,
+                                tb, xq_ + (size_t) tb * (ZV / 32), (int) N, cs);
                 stamp(l, 6, grp);
                 native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
             } else {

@@ -496,34 +496,36 @@ void gdn_conv_commit(float* history, const float* qkv, int channels, const int32
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// THE GDN MIXER IN ONE LAUNCH: conv (this head's q, k and v channel groups), the alpha/beta projections, the
-// recurrence, the output norm and the out-projection's q8_1.  Three kernels became one, and - this is the point
-// - the arithmetic and its summation order are unchanged: the conv keeps the original per-group four-warp
-// reduction (part[0]+part[1]+part[2]+part[3]), alpha/beta keep one warp a row accumulating every 32nd element,
-// and the recurrence body is the original kernel's, thread for thread.  A re-layout would have been easier and
-// would have changed the bits; the check this has to pass is a token-identical decode stream.
+// THE GDN MIXER IN ONE LAUNCH: conv, the alpha/beta projections, the recurrence, the output norm and the
+// out-projection's q8_1.  The token indexing is the three kernels' exactly: the conv and alpha/beta cover this
+// group's rows [t_begin, T_end) and write them through to the global history/gate/beta buffers, and the
+// recurrence runs from the untouched state over the GLOBAL tokens [0, T_end) - reading the earlier groups' rows
+// from those global buffers - emitting outputs only from t_out_begin.  Summation orders are unchanged on purpose
+// (the conv's four-warp part[0..3] group reduction, alpha/beta as one warp a row stepping 32) because the check
+// this has to pass is a token-identical decode stream.
 template <int RGv>
 __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
     float* __restrict__ state, const float* __restrict__ history, const float* __restrict__ qkv,
     const float* __restrict__ conv_w, const float* __restrict__ x, const uint16_t* __restrict__ wa,
     const uint16_t* __restrict__ wb, const float* __restrict__ dt, const float* __restrict__ ssm_a,
-    const float* __restrict__ z, const float* __restrict__ gamma, float eps, int C, float* __restrict__ y,
-    int h_k, int h_v, int T, int t_begin, int t_out_begin, char* __restrict__ xq, int n_embed) {
-    __shared__ float hbs[3][kVerifyMaxT][S];      // this block's q, k and v channel groups, per token
+    const float* __restrict__ z, const float* __restrict__ gamma, float* __restrict__ hbuf, float* __restrict__ gate,
+    float* __restrict__ beta, float eps, int C, float* __restrict__ y, int h_k, int h_v, int T_end, int t_begin,
+    int t_out_begin, char* __restrict__ xq, int n_embed) {
+    __shared__ float hbs[3][kVerifyMaxT][S];
+    __shared__ float sgate[kVerifyMaxT], sbeta[kVerifyMaxT];
     __shared__ float part[4];
     __shared__ float sk[S], sq[S];
     __shared__ float red[RGv][S];
     __shared__ float wsum[S * RGv / 32];
-    __shared__ float sgate[kVerifyMaxT], sbeta[kVerifyMaxT];
     const int head = blockIdx.x, col = threadIdx.x, rg = threadIdx.y;
     const int tid = rg * S + col, lane = tid & 31, warp = tid >> 5;
     const int qh = head % h_k;
     const int qk = S * h_k;
-    // ---- the conv for the three channel groups this head's recurrence reads (q head qh, k head qh, v head head)
+    const int T = T_end - t_begin;
     for (int which = 0; which < 3; ++which) {
         const int c = which == 0 ? qh * S + col : (which == 1 ? qk + qh * S + col : 2 * qk + head * S + col);
-        for (int t = 0; t < T; ++t) {
-            const int gt = t_begin + t;
+        for (int i = 0; i < T; ++i) {
+            const int gt = t_begin + i;
             float yv = 0.0f, partial = 0.0f;
             if (tid < S) {
                 float win[3];
@@ -544,12 +546,12 @@ __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
             __syncthreads();
             if (tid < S) {
                 if (which < 2) yv *= rsqrtf(part[0] + part[1] + part[2] + part[3] + eps);
-                hbs[which][t][col] = yv;
+                hbs[which][i][col] = yv;
+                hbuf[(size_t) gt * C + c] = yv;
             }
             __syncthreads();
         }
     }
-    // ---- alpha and beta for this head: ONE WARP A ROW, every 32nd element, the original order
     if (warp < 2) {
         const bool is_beta = warp == 1;
         const uint4* w4 = reinterpret_cast<const uint4*>((is_beta ? wb : wa) + (size_t) head * n_embed);
@@ -561,7 +563,7 @@ __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
 #pragma unroll
             for (int t = 0; t < kVerifyMaxT; ++t) {
                 if (t >= T) break;
-                const float* xt = x + (size_t) t * n_embed;
+                const float* xt = x + (size_t) (t_begin + t) * n_embed;
                 const float4 xa = *reinterpret_cast<const float4*>(xt + j * 8);
                 const float4 xb = *reinterpret_cast<const float4*>(xt + j * 8 + 4);
                 float a = acc[t];
@@ -578,30 +580,34 @@ __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
             float a = acc[t];
             for (int o = 16; o > 0; o >>= 1) a += __shfl_xor_sync(0xffffffffu, a, o);
             if (lane != 0) continue;
-            if (is_beta) sbeta[t] = 1.0f / (1.0f + __expf(-a));
-            else {
+            if (is_beta) {
+                sbeta[t] = 1.0f / (1.0f + __expf(-a));
+                beta[(size_t) (t_begin + t) * h_v + head] = sbeta[t];
+            } else {
                 const float v = a + dt[head];
                 const float sp = v > 20.0f ? v : log1pf(__expf(v));
                 sgate[t] = sp * ssm_a[head];
+                gate[(size_t) (t_begin + t) * h_v + head] = sgate[t];
             }
         }
     }
     __syncthreads();
-    // ---- the recurrence and the output norm: the original body, thread for thread
     const int value_dim = S * h_v;
-    const int n = T;
     constexpr int RPGv = S / RGv;
     float s[RPGv];
     float* base = state + ((size_t) (rg * RPGv) * h_v + head) * S + col;
     const size_t row_stride = (size_t) h_v * S;
 #pragma unroll
     for (int r = 0; r < RPGv; ++r) s[r] = base[r * row_stride];
-    for (int t = 0; t < n; ++t) {
-        const int gt = t_begin + t;
+    for (int t = 0; t < T_end; ++t) {
         __syncthreads();
-        if (tid < S) { sk[tid] = hbs[1][t][tid]; sq[tid] = hbs[0][t][tid]; }
+        if (tid < S) {
+            if (t >= t_begin) { sk[tid] = hbs[1][t - t_begin][tid]; sq[tid] = hbs[0][t - t_begin][tid]; }
+            else { sk[tid] = hbuf[(size_t) t * C + qk + qh * S + tid]; sq[tid] = hbuf[(size_t) t * C + qh * S + tid]; }
+        }
         __syncthreads();
-        const float g = __expf(sgate[t]);
+        const float g = __expf(t >= t_begin ? sgate[t - t_begin] : gate[(size_t) t * h_v + head]);
+        const float bt = t >= t_begin ? sbeta[t - t_begin] : beta[(size_t) t * h_v + head];
         float kv = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPGv; ++r) kv = fmaf(s[r], sk[rg * RPGv + r], kv);
@@ -609,7 +615,8 @@ __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
         __syncthreads();
         float kv_col = 0;
         for (int q = 0; q < RGv; ++q) kv_col += red[q][col];
-        const float delta = (hbs[2][t][col] - g * kv_col) * sbeta[t];
+        const float vv = t >= t_begin ? hbs[2][t - t_begin][col] : hbuf[(size_t) t * C + 2 * qk + head * S + col];
+        const float delta = (vv - g * kv_col) * bt;
         float o = 0.0f;
 #pragma unroll
         for (int r = 0; r < RPGv; ++r) {
@@ -633,9 +640,9 @@ __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
             float ss = 0;
             for (int q = 0; q < S * RGv / 32; ++q) ss += wsum[q];
             const float scale = rsqrtf(ss / (float) S + eps);
-            const float zz = z[(size_t) gt * value_dim + head * S + col];
+            const float zz = z[(size_t) t * value_dim + head * S + col];
             const float yv = oc * scale * gamma[col] * (1.0f / (1.0f + __expf(-zz)));
-            const long long yidx = (long long) gt * value_dim + head * S + col;
+            const long long yidx = (long long) t * value_dim + head * S + col;
             y[yidx] = yv;
             if (xq != nullptr) {
                 float amax = fabsf(yv), sum = yv;
@@ -658,13 +665,12 @@ __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
 
 void gdn_mixer_fused(float* state, const float* history, const float* qkv, const float* conv_w, const float* x,
                      const uint16_t* wa, const uint16_t* wb, const float* dt, const float* ssm_a, const float* z,
-                     const float* gamma, float eps, int C, float* y, int h_k, int h_v, int T, int t_begin,
-                     int t_out_begin, char* xq, int n_embed, void* stream) {
-    if (T < 1 || T > kVerifyMaxT) return;
-    const int RG = 4;
-    gdn_mixer_fused_kernel<4><<<(unsigned) h_v, dim3(S, RG), 0, static_cast<cudaStream_t>(stream)>>>(
-        state, history, qkv, conv_w, x, wa, wb, dt, ssm_a, z, gamma, eps, C, y, h_k, h_v, T, t_begin, t_out_begin, xq,
-        n_embed);
+                     const float* gamma, float* hbuf, float* gate, float* beta, float eps, int C, float* y, int h_k,
+                     int h_v, int T_end, int t_begin, int t_out_begin, void* xq, int n_embed, void* stream) {
+    if (T_end < 1 || T_end > kVerifyMaxT) return;
+    gdn_mixer_fused_kernel<4><<<(unsigned) h_v, dim3(S, 4), 0, static_cast<cudaStream_t>(stream)>>>(
+        state, history, qkv, conv_w, x, wa, wb, dt, ssm_a, z, gamma, hbuf, gate, beta, eps, C, y, h_k, h_v, T_end,
+        t_begin, t_out_begin, static_cast<char*>(xq), n_embed);
 }
 
 void gdn_conv_ab_multi(const float* history, const float* qkv, const float* conv_w, float* h, int channels,
