@@ -1000,28 +1000,47 @@ struct Q3KTraits {
 struct Q6KTraits {
     using Block = Q6KBlock;
     static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
+    // The multi-column kernel can hand one loaded activation slice to several ROWS: the weights differ per row
+    // but the activations do not, and re-reading them per row is what took it to 33 GB/s at seven columns.
+    static constexpr bool share_act = true;
     __device__ static int kqs(int tid) { return tid % 32; }
-    struct W { int vl, vh; float d; const int8_t* scales; int bq8_offset; };
+    __device__ static int bq8off(int iqs) { return 4 * (iqs / 16) + (iqs % 16) / 8; }
+    struct W { int vi[2]; float d; const int8_t* scales; int bq8_offset; };
+    struct A { int u[2]; float d8[2]; };
+    __device__ static A loadact(const Q81Block* __restrict__ x, int bq8_offset, int iqs) {
+        A a;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            a.u[i] = reinterpret_cast<const int*>(x[bq8_offset + 2 * i].qs)[iqs % 8];
+            a.d8[i] = __low2float(x[bq8_offset + 2 * i].ds);
+        }
+        return a;
+    }
+    __device__ static float applya(const W& r, const A& a) {
+        float s = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) s += a.d8[i] * (__dp4a(r.vi[i], a.u[i], 0) * r.scales[4 * i]);
+        return r.d * s;
+    }
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
         r.bq8_offset = 4 * (iqs / 16) + (iqs % 16) / 8;
         const int scale_offset = 8 * (iqs / 16) + (iqs % 16) / 4;
         const int vh_shift = 2 * ((iqs % 16) / 8);
-        r.vl = load_int_b2(w->ql, iqs);
-        r.vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+        const int vl = load_int_b2(w->ql, iqs);
+        const int vh = load_int_b2(w->qh, 8 * (iqs / 16) + iqs % 8) >> vh_shift;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+            const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+            r.vi[i] = __vsubss4(vil | vih, 0x20202020);
+        }
         r.scales = w->scales + scale_offset;
         r.d = w->d;
         return r;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
-        int u[2];
-        float d8[2];
-#pragma unroll
-        for (int i = 0; i < 2; ++i) {
-            u[i] = reinterpret_cast<const int*>(x[r.bq8_offset + 2 * i].qs)[iqs % 8];
-            d8[i] = __low2float(x[r.bq8_offset + 2 * i].ds);
-        }
-        return q6_q8_dot_impl(r.vl, r.vh, u, r.scales, r.d, d8);
+        return applya(r, loadact(x, r.bq8_offset, iqs));
     }
 };
 struct IQ4XSTraits {
@@ -1147,6 +1166,47 @@ __global__ void native_mmvq_multi_row_kernel(const typename F::Block* __restrict
     }
 }
 
+// Several ROWS a warp, one activation slice loaded for all of them: the weight blocks differ per row, the
+// activation does not.  This is the multi-column twin of native_mmvq_row_kernel for the formats whose traits
+// split the activation load out (share_act).
+template<typename F, int NCOLS, int ROWS>
+__launch_bounds__(WARPS * WARP, 1)
+__global__ void native_mmvq_multi_rows_kernel(const typename F::Block* __restrict__ w, const Q81Block* __restrict__ x,
+                                              float* __restrict__ y, int n_in, int n_out) {
+    const int lane = threadIdx.x & 31, warp = int(threadIdx.x) >> 5;
+    const int row0 = (int(blockIdx.x) * WARPS + warp) * ROWS;
+    const int blocks_per_row = n_in / F::DIV;
+    const int x_stride = n_in / Q8K;
+    float s[ROWS][NCOLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) s[r][j] = 0.0f;
+    for (int k = lane; k < blocks_per_row * F::T; k += WARP) {
+        const int kbx = k / F::T;
+        const int kqs = F::kqs(k % F::T);
+        const int bq8 = F::bq8off(kqs);
+        typename F::A a[NCOLS];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) a[j] = F::loadact(x + (std::size_t) j * x_stride + (std::size_t) kbx * F::KBY, bq8, kqs);
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = row0 + r;
+            if (row >= n_out) continue;
+            const typename F::W wv = F::load(w + (std::size_t) row * blocks_per_row + kbx, kqs);
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) s[r][j] += F::applya(wv, a[j]);
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            s[r][j] = warp_sum(s[r][j]);
+            if (lane == 0 && row0 + r < n_out) y[(std::size_t) j * n_out + row0 + r] = s[r][j];
+        }
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1163,8 +1223,14 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         return v == nullptr || std::atoi(v) != 0;
     }();
     if (row_shape && n_in / F::DIV >= F::BPI) {
-        const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_mmvq_multi_row_kernel<F, NCOLS><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+        if constexpr (requires { F::share_act; }) {
+            constexpr int R = 4;   // rows a warp (4 warps a block, so 16 rows a block)
+            const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R - 1) / (WARPS * R));
+            native_mmvq_multi_rows_kernel<F, NCOLS, R><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+        } else {
+            const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+            native_mmvq_multi_row_kernel<F, NCOLS><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+        }
     } else if (n_in / F::DIV < F::BPI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_mmvq_multi_kernel<F, NCOLS, WARPS, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
