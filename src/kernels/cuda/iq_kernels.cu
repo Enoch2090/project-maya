@@ -654,6 +654,92 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
     }
 }
 
+// THE GROUP'S ENTRIES SHARE ONE WEIGHT FRAGMENT.  `native_gu_kernel` calls the whole dot per entry, so a group of
+// e entries re-reads and re-unpacks the same 1760-byte row e times; here the fragment is unpacked once per
+// (block, iqs) and then one accumulation per entry runs on it.  Each entry's accumulation is the same k sequence,
+// lane-strided the same way, so its value is what row_dot<TG> produced - the change is scheduling, and
+// research/mp22/expert_gemv_real_dot_bench.mu measures it at 1.35x an entry.
+__global__ void __launch_bounds__(256) native_gu_q5k_entries_kernel(
+    const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
+    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
+    const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+    const int g = blockIdx.y;
+    if (g >= *n_groups) return;
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int row = blockIdx.x * GU_ROWS + warp;
+    if (row >= 2 * L.n_ff) return;
+    const bool is_up = row >= L.n_ff;
+    const int r = is_up ? row - (int) L.n_ff : row;
+    const block_q5_K* wr = (const block_q5_K*) ((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) +
+                                                (size_t) r * L.gu_row);
+    const int nb = (int) (L.n_embd / QK_K), xb = (int) (L.n_embd / 32);
+    const int e0 = grp_start[g], e1 = grp_start[g + 1];
+    const int nent = e1 - e0;
+    constexpr int kMaxEnt = 8;   // a group holds at most max_t * k entries
+    float acc[kMaxEnt];
+#pragma unroll
+    for (int i = 0; i < kMaxEnt; ++i) acc[i] = 0.0f;
+    for (int k = lane; k < nb * 16; k += 32) {
+        const int kbx = k / 16, iqs = k % 16;
+        const block_q5_K* b = wr + kbx;
+        int vl[2], vh[2];
+        const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
+        const int* ql = (const int*) (b->qs + 16 * bq8_offset + 4 * ((iqs / 2) % 4));
+        vl[0] = ql[0];
+        vl[1] = ql[4];
+        {
+            const int base16 = lane & 16;
+            const int own = (lane & 8) ? 0 : ((const int*) b->qh)[lane & 7];
+            const unsigned mask = __activemask();
+            const int o = (iqs / 2) % 4;
+            vh[0] = __shfl_sync(mask, own, base16 + o, 32) >> bq8_offset;
+            vh[1] = __shfl_sync(mask, own, base16 + o + 4, 32) >> bq8_offset;
+        }
+        const uint16_t* scales = (const uint16_t*) b->scales;
+        const int j = bq8_offset / 2, jm = j & 1;
+        const uint32_t s0 = scales[jm + 0], s2v = scales[jm + 2], s4 = scales[jm + 4];
+        const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+        uint16_t aux[2];
+        aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
+        aux[1] = (uint16_t) (((s2v & 0x3f3f) & ~hi) | (((s4 >> 4) & 0x0f0f) | ((s2v & 0xc0c0) >> 2)) & hi);
+        const uint8_t* sc = (const uint8_t*) aux;
+        const uint8_t* mm = sc + 2;
+        const float2 dm5f = __half22float2(b->dm);
+        for (int e = e0; e < e1; ++e) {
+            const block_q8_1* x = xq + (size_t) ent_tok[e] * xb;
+            int u[2 * QR5_K];
+            float d8[QR5_K];
+#pragma unroll
+            for (int q = 0; q < QR5_K; ++q) {
+                const block_q8_1* bq8i = x + kbx * (QK_K / 32) + bq8_offset + q;
+                d8[q] = __low2float(bq8i->ds);
+                const int* q8 = (const int*) bq8i->qs + ((iqs / 2) % 4);
+                u[2 * q + 0] = q8[0];
+                u[2 * q + 1] = q8[4];
+            }
+            float sumf_d = 0.0f, sumf_m = 0.0f;
+#pragma unroll
+            for (int q = 0; q < QR5_K; ++q) {
+                const int vl0i = (vl[0] >> (4 * q)) & 0x0F0F0F0F, vl1i = (vl[1] >> (4 * q)) & 0x0F0F0F0F;
+                const int vh0i = ((vh[0] >> q) << 4) & 0x10101010, vh1i = ((vh[1] >> q) << 4) & 0x10101010;
+                const int dot1 = ggml_cuda_dp4a(vl0i | vh0i, u[2 * q + 0], ggml_cuda_dp4a(vl1i | vh1i, u[2 * q + 1], 0));
+                const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * q + 0], ggml_cuda_dp4a(0x01010101, u[2 * q + 1], 0));
+                sumf_d += d8[q] * (dot1 * sc[q]);
+                sumf_m += d8[q] * (dot2 * mm[q]);
+            }
+            acc[e - e0] += dm5f.x * sumf_d - dm5f.y * sumf_m;
+        }
+    }
+    for (int i = 0; i < nent; ++i) {
+        float sv = acc[i];
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) sv += __shfl_xor_sync(0xffffffffu, sv, o);
+        if (lane == 0) (is_up ? up : gate)[(size_t) (e0 + i) * L.n_ff + r] = sv;
+    }
+}
+
+
+
 template<bool UP>
 bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long* grp_ptr, const int32_t* grp_start,
                     const int32_t* n_groups, const int32_t* ent_tok, const block_q8_1* X, const NativeExpertLayout& L,
@@ -1280,6 +1366,11 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     block_q8_1* hq = (block_q8_1*) ((uint8_t*) scratch + 3 * fa);
     const auto* X = (const block_q8_1*) x_q8_1;
     const dim3 ggu((unsigned) ((2 * L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) cap_groups);
+    // this model's gate and up are both Q5_K: one unpacked fragment serves the group's entries (see the kernel)
+    if (L.gu_type == 13 && (L.u_type < 0 || L.u_type == L.gu_type)) {
+        native_gu_q5k_entries_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        return true;
+    }
     if (L.u_type >= 0 && L.u_type != L.gu_type) {
         // a mixed layer: the gate rows by their type, the up rows by theirs (two launches, the same products)
         const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) cap_groups);
