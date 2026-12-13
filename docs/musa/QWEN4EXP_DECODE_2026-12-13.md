@@ -1096,3 +1096,30 @@ ablation applied one kernel at a time, which is mechanical but slow, and it is t
 session - together with the two facts this session established: a pass is only worth optimising when it is out of
 line with its peers (the experts were 4x, everything else sits at 318-350 GB/s), and a kernel change is accepted
 only with a token-identical stream.
+
+## The next hour, mechanically
+
+The 16 unattributed milliseconds a token are spread over the thirty-odd small kernels a layer runs.  The way to
+price each one is already in this log and takes one build and two runs: wrap the call in
+
+    static const int reps = [] { const char* v = std::getenv("MAYA_X_REPS"); return v ? std::atoi(v) : 1; }();
+    for (int rep = 0; rep < (reps > 0 ? reps : 1); ++rep)
+        <the call>;
+
+which re-issues it with the same inputs and the same output buffer - so the token stream stays identical, checked
+against /tmp/det1.out on the box - and then
+
+    MAYA_X_REPS=1 ./build-musa/maya ... ; MAYA_X_REPS=3 ./build-musa/maya ...
+
+to read the pass cost off the difference between the two ms_tok values (divided by the extra passes).
+
+In the order worth doing, with what is already known: the three or four norms a layer (the hyper-connection read
+already accounts for two of them at 3.96 ms a token), the two or three quantises, `gr_write`, the mixer's conv and
+alpha/beta (now inside `gdn_mixer_fused`, so price that kernel whole), the embedding gather, and the sampler.  The
+ones that come out large are the ones to look at for the same defect the experts had - one fragment unpacked or one
+buffer read more than once - and the bench in research/mp22/ is where to try the fix before the engine.
+
+Two places not to spend time: the dense projections (350 GB/s, ordinary, and its kernel already shares one weight
+fragment across eight columns) and anything about how bytes are moved.  Six variants of that were measured neutral
+in this session, and the expert pass only responded when the repeated work was removed, not when the loads were
+widened.
