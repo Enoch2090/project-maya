@@ -152,6 +152,10 @@ struct Stager {
     std::condition_variable cv;
     std::vector<std::thread> threads;
     int device = 0;
+    // MAYA_PREFILL_TIMING diagnostics: where the host copies of unpinned experts spend their time (microseconds,
+    // summed over the stager threads): waiting for the DMA of the buffer's previous job, the DMA itself, and the
+    // copy into the pinned buffer
+    std::atomic<long long> us_gate{0}, us_dma{0}, us_copy{0}, us_jobs{0};
 
     bool init(size_t blob_bytes, int nthreads) {
         if (const char* v = std::getenv("MAYA_STAGER_RING")) kRing = std::clamp(std::atoi(v), 2, 256);
@@ -198,12 +202,22 @@ struct Stager {
                 if (j < 0) { active.fetch_sub(1, std::memory_order_acq_rel); break; }
                 const int b = j % kRing;
                 if (j >= kRing) {
+                    const auto tg = Clock::now();
                     while (issued.load(std::memory_order_acquire) <= j - kRing) std::this_thread::yield();
+                    const auto td = Clock::now();
+                    us_gate.fetch_add((long long) std::chrono::duration_cast<std::chrono::microseconds>(td - tg).count(),
+                                      std::memory_order_relaxed);
                     cudaEventSynchronize(dma_done[b]);
+                    us_dma.fetch_add((long long) std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - td).count(),
+                                     std::memory_order_relaxed);
                 }
+                const auto tc = Clock::now();
                 const Job& jb = jobs[(size_t) j];
                 if (jb.src != nullptr) std::memcpy(buf[b], jb.src, jb.bytes);
                 else if (from == nullptr || !from->copy_blob(jb.l, jb.e, buf[b])) std::memset(buf[b], 0, jb.bytes);
+                us_copy.fetch_add((long long) std::chrono::duration_cast<std::chrono::microseconds>(Clock::now() - tc).count(),
+                                  std::memory_order_relaxed);
+                us_jobs.fetch_add(1, std::memory_order_relaxed);
                 ready[(size_t) j].store(1, std::memory_order_release);
                 active.fetch_sub(1, std::memory_order_acq_rel);
             }
@@ -984,11 +998,19 @@ namespace {
 // are folded at every MoE layer's host sync, after which all of them have completed.
 enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut,
+               // the chunk's bookkeeping, split out of "embed+steps" (which used to hold the hand-off wait too): the
+               // tokens' embedding, the PLE rows' read + upload, the QSA step table, the expert stream plan, the
+               // layer split's hand-off (D2H + the wait for the next stage's previous chunk), and the drain at the
+               // end of a prompt; "chunk end" is the issuer's join and the last combine before the hand-off.
+               // "wait copy gpu": the streamed walk's two waits split: host (for the issuer thread) and GPU (for the
+               // copy of the expert's blob on the copy stream).
+               kPfPleWait, kPfSteps, kPfPlan, kPfHandoff, kPfDrain, kPfChunkEnd, kPfWaitCopyGpu,
                kPfCount };
-const char* const kPfNames[kPfCount] = {"embed+steps", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
+const char* const kPfNames[kPfCount] = {"embed", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
                                         "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
-                                        "gdn recurrence", "gdn out proj"};
+                                        "gdn recurrence", "gdn out proj", "ple wait", "steps", "plan", "handoff",
+                                        "drain", "chunk end", "wait copy gpu"};
 struct PfTimer {
     bool on = std::getenv("MAYA_PREFILL_TIMING") != nullptr;
     std::vector<cudaEvent_t> ev;
@@ -1091,9 +1113,30 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     const bool ple_batch = ple_on && ple_batch_env && strata::kernels::ple_native_postops_enabled() &&
                            (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr) &&
                            m.region_bytes / ((uint64_t) (3 * strata::kernels::NG_HC_DIM + N + 4) * 4 + (uint64_t) N * 2 + 4096) >= 64;
+    // A chunk's size: m.T, except the two ends of a prompt when asked for.  A bigger chunk lowers the per-token
+    // cost (every chunk dequantizes and streams the experts it routes once), but a split pipeline pays its first
+    // chunk (only the first stage runs it) and its last chunk (the other stage runs it alone after the first one
+    // is done): a small first chunk shortens the fill, a small last chunk shortens the drain.
+    // MAYA_PREFILL_FIRST=<tokens> / MAYA_PREFILL_TAIL=<tokens> (off: 0, the default; both clamped to m.T).
+    // A later stage is handed chunks by the stage before it and reads each as one chunk: no schedule of its own.
+    int64_t pf_first = 0, pf_tail = 0;
+    if (hand_in_ == nullptr) {
+        if (const char* v = std::getenv("MAYA_PREFILL_FIRST")) pf_first = std::max<int64_t>(0, std::atoll(v));
+        if (const char* v = std::getenv("MAYA_PREFILL_TAIL")) pf_tail = std::max<int64_t>(0, std::atoll(v));
+        pf_first = std::min(pf_first, m.T);
+        pf_tail = std::min(pf_tail, m.T);
+    }
+    const int64_t kMinSplit = 256;
+    auto chunk_len = [&](int64_t at) -> int64_t {
+        const int64_t rem = n - at;
+        if (rem <= 0) return 0;
+        if (at == 0 && pf_first > 0 && pf_first < rem) return std::min<int64_t>(pf_first, m.T);
+        if (pf_tail > 0 && rem > pf_tail && rem - pf_tail >= kMinSplit) return std::min<int64_t>(m.T, rem - pf_tail);
+        return std::min<int64_t>(m.T, rem);
+    };
     const int32_t prev0[2] = {prev[0], prev[1]};
-    auto ple_gather = [&m, &ss, tokens, n, prev0](int64_t c0, int buf, std::string& e) -> bool {
-        const int64_t T = std::min(m.T, n - c0);
+    auto ple_gather = [&m, &ss, tokens, n, prev0, &chunk_len](int64_t c0, int buf, std::string& e) -> bool {
+        const int64_t T = chunk_len(c0);
         auto at = [&](int64_t i) { return i < 2 ? prev0[i] : (int32_t) tokens[i - 2]; };   // prev0, then the tokens
         int32_t pv[2] = {at(c0), at(c0 + 1)};
         for (int64_t t = 0; t < T; ++t) {
@@ -1108,11 +1151,23 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
     std::string ple_next_err;
     std::future<bool> ple_next;             // declared after everything it reads: an early return waits for it
     int ple_buf = 0;
+    // MAYA_PREFILL_TIMING diagnostics of the streamed expert walk: the issuer thread's waits (ring gate, host copy,
+    // DMA issue) and the consumer thread's wait for the issuer
+    double stream_gate_ms = 0, stream_stager_ms = 0, stream_api_ms = 0, host_wait_issue_ms = 0;
+    long long stream_entries = 0, host_wait_issue_n = 0;
+    // the streamed expert plan (built once per prompt; see the comment at its build)
+    struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
+    std::vector<StreamEntry> stream_seq;
+    std::vector<size_t> stream_start;
+    std::vector<Stager::Job> stream_jobs;
+    bool stream_planned = false;
 
-    for (int64_t c0 = 0; c0 < n; c0 += m.T) {
+    int64_t last_T = 0;
+    for (int64_t c0 = 0; c0 < n; ) {
         if (should_stop && should_stop()) { err = "cancelled"; return false; }
         if (std::getenv("MAYA_TRACE")) { std::fprintf(stderr, "maya trace: prompt chunk %lld of %lld\n", (long long) c0, (long long) n); std::fflush(stderr); }
-        const int64_t T = std::min(m.T, n - c0), p0 = pos0 + c0;
+        const int64_t T = chunk_len(c0), p0 = pos0 + c0;
+        last_T = T;
         ++stats_.chunks;
         pt.mark(kPfStart, cs);
         const auto tsetup = Clock::now();
@@ -1170,31 +1225,22 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             }
         }
         if (hand_in_ == nullptr) gr_broadcast(m.emb, m.R, T, m.cs);
-        // ---- the PLE rows of the whole chunk, one batched SSD request (read ahead on a thread, see ple_gather)
-        if (ple_on) {
-            const auto tp = Clock::now();
-            if (!ple_next.valid()) {
-                if (!ple_gather(c0, ple_buf, err)) return false;
-            } else if (!ple_next.get()) {
-                err = ple_next_err;
-                return false;
-            }
-            cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs);
-            cudaEventRecord(m.ple_copied[ple_buf], m.cs);
-            if (c0 + m.T < n) {
-                cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
-                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + m.T, b = ple_buf ^ 1] {
-                    return ple_gather(c1, b, ple_next_err);
-                });
-            }
-            ple_buf ^= 1;
-            stats_.ms_ple += ms_since(tp);
+        pt.mark(kPfPleWait, cs);
+        // ---- the PLE rows of the whole chunk, one batched SSD request (read ahead on a thread, see ple_gather):
+        // the first chunk's read is started here; a later chunk's was started at this one's PLE block (ple_load).
+        // Neither is waited for here: the wait and the upload happen at the PLE block of layer 1, after layer 0.
+        if (ple_on && !ple_next.valid()) {
+            ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c0, b = ple_buf] {
+                return ple_gather(c0, b, ple_next_err);
+            });
         }
+        pt.mark(kPfSteps, cs);
         for (int64_t t = 0; t < T; ++t) { prev[0] = prev[1]; prev[1] = (int32_t) tokens[c0 + t]; }
         // ---- the QSA step records of every position in the chunk
         for (int64_t t = 0; t < T; ++t) strata::kernels::qsa_step_fill(m.steps_host.data() + t * strata::kernels::kStepCount, p0 + t, s);
         cudaMemcpyAsync(m.steps_dev, m.steps_host.data(), (size_t) T * strata::kernels::kStepCount * 4,
                         cudaMemcpyHostToDevice, m.cs);
+        pt.mark(kPfPlan, cs);
 
         int64_t qsa_index = 0, gdn_index = 0;
         for (int64_t l = 0; l < LB; ++l) (core::is_qsa_layer(g, l) ? qsa_index : gdn_index) += 1;
@@ -1203,32 +1249,36 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         // `used` event recorded), so the copy stream never waits on an event that is not queued yet
         const strata::kernels::cpu::ExpertLayout& lay0 = strata::kernels::cpu::expert_layout();
         const bool stream_all = m.ring > STAGE && T >= STREAM_ALL_MIN && m.src != nullptr;
-        struct StreamEntry { int32_t l, e; const uint8_t* blob; int job; };
-        std::vector<StreamEntry> seq;
-        std::vector<size_t> seq_start;
         size_t issued = 0, consumed = 0;
         if (stream_all) {
-            seq_start.assign((size_t) g.n_layers + 1, 0);
-            std::vector<Stager::Job> js;
-            for (int64_t l = LB; l < LE; ++l) {
-                seq_start[(size_t) l] = seq.size();
-                for (int32_t e = 0; e < m.g->n_expert; ++e) {
-                    if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
-                    // (an expert a staging source assembles on demand has no lasting pointer: the stager copies it)
-                    const bool lasting = m.src->stable(l, e);
-                    const uint8_t* b = lasting ? m.src->blob(l, e) : nullptr;
-                    if (lasting && !b) { err = "prefill: expert source has no blob"; return false; }
-                    int job = -1;
-                    if (!lasting || !m.src->pinned(l, e)) {
-                        job = (int) js.size();
-                        js.push_back({b, (size_t) lay0.blob_bytes(l), (int32_t) l, e});
+            // the stage's non-resident experts do not change within a prompt (the cache is refilled after it, and
+            // the source's blobs are stable): the stream plan is built once, not per chunk - building it cost
+            // ~30-40 ms of host time per chunk and per stage (the "plan" phase of MAYA_PREFILL_TIMING).
+            if (!stream_planned) {
+                stream_start.assign((size_t) g.n_layers + 1, 0);
+                for (int64_t l = LB; l < LE; ++l) {
+                    stream_start[(size_t) l] = stream_seq.size();
+                    for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                        if (m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0) continue;
+                        // (an expert a staging source assembles on demand has no lasting pointer: the stager copies it)
+                        const bool lasting = m.src->stable(l, e);
+                        const uint8_t* b = lasting ? m.src->blob(l, e) : nullptr;
+                        if (lasting && !b) { err = "prefill: expert source has no blob"; return false; }
+                        int job = -1;
+                        if (!lasting || !m.src->pinned(l, e)) {
+                            job = (int) stream_jobs.size();
+                            stream_jobs.push_back({b, (size_t) lay0.blob_bytes(l), (int32_t) l, e});
+                        }
+                        stream_seq.push_back({(int32_t) l, e, b, job});
                     }
-                    seq.push_back({(int32_t) l, e, b, job});
                 }
+                for (int64_t l = LE; l <= g.n_layers; ++l) stream_start[(size_t) l] = stream_seq.size();
+                stream_planned = true;
             }
-            for (int64_t l = LE; l <= g.n_layers; ++l) seq_start[(size_t) l] = seq.size();
-            m.stager->start(std::move(js));
+            m.stager->start(std::vector<Stager::Job>(stream_jobs));
         }
+        const std::vector<StreamEntry>& seq = stream_seq;
+        const std::vector<size_t>& seq_start = stream_start;
         struct StagerDone {
             Stager* st;
             ~StagerDone() { if (st) st->finish(); }
@@ -1279,96 +1329,127 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             issuer = std::thread([&] {
                 const core::OnDevice od(m.device);
                 for (size_t idx = 0; idx < seq.size(); ++idx) {
+                    const auto tg = Clock::now();
                     while (idx >= a_consumed.load(std::memory_order_acquire) + (size_t) m.ring) {
                         if (a_stop.load(std::memory_order_acquire)) return;
                         std::this_thread::yield();
                     }
+                    stream_gate_ms += ms_since(tg);
                     const StreamEntry& en = seq[idx];
                     const int sl = (int) (idx % (size_t) m.ring);
                     const auto th = Clock::now();
                     const size_t bytes = (size_t) lay0.blob_bytes(en.l);
+                    double stager_this = 0;
                     if (m.stage_live[sl]) cudaStreamWaitEvent(m.copy, m.used[sl], 0);
                     if (en.job < 0) {
                         cudaMemcpyAsync(m.stage_dev[sl], en.blob, bytes, cudaMemcpyHostToDevice, m.copy);
                         ++iss_dma;
                     } else {
+                        const auto tw = Clock::now();
                         const uint8_t* hb = m.stager->wait(en.job);
+                        stager_this = ms_since(tw);
+                        stream_stager_ms += stager_this;
                         cudaMemcpyAsync(m.stage_dev[sl], hb, bytes, cudaMemcpyHostToDevice, m.copy);
                         m.stager->issued_one(en.job, m.copy);
                     }
                     cudaEventRecord(m.copied[sl], m.copy);
                     m.stage_live[sl] = true;
-                    iss_ms += ms_since(th);
+                    const double el = ms_since(th);
+                    iss_ms += el;
+                    stream_api_ms += el - stager_this;
                     ++iss_streamed;
                     a_issued.store(idx + 1, std::memory_order_release);
                 }
             });
+            stream_entries += (long long) seq.size();
         } else if (stream_all) {
             issue_until((size_t) m.ring);   // layer 0's first experts, behind the embedding and the PLE
         }
         // the consumer's side: entry k's copy is on the copy stream (the thread issued it), then k is given back
         auto wait_issued = [&](size_t k) {
             if (!threaded_issue) return;
+            const auto tw = Clock::now();
             while (a_issued.load(std::memory_order_acquire) <= k) std::this_thread::yield();
+            const double el = ms_since(tw);
+            if (el > 0.01) { host_wait_issue_ms += el; ++host_wait_issue_n; }
         };
         auto give_back = [&](size_t upto) {
             if (threaded_issue) a_consumed.store(upto, std::memory_order_release);
             else issue_until(upto + (size_t) m.ring);
         };
         host_setup_ms += ms_since(tsetup);
+        pt.mark(kPfHc, cs);    // the plan is ready; the first layer's weights are looked up next (the gap is tiny)
         bool normed = false;   // F-2: the previous half's write already normed R for this half (grs, xn16)
+        // The rows of this chunk: wait for their read (started at the chunk's start, or at the previous chunk's PLE
+        // block), upload them on the compute stream (behind layer 0's kernels, already queued), and start the
+        // next chunk's read into the other buffer.  Called once, at the PLE block of layer 1.
+        auto ple_load = [&]() -> bool {
+            if (!ple_next.get()) { err = ple_next_err; return false; }
+            cudaMemcpyAsync(m.ple_emb, m.ple_emb_host[ple_buf], (size_t) T * N * 4, cudaMemcpyHostToDevice, m.cs);
+            cudaEventRecord(m.ple_copied[ple_buf], m.cs);
+            if (c0 + T < n) {
+                cudaEventSynchronize(m.ple_copied[ple_buf ^ 1]);   // the other buffer's upload (a chunk ago) is done
+                ple_next = std::async(std::launch::async, [&ple_gather, &ple_next_err, c1 = c0 + T, b = ple_buf ^ 1] {
+                    return ple_gather(c1, b, ple_next_err);
+                });
+            }
+            ple_buf ^= 1;
+            return true;
+        };
         for (int64_t l = LB; l < LE; ++l) {
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             const core::LayerView v(*m.wt, l);
-            // ---- the PLE block at layer 1, token by token (its conv reads the previous tokens' rows)
-            if (l == 1 && ple_on && ple_batch) {
-                // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
-                // projections as GEMMs (a token at a time they re-read ~52 MB of BF16 key per token on the IQ
-                // files), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
-                pt.mark(kPfPle, cs);
+            // ---- the PLE block at layer 1
+            if (l == 1 && ple_on) {
+                // the rows of this chunk: the wait for their read, the upload, the next chunk's read (ple_load)
+                pt.mark(kPfPleWait, cs);
                 const auto tp = Clock::now();
-                const strata::kernels::PleWeights& pw = ss.ple.w;
-                constexpr int64_t HD = strata::kernels::NG_HC_DIM;
-                const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
-                const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
-                for (int64_t s0 = 0; s0 < T; s0 += SB) {
-                    const int64_t nb = std::min(SB, T - s0);
-                    uint8_t* q = m.region;
-                    auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
-                    float* key = carve_f((size_t) nb * HD);
-                    float* qn = carve_f((size_t) nb * HD);
-                    float* gated = carve_f((size_t) nb * HD);
-                    float* val = carve_f((size_t) nb * N);
-                    float* gate = carve_f((size_t) nb * 4);
-                    uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
-                    const float* emb = m.ple_emb + s0 * N;
-                    if (pw.key_bf16 != nullptr) {
-                        to_bf16(emb, e16, nb * N, m.cs);
-                        m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
-                    } else {
-                        to_f16(emb, e16, nb * N, m.cs);
-                        m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
-                        to_bf16(emb, e16, nb * N, m.cs);
+                if (!ple_load()) return false;
+                pt.mark(kPfPle, cs);
+                if (ple_batch) {
+                    // the whole chunk at once, in sub-batches carved from the idle scratch region: the key and value
+                    // projections as GEMMs (a token at a time they re-read ~52 MB of BF16 key per token on the IQ
+                    // files), the rest with the per-token kernels' arithmetic (native_ple_postops_batch)
+                    const strata::kernels::PleWeights& pw = ss.ple.w;
+                    constexpr int64_t HD = strata::kernels::NG_HC_DIM;
+                    const uint64_t per_token = (uint64_t) (3 * HD + N + 4) * 4 + (uint64_t) N * 2 + 4096;
+                    const int64_t SB = std::min<int64_t>(T, (int64_t) (m.region_bytes / per_token));
+                    for (int64_t s0 = 0; s0 < T; s0 += SB) {
+                        const int64_t nb = std::min(SB, T - s0);
+                        uint8_t* q = m.region;
+                        auto carve_f = [&](size_t n) { float* p = (float*) q; q += (n * 4 + 255) & ~(size_t) 255; return p; };
+                        float* key = carve_f((size_t) nb * HD);
+                        float* qn = carve_f((size_t) nb * HD);
+                        float* gated = carve_f((size_t) nb * HD);
+                        float* val = carve_f((size_t) nb * N);
+                        float* gate = carve_f((size_t) nb * 4);
+                        uint16_t* e16 = (uint16_t*) carve_f((size_t) nb * N / 2);
+                        const float* emb = m.ple_emb + s0 * N;
+                        if (pw.key_bf16 != nullptr) {
+                            to_bf16(emb, e16, nb * N, m.cs);
+                            m.gemm.bf16(e16, pw.key_bf16, key, nb, HD, N);
+                        } else {
+                            to_f16(emb, e16, nb * N, m.cs);
+                            m.gemm.native(e16, pw.key_native_type, pw.key_native_data, key, nb, HD, N);
+                            to_bf16(emb, e16, nb * N, m.cs);
+                        }
+                        m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
+                        try {
+                            strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
+                                                                      gate, (int) nb, m.cs);
+                        } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
                     }
-                    m.gemm.bf16(e16, pw.value_bf16, val, nb, N, N);
-                    try {
-                        strata::kernels::native_ple_postops_batch(key, m.R + s0 * D, val, ss.ple.hist, pw, qn, gated,
-                                                                  gate, (int) nb, m.cs);
-                    } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-                }
-                stats_.ms_ple += ms_since(tp);
-            } else if (l == 1 && ple_on) {
-                pt.mark(kPfPle, cs);
-                const auto tp = Clock::now();
-                for (int64_t t = 0; t < T; ++t) {
-                    strata::kernels::PleOut po;
-                    po.normalized = m.ple_norm;
-                    po.result = m.R + t * D;
-                    try {
-                        strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
-                                                   ss.ple.scratch, m.cs);
-                    } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
-                    strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+                } else {
+                    for (int64_t t = 0; t < T; ++t) {
+                        strata::kernels::PleOut po;
+                        po.normalized = m.ple_norm;
+                        po.result = m.R + t * D;
+                        try {
+                            strata::kernels::ple_block(m.ple_emb + t * N, m.R + t * D, ss.ple.hist, ss.ple.w, po,
+                                                       ss.ple.scratch, m.cs);
+                        } catch (const std::exception& e) { err = std::string("prefill PLE: ") + e.what(); return false; }
+                        strata::kernels::ple_history_advance(ss.ple.hist, m.ple_norm, m.cs);
+                    }
                 }
                 stats_.ms_ple += ms_since(tp);
             }
@@ -1892,6 +1973,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                 const int sl = (int) (k % (size_t) m.ring);
                                 pt.mark(kPfWaitCopy, cs);
                                 wait_issued(k);
+                                pt.mark(kPfWaitCopyGpu, cs);   // "wait copy" is now the wait for the issuer thread
                                 cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
                                 if (!compute(j, m.stage_dev[sl], sl)) return false;
                                 consumed = ++k;
@@ -1957,7 +2039,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             stats_.experts_dma += iss_dma;
         }
         stats_.tokens += T;
-        pt.mark(kPfStart, cs);
+        pt.mark(kPfHandoff, cs);   // the chunk's compute is done; the hand-off (or the last stage's report) follows
         if (next_ != nullptr) {
             // the rows to the host buffer the next stage read two chunks ago (it has finished: waited below)
             float* h = m.hand[hand_buf];
@@ -1974,6 +2056,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                 return next_->run(tokens + c0, T, p0, next_err);
             });
             hand_buf ^= 1;
+            pt.mark(kPfChunkEnd, cs);   // the D2H + the wait for the next stage's previous chunk + the launch are done
+            c0 += T;
             continue;   // the last stage reports the chunk (on_chunk)
         }
         if (const char* dump = std::getenv("MAYA_PREFILL_DUMP_R")) {   // debug: the final residuals, every 64th
@@ -2001,7 +2085,9 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             host_sync_ms += std::chrono::duration<double, std::milli>(toc2 - toc).count();
             host_chunk_ms += ms_since(toc2);
         }
+        c0 += T;
     }
+    pt.mark(kPfDrain, cs);   // what follows is the drain: the wait for the stages after this one + the final syncs
     if (hand_in_ == nullptr && !drain_pipe(err)) return false;   // the first stage waits for the whole chain
     ss.ple_prev[0] = prev[0];
     ss.ple_prev[1] = prev[1];
@@ -2015,7 +2101,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             for (float v : h) { c += !std::isfinite(v); if (std::isfinite(v)) mx = std::max(mx, (double) std::fabs(v)); }
             std::fprintf(stderr, " %lld non-finite (max |x| %.3g)", (long long) c, mx);
         };
-        const int64_t last = (n - 1) % m.T;
+        const int64_t last = last_T - 1;
         std::fprintf(stderr, "maya dbg: prompt end: last residual row");
         bad(m.R + last * D, D);
         if (ss.ple.ready()) { std::fprintf(stderr, "; PLE history"); bad(ss.ple.hist, (int64_t) strata::kernels::NG_HIST * strata::kernels::NG_HC_DIM); }
@@ -2032,6 +2118,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         err = std::string("prefill: expert copy stream: ") + cudaGetErrorString(cst);
         return false;
     }
+    pt.mark(kPfChunkEnd, cs);   // closes the drain gap (the marks after this one are not timed)
     stats_.ms_total += ms_since(t_start);
     if (pt.on) {
         pt.fold();
@@ -2055,6 +2142,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         std::fprintf(stderr, "maya prefill timing: host: chunk setup (PLE rows, the expert stream plan) %.0f ms, "
                              "waiting for each chunk %.0f ms, after each chunk (the draft layer, progress) %.0f ms, "
                              "PLE %.0f ms\n", host_setup_ms, host_sync_ms, host_chunk_ms, stats_.ms_ple);
+        if (stream_entries > 0 && m.stager) {
+            std::fprintf(stderr, "maya prefill timing: stream (%lld entries): issuer ring gate %.0f ms, host copy wait "
+                                 "%.0f ms, dma issue %.0f ms; consumer host wait %.0f ms (%lld entries); stager: gate "
+                                 "%.0f ms, dma %.0f ms, copy %.0f ms (%lld jobs)\n",
+                         stream_entries, stream_gate_ms, stream_stager_ms, stream_api_ms, host_wait_issue_ms,
+                         host_wait_issue_n, (double) m.stager->us_gate.load() / 1000.0,
+                         (double) m.stager->us_dma.load() / 1000.0, (double) m.stager->us_copy.load() / 1000.0,
+                         (long long) m.stager->us_jobs.load());
+        }
     }
     if (std::getenv("MAYA_STATE_HASH_GDN") != nullptr) {   // debug: the GDN states as the prompt path leaves them
         cudaStreamSynchronize(m.cs);
