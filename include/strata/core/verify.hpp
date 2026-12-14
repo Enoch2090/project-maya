@@ -193,6 +193,9 @@ private:
     unsigned long long* prof_ = nullptr;              // device: n_layers * kProfPer + 4 stamps
     std::vector<unsigned long long> prof_h_;
     double prof_sum_[2][kProfPer] = {};   // [GDN / QSA layers][stage]
+    double prof_sh_sum_[2][8] = {};       // the shared expert block's steps: [GDN/QSA][quant gate up swiglu down gate_dot scale tail]
+    unsigned long long* prof_shared_ = nullptr;   // device: n_layers * 8 stamps for the shared block
+    std::vector<unsigned long long> prof_sh_h_;
     int64_t prof_windows_ = 0;
 
     const WeightTable* wt_ = nullptr;
