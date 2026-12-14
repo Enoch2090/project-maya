@@ -403,9 +403,12 @@ int main() {
     cp(dz, hz.data(), hz.size() * 4); cp(dgamma, hgamma.data(), S * 4); cp(dwa, hwa.data(), hwa.size() * 2); cp(dwb, hwb.data(), hwb.size() * 2);
     std::vector<float> s0((size_t) HV * S * S); musaMemcpy(s0.data(), dstate, s0.size() * 4, musaMemcpyDeviceToHost);
     auto reset_state = [&]() { musaMemcpy(dstate, s0.data(), s0.size() * 4, musaMemcpyHostToDevice); };
-    auto call_old = [&] { gdn_mixer_fused(dstate, dhist, dqkv, dconv, dx, dwa, dwb, ddt, da, dz, dgamma, dhbuf, dgate, dbeta, 1e-6f, C, dy, HK, HV, T, 0, 0, dxq, N, st); };
-    auto call_new = [&] { mixer_new_kernel<<<HV, dim3(S, RGv), 0, st>>>(dstate, dhist, dqkv, dconv, dx, dwa, dwb, ddt, da, dz, dgamma, dhbuf, dgate, dbeta, 1e-6f, C, dy, HK, HV, T, 0, 0, dxq, N); };
-    auto call_par = [&] { mixer_par_kernel<<<HV, 512, 0, st>>>(dstate, dhist, dqkv, dconv, dx, dwa, dwb, ddt, da, dz, dgamma, dhbuf, dgate, dbeta, 1e-6f, C, dy, HK, HV, T, 0, 0, dxq, N); };
+    auto call_cfg = [&](bool par, bool rg8) {
+        setenv("MAYA_MIX_PAR", par ? "1" : "0", 1);
+        setenv("MAYA_MIX_RG8", rg8 ? "1" : "0", 1);
+        gdn_mixer_fused(dstate, dhist, dqkv, dconv, dx, dwa, dwb, ddt, da, dz, dgamma, dhbuf, dgate, dbeta, 1e-6f, C,
+                        dy, HK, HV, T, 0, 0, dxq, N, st);
+    };
     auto snap = [&](std::vector<float>& sv, std::vector<float>& yv, std::vector<float>& hbv, std::vector<float>& gv, std::vector<float>& bv, std::vector<char>& xv) {
         sv.resize(s0.size()); yv.resize(hz.size()); hbv.resize((size_t) T * C); gv.resize(T * HV); bv.resize(T * HV); xv.resize((size_t) T * HV * S / 32 * 36);
         musaMemcpy(sv.data(), dstate, sv.size() * 4, musaMemcpyDeviceToHost);
@@ -415,36 +418,36 @@ int main() {
         musaMemcpy(bv.data(), dbeta, bv.size() * 4, musaMemcpyDeviceToHost);
         musaMemcpy(xv.data(), dxq, xv.size(), musaMemcpyDeviceToHost);
     };
-    std::vector<float> s1, y1, hb1, g1, b1, s2, y2, hb2, g2, b2; std::vector<char> x1, x2;
-    reset_state(); call_old(); musaStreamSynchronize(st); snap(s1, y1, hb1, g1, b1, x1);
-    reset_state(); call_new(); musaStreamSynchronize(st); snap(s2, y2, hb2, g2, b2, x2);
-    std::vector<float> s3, y3, hb3, g3, b3; std::vector<char> x3;
-    reset_state(); call_par(); musaStreamSynchronize(st); snap(s3, y3, hb3, g3, b3, x3);
+    std::vector<float> s1, y1, hb1, g1, b1, s2, y2, hb2, g2, b2, s3, y3, hb3, g3, b3;
+    std::vector<char> x1, x2, x3;
+    reset_state(); call_cfg(false, false); musaStreamSynchronize(st); snap(s1, y1, hb1, g1, b1, x1);
+    reset_state(); call_cfg(true, false); musaStreamSynchronize(st); snap(s2, y2, hb2, g2, b2, x2);
+    reset_state(); call_cfg(true, true); musaStreamSynchronize(st); snap(s3, y3, hb3, g3, b3, x3);
     auto cmp = [&](const char* nm, const std::vector<float>& a, const std::vector<float>& b) {
         int bad = 0; double mx = 0;
         for (size_t i = 0; i < a.size(); ++i) { if (a[i] != b[i]) ++bad; mx = std::fmax(mx, std::fabs((double) a[i] - (double) b[i])); }
         printf("  %-8s bitwise diff %d/%zu max|d| %.3g\n", nm, bad, a.size(), mx);
     };
-    printf("== GDN mixer (T=%d, h_v=%d): engine vs new ==\n", T, HV);
+    printf("== GDN mixer (T=%d, h_v=%d): engine RGv4/old vs token-parallel vs RGv8 ==\n", T, HV);
+    printf("  -- token-parallel conv/alpha-beta (PAR=1, RG8=0) vs serial --\n");
     cmp("state", s1, s2); cmp("y", y1, y2); cmp("hbuf", hb1, hb2); cmp("gate", g1, g2); cmp("beta", b1, b2);
     { int bad = 0; for (size_t i = 0; i < x1.size(); ++i) if (x1[i] != x2[i]) ++bad; printf("  xq       byte diff %d/%zu\n", bad, x1.size()); }
-    printf("  -- token-parallel conv/alpha-beta --\n");
+    printf("  -- RGv=8, PAR=1 (NOT bitwise) vs engine --\n");
     cmp("state", s1, s3); cmp("y", y1, y3); cmp("hbuf", hb1, hb3); cmp("gate", g1, g3); cmp("beta", b1, b3);
     { int bad = 0; for (size_t i = 0; i < x1.size(); ++i) if (x1[i] != x3[i]) ++bad; printf("  xq       byte diff %d/%zu\n", bad, x1.size()); }
-    auto timeit = [&](const char* nm, auto launch) {
-        reset_state(); launch(); musaStreamSynchronize(st);
+    auto timeit = [&](const char* nm, bool par, bool rg8) {
+        reset_state(); call_cfg(par, rg8); musaStreamSynchronize(st);
         double sum = 0; const int iters = 100;
         for (int i = 0; i < iters; ++i) {
             reset_state();
             flush_kernel<<<64, 256, 0, st>>>(fbuf, fl / 16, sink);
-            musaEventRecord(e0, st); launch(); musaEventRecord(e1, st); musaEventSynchronize(e1);
+            musaEventRecord(e0, st); call_cfg(par, rg8); musaEventRecord(e1, st); musaEventSynchronize(e1);
             float ms; musaEventElapsedTime(&ms, e0, e1); sum += ms;
         }
-        printf("  %-12s %8.2f us\n", nm, sum / iters * 1000);
+        printf("  %-16s %8.2f us\n", nm, sum / iters * 1000);
     };
-    timeit("engine", call_old);
-    timeit("fewer-barrier", call_new);
-    timeit("token-parallel", call_par);
-    (void) dwpart;
+    timeit("rg4 serial", false, false);
+    timeit("rg4 token-par", true, false);
+    timeit("rg8 token-par", true, true);
     return 0;
 }
