@@ -1036,7 +1036,8 @@ namespace {
 // host's expert grouping, or for an expert's copy) lands on the phase that was waiting.  Events are reused: the marks
 // are folded at every MoE layer's host sync, after which all of them have completed.
 enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaQ, kPfQsaIdxProj, kPfQsaNorm, kPfQsaNormK, kPfQsaSplit,
-               kPfQsaNormQ, kPfQsaQRope, kPfQsaIdx, kPfQsaSel, kPfQsaSelTopk, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
+               kPfQsaNormQ, kPfQsaQRope, kPfQsaIdx, kPfQsaSel, kPfQsaSelTopk, kPfQsaAttn, kPfQsaOut, kPfRouter, kPfHostGroup,
+               kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut,
                // the chunk's bookkeeping, split out of "embed+steps" (which used to hold the hand-off wait too): the
                // tokens' embedding, the PLE rows' read + upload, the QSA step table, the expert stream plan, the
@@ -1048,7 +1049,8 @@ enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaQ, kPfQsaIdxProj, kPfQsaNo
                kPfCount };
 const char* const kPfNames[kPfCount] = {"embed", "hc read", "gdn", "qsa proj k", "qsa proj v", "qsa proj q", "qsa proj idx",
                                         "qsa norm k", "qsa split q", "qsa norm q", "qsa rope q", "qsa indexer", "qsa sel scores",
-                                        "qsa sel topk", "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
+                                        "qsa sel topk", "qsa attn", "qsa out", "router+shared", "host grouping", "gather", "wait copy",
+                                        "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
                                         "gdn recurrence", "gdn out proj", "ple wait", "steps", "plan", "handoff",
                                         "drain", "chunk end", "wait copy gpu"};
@@ -1872,7 +1874,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                                    s, m.attn_scratch, m.attn + t0 * ZV, nb, m.cs);
                         }
                     if (st.kv_q4 || st.kv_hybrid) strata::kernels::fwht256_inplace_cuda(m.attn, T * 24, m.cs);
-                    pt.mark(kPfQsa, cs);
+                    pt.mark(kPfQsaOut, cs);   // "qsa attn" = the attention (+ fwht); "qsa out" = gate_attn + attn_output + the half's HC write
                     gate_attn(m.attn, m.Qf, m.attn_h, T, m.cs);
                     if (!native_proj(m.gemm, wo, m.attn_h, m.bo, T, v.name("attn_output.weight"), err)) return false;
                     ++qsa_index;

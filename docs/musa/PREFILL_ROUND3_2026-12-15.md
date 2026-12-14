@@ -45,7 +45,7 @@ qsa proj norm 597 ms   rms_rows(q) + rope(q) + split_q + rms/rope(Kc) + kv_appen
 **GEMM 形状 bench**（`/tmp/gemm_bench.mu`，48 SM，T=5120，K=2560，与 `Gemm::f16/bf16` 同一 `cublasGemmEx`）：
 | 形状 | f16 | TFLOPS | 备注 |
 |---|---:|---:|---|
-| N=512（wk/wv/iq 形状） | 0.250 ms | 53.7 | bf16 0.259 ms，一样快 |
+| N=512（wk/wv/wv/iq 形状） | 0.250 ms | 53.7 | bf16 0.259 ms，一样快 |
 | N=12288（wq） | 4.597 ms | 70.1 | ×42 = 193 ms ≈ 引擎 230 ms（含 dequant） |
 | N=10240（gdn qkv） | 3.913 ms | 68.6 | ×84 = 329 ms |
 | N=6144（gdn z） | 2.332 ms | 69.1 | ×84 = 196 ms |
@@ -56,7 +56,7 @@ qsa proj norm 597 ms   rms_rows(q) + rope(q) + split_q + rms/rope(Kc) + kv_appen
 （548 ms）对不上**：bench 预测 42 × 2 × 0.25 = 21 ms，实际 548 ms（26×）。dequant 也解释不了：wq 的
 31.5M 个 Q8_0 值（dequant 到 f16 约 63 MB）含在 230 ms 里只占 ~37 ms → 每次 wq ~0.9 ms → wk 的 1.31M 值
 应 ~0.04 ms。**也不是 native_proj 的 dequant-to-scratch 或小 N**。疑点：wk/wv 的调用路径或某个每次调用的
-固定开销（待 8 段细拆/`qsa_bench` 定位）。
+固定开销（待 8 段 min 拆/`qsa_bench` 定位）。
 
 **新增 8 段细拆（`281cd0a8`，代码已改、未跑到）**：`qsa proj k`(wk) / `qsa proj v`(wv) / `qsa proj q`(wq) /
 `qsa proj idx`(wik+wiq) / `qsa norm k`(rms/rope Kc + kv_append) / `qsa split q`(split_q) / `qsa norm q`(rms_rows q) /
@@ -96,3 +96,68 @@ r3 的 `MAYA_PREFILL_TIMING` 里最后一块的 drain（1,060 ms）没落到任�
    8-bit 桶后只保留非零桶）。**预期 0.1-0.2 s**。
 4. `gdn` 投影 999 ms vs bench 525 ms+（qkv/z 的 dequant/启动 ~470 ms 未归因，同 wk+wv 的疑点，可一起查）。
 5. 别的相位（hc 1,513、gdn rec 1,984、attn ~854/1,974、GU 2,535、combine 743）本轮没动。
+
+---
+
+## 6 追加（同一晚，r3b/r3c）：8 段定位、根因与修复（`6d540d98`、`9d7c1f0e`）
+
+### 6.1 r3b（8 段 mark，修复前，timing 18,829 ms）
+```
+qsa proj k   534 ms   ← 注意：这个相位里除了 wk，还并进了注意力之后的 gate_attn + attn_output + half 的 HC 写
+                         （pt.mark(kPfQsa) 在注意力后被重开，见 6.3）；wk 本身只有 13 ms
+qsa proj v    13 ms   (wv，与 bench 0.25 ms×42=11 ms 一致)
+qsa proj q   230 ms   (wq)
+qsa proj idx  22 ms   (indexer k/q)
+qsa norm k    69 ms
+qsa split q  341 ms   ← 纯 gather 378 MB，应 ~0.5 ms/chunk，实测 8.1 ms/chunk
+qsa norm q    44 ms
+qsa rope q   144 ms   ← rope(q) + rms/rope(q_idx)
+```
+另外 r3b 的 128 token md5 = `85595f8c...`（一致）。
+
+### 6.2 根因：flat 1D 网格里每元素 3 次 int64 除法（`split_q_kernel` / `gate_attn_kernel`）
+- `split_q_kernel` 和 `gate_attn_kernel` 都是 `i = blockIdx.x*blockDim.x+threadIdx.x` 的 flat grid，每元素做
+  `t = i/(24*256)`、`h = (i/256)%24`、`d = i%256` 三次 **64-bit 除法/取模**（31.5M 线程/次）。MUSA 上 64-bit
+  整数除法是慢的软件序列。
+- 微基准（`/tmp/mix_bench.mu`，同款 kernel 单独跑，T=5120）：`split_q` **8.925 ms/次（42.4 GB/s）**；同数据同
+  目标的 float4 变体 2.259 ms（167 GB/s）；换成 (token, head) 二维 grid、256 线程=dim、**无除法**（逐 bit 相同
+  的纯搬运）预计 ~0.8-1 ms。
+- `gate_attn`（31.5M 线程，同款 flat grid + 除法）是同一形状的第二个坏 kernel：它藏在 `qsa proj k` 里
+  （~374 ms）。
+- `rope_kernel`：`<<<T*heads, 32>>>` = 122,880 个 32 线程块（32 warps/SM、74 GB/s）→ 改成每 256 线程块 8 行
+  （8 warp，每 lane 同算术同地址）。
+
+### 6.3 修复（`6d540d98`，`src/prefill/kernels.cu`，逐 bit 相同）
+- `split_q_kernel`：grid `(min(T, 32768), 24)` × 256 线程，`d = threadIdx.x`，token 用循环（任意 T）；
+- `gate_attn_kernel`：同样的二维 grid，同一表达式 `hf(a * 1/(1+expf(-g)))`；
+- `rope_kernel`：`row = blockIdx.x*8 + (threadIdx.x>>5)`，`pair = threadIdx.x & 31`，`nrows = T*heads` 传入。
+- `9d7c1f0e`（纯 mark）：注意力后的 mark 从 `kPfQsa` 改成新相位 `qsa out`（= gate_attn + attn_output + half 的 HC
+  写），`qsa attn` = 注意力（+fwht）；`qsa proj k` 现在只剩 wk（13 ms）。枚举/名字保持对齐。
+
+### 6.4 r3c（修复后，同 32K、timing、同 token 流）
+| 相位 | r3b | r3c | 变化 |
+|---|---:|---:|---:|
+| qsa split q | 341 | **26** | −315 |
+| qsa proj k (wk + gate_attn + wo + HC 写) | 534 | **217** | −317（wk 13；gate_attn ~374 → ~70；wo ~130；HC 写 ~15） |
+| qsa rope q | 144 | **47** | −97 |
+| qsa proj v / q / idx | 13 / 230 / 22 | 13 / 231 / 22 | — |
+| qsa norm k / q | 69 / 44 | 62 / 43 | — |
+| qsa sel scores / topk | 339 / 435 | 337 / 434 | — |
+| qsa attn | 1,983 | 1,959 | —（gate_attn 本来就不在 attn 里） |
+| **prompt** | **18,829**（1,740） | **17,630**（**1,859 tok/s**） | **−1,199 ms** |
+| GPU timeline / drain 未归因 | 17,758 / 1,060 | 16,603 / 1,016 | |
+**128 token md5 = `85595f8c64034bf879c4dbc3db27b82e`（128/128 一致）**；decode 3,610 ms = 35.5 tok/s。
+
+### 6.5 合并到 main 的预期
+main 的 32K（16.43 s / 1,995 tok/s）里同样有这三项：split_q 在 `qsa proj` 段、gate_attn 在 `qsa proj k` 段、
+rope q 在 `qsa proj norm` 段 → 预期 **16.43 − ~0.7 s ≈ 15.7 s ≈ 2,085 tok/s**（保守：只算 split_q −0.30、
+gate_attn −0.30、rope −0.07；r3c 的实测总降幅 1.2 s 里还有一部分是相位间波动/别的项）。PPL 无需重算（三处都
+逐 bit 相同、token 流一致；最终以 lead 在 main 上的验收为准）。
+
+### 6.6 修正之前报告里的两处说法
+- §2 的"wk+wv 548 ms（26× bench）"：**wk 并不慢**（13 ms，与 wv 一样、与 bench 一致）；548 里是
+  wk+wv + gate_attn(~374) + attn_output(~130)。"GEMM 形状不慢"的结论仍然成立且更强。
+- "norm 597 ms"：拆开后 split_q 341（坏 kernel，已修 → 26）+ rope q 144（已修 → 47）+ norm k 69 + norm q 44。
+- 另外：`dequant-to-scratch` 确实不是问题（wq 230 ms = GEMM 193 + dequant/启动 ~37；Q6_K Q8_0 dequant 都是
+  ~0.9 ms/次量级）；`gdn` 投影 999 ms vs bench 525 ms 的 ~470 ms 差额仍未归因（gdn 的 qkv 是 Q6_K 26.2M 值、
+  z 是 Q6_K 15.7M 值：dequant 只能解释 ~100 ms；剩下 ~350 ms 待查，可能同类的"隐藏相位/额外拷贝"）。
