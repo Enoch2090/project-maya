@@ -295,6 +295,7 @@ struct Prefill::Impl {
     std::vector<int32_t> steps_host;
     int32_t* sel_ids = nullptr;
     float* sel_scores = nullptr;          // [sel_batch, max_blocks]
+    float* sel_tmp = nullptr;             // [sel_batch, max_blocks]: the dense-GEMM scores' one-head temporary
     int64_t sel_batch = 256, max_blocks = 0;
     float* attn_scratch = nullptr;
     int64_t attn_batch = 32, cap = 0;
@@ -321,6 +322,12 @@ struct Prefill::Impl {
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
+    // MAYA_DEQ_OVERLAP: the experts' dequantization on its own stream, double-buffered (DQ slots), so it runs while
+    // the muBLAS products of earlier experts execute.  The FP16 path reads the blob once, writes 9.8 MB of F16 and
+    // has the GEMMs read that back: the dequant pass is serial otherwise.  MAYA_DEQ_OVERLAP=0: the old, same-stream
+    // order (the A/B arm).
+    cudaStream_t dq = nullptr;
+    cudaEvent_t dq_gu_ready[DQ] = {}, dq_d_ready[DQ] = {}, dq_free[DQ] = {};
     uint8_t* stage_dev[RING_MAX] = {};
     int ring = STAGE;                        // the slots of this layout's ring (ring_slots)
     std::unique_ptr<Stager> stager;          // the unpinned experts' host copies (step 4)
@@ -396,6 +403,7 @@ Prefill::~Prefill() {
     if (!impl_) return;
     if (impl_->cs) cudaStreamSynchronize(impl_->cs);
     if (impl_->copy) cudaStreamSynchronize(impl_->copy);
+    if (impl_->dq) cudaStreamSynchronize(impl_->dq);
     for (int i = 0; i < RING_MAX; ++i) {
         if (impl_->copied[i]) cudaEventDestroy(impl_->copied[i]);
         if (impl_->used[i]) cudaEventDestroy(impl_->used[i]);
@@ -406,6 +414,12 @@ Prefill::~Prefill() {
         if (impl_->ple_emb_host[b] && impl_->ple_pageable[b].empty()) cudaFreeHost(impl_->ple_emb_host[b]);
     }
     if (impl_->copy) cudaStreamDestroy(impl_->copy);
+    for (int i = 0; i < DQ; ++i) {
+        if (impl_->dq_gu_ready[i]) cudaEventDestroy(impl_->dq_gu_ready[i]);
+        if (impl_->dq_d_ready[i]) cudaEventDestroy(impl_->dq_d_ready[i]);
+        if (impl_->dq_free[i]) cudaEventDestroy(impl_->dq_free[i]);
+    }
+    if (impl_->dq) cudaStreamDestroy(impl_->dq);
     if (impl_->grp_host) cudaFreeHost(impl_->grp_host);
     for (void* p : impl_->owned) cudaFree(p);
 }
@@ -432,6 +446,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<float>(T * 128, ok); a.take<float>(T * 512, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
+    a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);   // sel_tmp (the dense-GEMM scores)
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
     return a.used;
 }
@@ -445,6 +460,17 @@ constexpr int MMQ_GROUP = 16;                  // experts per MMQ launch (the ga
 constexpr size_t MMQ_TAIL = 4096;
 // the id table carries readable entries after its T * K: MMQ reads whole tiles of ids past the last row (see IDS_PAD)
 constexpr size_t MMQ_IDS_PAD = (size_t) mmq::IDS_PAD;
+bool deq_overlap_on() {
+    // DEFAULT OFF: measured NEGATIVE on this card - the per-expert cross-stream events cost more than the dequant
+    // pass they hide (32K gguf: prompt 19,398 ms with the serial order -> 21,360 ms with the overlap on; dequant
+    // 1,031 -> 1,738 ms, gemm down 979 -> 2,298 ms: the down product waited for the gu head on the other stream and
+    // the two streams did not overlap as hoped).  MAYA_DEQ_OVERLAP=1 keeps the A/B arm.
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_DEQ_OVERLAP");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
+    return on;
+}
 struct MmqPlan {
     bool any = false, fallback = true;
     std::vector<char> layer;                   // per layer: MMQ
@@ -570,6 +596,12 @@ bool Prefill::init(const core::WeightTable& wt, const core::ModelGeometry& g, co
         if (cudaEventCreateWithFlags(&m.copied[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
         if (cudaEventCreateWithFlags(&m.used[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
     }
+    if (cudaStreamCreateWithFlags(&m.dq, cudaStreamNonBlocking) != cudaSuccess) { err = "prefill: dequant stream"; return false; }
+    for (int i = 0; i < DQ; ++i) {
+        if (cudaEventCreateWithFlags(&m.dq_gu_ready[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.dq_d_ready[i], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&m.dq_free[i], cudaEventDisableTiming) != cudaSuccess) ok = false;
+    }
     if (!m.stager) {
         m.stager = std::make_unique<Stager>();
         m.stager->from = src;
@@ -679,6 +711,7 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.attn = b.take<float>(T * ZV, ok); m.attn_h = b.take<uint16_t>(T * ZV, ok);
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
+        m.sel_tmp = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
@@ -997,7 +1030,7 @@ namespace {
 // the time between two consecutive marks is charged to the phase of the first, so a gap where the GPU waits (for the
 // host's expert grouping, or for an expert's copy) lands on the phase that was waiting.  Events are reused: the marks
 // are folded at every MoE layer's host sync, after which all of them have completed.
-enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
+enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaSelTopk, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut,
                // the chunk's bookkeeping, split out of "embed+steps" (which used to hold the hand-off wait too): the
                // tokens' embedding, the PLE rows' read + upload, the QSA step table, the expert stream plan, the
@@ -1007,8 +1040,8 @@ enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaAttn
                // copy of the expert's blob on the copy stream).
                kPfPleWait, kPfSteps, kPfPlan, kPfHandoff, kPfDrain, kPfChunkEnd, kPfWaitCopyGpu,
                kPfCount };
-const char* const kPfNames[kPfCount] = {"embed", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa select",
-                                        "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
+const char* const kPfNames[kPfCount] = {"embed", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa sel scores",
+                                        "qsa sel topk", "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
                                         "gdn recurrence", "gdn out proj", "ple wait", "steps", "plan", "handoff",
                                         "drain", "chunk end", "wait copy gpu"};
@@ -1128,11 +1161,25 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
         pf_tail = std::min(pf_tail, m.T);
     }
     const int64_t kMinSplit = 256;
+    // MAYA_PREFILL_TAILSPLIT=1 (A/B, off by default): the tail that would be one chunk larger than m.T - i.e. the
+    // last two chunks - is split into two halves (the penultimate 52%, the last 48%) instead of the natural
+    // (m.T, rem - m.T): a stage split pays the last chunks time on the second stage alone, so the pipelines
+    // tail is one card-1 chunk minus how much the last chunk overlaps it; two balanced end chunks cut that wait.
+    int64_t pf_tailsplit = 0;
+    if (hand_in_ == nullptr && std::getenv("MAYA_PREFILL_TAILSPLIT") != nullptr)
+        pf_tailsplit = std::max<int64_t>(1, std::atoll(std::getenv("MAYA_PREFILL_TAILSPLIT")));
     auto chunk_len = [&](int64_t at) -> int64_t {
         const int64_t rem = n - at;
         if (rem <= 0) return 0;
         if (at == 0 && pf_first > 0 && pf_first < rem) return std::min<int64_t>(pf_first, m.T);
         if (pf_tail > 0 && rem > pf_tail && rem - pf_tail >= kMinSplit) return std::min<int64_t>(m.T, rem - pf_tail);
+        if (pf_tailsplit > 0 && rem > m.T && rem <= 2 * m.T && rem >= 2 * kMinSplit) {
+            int64_t last = rem * 47 / 100;
+            last = (last + 64) / 128 * 128;                 // the last chunk, a multiple of 128 tokens
+            if (last < kMinSplit) last = kMinSplit;
+            if (last >= rem - kMinSplit) last = rem / 2;
+            return rem - last;                             // the penultimate chunk; the next call returns `last`
+        }
         return std::min<int64_t>(m.T, rem);
     };
     const int32_t prev0[2] = {prev[0], prev[1]};
@@ -1397,6 +1444,8 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
             ple_buf ^= 1;
             return true;
         };
+        const bool deq_ov = deq_overlap_on() && m.dq != nullptr;
+        int64_t dq_seq = 0;   // experts dequantized in this chunk (the DQ-slot sequence)
         for (int64_t l = LB; l < LE; ++l) {
             core::progress_beat();   // the serve watchdog: a prompt chunk of 8192 tokens is still moving
             const core::LayerView v(*m.wt, l);
@@ -1591,22 +1640,47 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                                                        (float) strata::kernels::qsa_freq_base(), m.cs);
                         }
                     } catch (const std::exception& e) { err = std::string("prefill indexer: ") + e.what(); return false; }
-                    pt.mark(kPfQsaSel, cs);
+                    pt.mark(kPfQsaSel, cs);   // scores of the first batch; each batch marks scores/topk separately
                     for (int64_t t0 = 0; t0 < T; t0 += m.sel_batch) {
                         const int64_t nb = std::min(m.sel_batch, T - t0);
                         const int32_t* steps0 = m.steps_dev + t0 * strata::kernels::kStepCount;
                         // C-1: the grid reaches the batch's last query's n_bid (they rise with the position)
                         const int64_t active = (int64_t) m.steps_host[(size_t) ((t0 + nb - 1) * strata::kernels::kStepCount +
                                                                                 strata::kernels::kStepNBid)] + 1;
-                        // the scores on tensor cores (3xTF32: FP32-level, not bitwise); MAYA_SELECT_OLD=1: the warp kernel
+                        // the scores: the tensor-core kernel where the build has it (3xTF32, FP32-level, not bitwise);
+                        // on MUSA (no mma.sync) four dense FP32 GEMMs, one per indexer head, on the same muBLAS the
+                        // projections use: the pooled keys and the queries are read once per batch, where the warp
+                        // kernel re-reads both for every (query, block) pair.  MAYA_SEL_GEMM=0 / MAYA_SELECT_OLD=1:
+                        // the warp kernel (the A/B).
                         static const bool old_sel = std::getenv("MAYA_SELECT_OLD") != nullptr;
-                        if (old_sel || !strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
-                                                                             steps0, nb, m.max_blocks, s, m.sel_scores,
-                                                                             m.cs, active))
+                        static const bool sel_gemm = [] {
+                            const char* v = std::getenv("MAYA_SEL_GEMM");
+                            return v == nullptr || std::atoi(v) != 0;
+                        }();
+                        bool scored = false;
+                        if (!old_sel)
+                            scored = strata::kernels::qsa_block_scores_tc(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512,
+                                                                          steps0, nb, m.max_blocks, s, m.sel_scores,
+                                                                          m.cs, active);
+                        if (!scored && !old_sel && sel_gemm && m.sel_tmp != nullptr && active > 0) {
+                            float* tmp = m.sel_tmp;
+                            for (int h = 0; h < 4; ++h) {   // one indexer head per GEMM: the relu is per head
+                                m.gemm.f32(m.q_idx + t0 * 512 + h * 128, st.idx_pooled, tmp, nb, active, 128, 512, 128,
+                                           active);
+                                strata::kernels::qsa_block_scores_gemm_post(tmp, m.sel_scores, nb, active, m.max_blocks,
+                                                                            h > 0, m.cs);
+                            }
+                            strata::kernels::qsa_block_scores_gemm_tail(st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
+                                                                        m.max_blocks, m.sel_scores, m.cs);
+                            scored = true;
+                        }
+                        if (!scored)
                             strata::kernels::qsa_block_scores(st.idx_pooled, st.idx_dead, m.q_idx + t0 * 512, steps0, nb,
                                                               m.max_blocks, s, m.sel_scores, m.cs, active);
+                        pt.mark(kPfQsaSelTopk, cs);
                         strata::kernels::qsa_block_topk(m.sel_scores, steps0, nb, m.max_blocks, m.cap, s,
                                                         m.sel_ids + t0 * m.cap, m.cs);
+                        pt.mark(kPfQsaSel, cs);
                     }
                     // MAYA_SEL_OVERLAP (debug, D-1's question): how much do neighbouring queries' selections share?
                     // Per tile of 16 queries: the union of their selected cells against the sum of their widths.
@@ -1931,7 +2005,41 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             m.mmq_ctx->run(dn, m.cs);
                             return true;
                         }
-                        const int q = (int) (j % DQ);
+                        const int64_t ds = dq_seq++;
+                        const int q = (int) (ds % DQ);
+                        if (deq_ov) {
+                            // the dequant on its own stream, double-buffered: the F16 copy of expert j+1 is written
+                            // while the muBLAS products of expert j run on the compute stream
+                            if (ds >= DQ) cudaStreamWaitEvent(m.dq, m.dq_free[q], 0);
+                            if (slot >= 0) cudaStreamWaitEvent(m.dq, m.copied[slot], 0);   // the blob's copy is done
+                            if (lay.native) {
+                                const auto& f = lay.fmt[(size_t) l];
+                                if (f.mixed())
+                                    strata::kernels::iq_dequant_gu_f16_mixed(f.gu_type, f.u_type, blob_dev, blob_dev + f.up_off,
+                                                                             f.n_ff, f.n_embd, m.dq_gu[q], m.dq);
+                                else
+                                    strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
+                                                                       m.dq_gu[q], m.dq);
+                                cudaEventRecord(m.dq_gu_ready[q], m.dq);
+                                strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, g.n_embd * g.n_ff, m.dq_d[q], m.dq);
+                            } else {
+                                blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.dq);
+                                cudaEventRecord(m.dq_gu_ready[q], m.dq);
+                            }
+                            cudaEventRecord(m.dq_d_ready[q], m.dq);
+                            const int64_t o0 = m.off[(size_t) e], ne = m.cnt[(size_t) e];
+                            cudaStreamWaitEvent(m.cs, m.dq_gu_ready[q], 0);
+                            pt.mark(kPfGemmGU, cs);
+                            m.gemm.f16(m.Xs + o0 * N, m.dq_gu[q], m.GU + o0 * 1280, ne, 1280, N);
+                            swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+                            pt.mark(kPfGemmD, cs);
+                            cudaStreamWaitEvent(m.cs, m.dq_d_ready[q], 0);
+                            // the blob is no longer read once both dequant kernels finished (the down one reads it too)
+                            if (slot >= 0) cudaEventRecord(m.used[slot], m.cs);
+                            m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
+                            cudaEventRecord(m.dq_free[q], m.cs);   // the slot is free after the down product
+                            return true;
+                        }
                         if (lay.native) {
                             // plan v0.3 P6: a native pack's layer, dequantized by llama.cpp's own formulas
                             const auto& f = lay.fmt[(size_t) l];
@@ -1941,7 +2049,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             else
                                 strata::kernels::iq_dequant_gu_f16(f.gu_type, blob_dev, blob_dev + f.up_off, f.n_ff, f.n_embd,
                                                                    m.dq_gu[q], m.cs);
-                            strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, f.n_embd * f.n_ff, m.dq_d[q], m.cs);
+                            strata::kernels::iq_dequant_f16(f.d_type, blob_dev + f.down_off, g.n_embd * g.n_ff, m.dq_d[q], m.cs);
                         } else {
                             blob_dequant_f16(blob_dev, m.dq_gu[q], m.dq_d[q], m.cs);
                         }

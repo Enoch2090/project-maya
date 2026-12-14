@@ -33,6 +33,12 @@ public:
     void f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldy = 0,
              float beta = 0.0f);
 
+    /// Y[T, N] (fp32) = X[T, K] . W[N, K]^T with FP32 operands (row strides ldx / ldw; ldx = 0: K).
+    /// The QSA indexer's block scores: a dense GEMM reads the pooled keys and the queries once per batch where the
+    /// warp kernel re-reads both for every (query, block) pair.  FP32 arithmetic, not the warp kernel's order.
+    void f32(const float* X, const float* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldx = 0,
+             int64_t ldw = 0, int64_t ldy = 0);
+
     /// W given as native GGUF blocks of `ggml_type`, dequantized to FP16 in the scratch, X in FP16.
     void native(const uint16_t* X, int ggml_type, const void* W_blocks, float* Y, int64_t T, int64_t N, int64_t K,
                 int64_t ldy = 0, float beta = 0.0f);
