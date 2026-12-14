@@ -558,6 +558,12 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP OR STRATA_ENABLE_MUSA)
     add_executable(qsa_prompt_attn_parity src/kernels/qsa_prompt_attn_parity.cpp)
     target_include_directories(qsa_prompt_attn_parity PRIVATE ${_strata_gpu_include_directories})
     target_link_libraries(qsa_prompt_attn_parity PRIVATE strata_kernels ${_strata_gpu_runtime_target})
+    # the MUSA dense-base prompt attention path against the FP32 decode kernel (GPU, synthetic, no model)
+    if(STRATA_ENABLE_MUSA)
+      add_executable(qsa_dense_parity src/prefill/qsa_dense_parity.cpp)
+      target_include_directories(qsa_dense_parity PRIVATE ${_strata_gpu_include_directories})
+      target_link_libraries(qsa_dense_parity PRIVATE strata_prefill strata_kernels ${_strata_gpu_runtime_target})
+    endif()
   endif()
   # the Volta grouped-WMMA prompt experts (MAYA_PF_WMMA) against a double reference over the same FP16 weights
   # (GPU, synthetic, no model); skips with 77 below sm_70
