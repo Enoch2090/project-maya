@@ -57,16 +57,17 @@ __device__ __forceinline__ float warp_max(float value) {
 }
 __launch_bounds__(256, 1)
 __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
-                      float* __restrict__ weights) {
-    // Preserve the pinned 32x8 block geometry; only row zero is active here.
-    // blockIdx.x = the token (a multi-token launch; 0 for the single one)
-    logits += (size_t) blockIdx.x * 512; ids += (size_t) blockIdx.x * 10; weights += (size_t) blockIdx.x * 10;
-    if (threadIdx.y != 0) return;
-    const int lane = threadIdx.x;
+                      float* __restrict__ weights, int n_tok) {
+    // One warp a token; the multi-token call packs all tokens into ONE 256-thread block (32 threads a token
+    // measured ~0.11 ms a layer on MUSA - 8 blocks of one 32-lane sub-warp).  The per-token lane mapping, the
+    // 16 values a lane holds, the shuffles and the arithmetic are unchanged.
+    const int token = int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    if (token >= n_tok) return;
+    logits += (size_t) token * 512; ids += (size_t) token * 10; weights += (size_t) token * 10;
     float values[16];
 #pragma unroll
     for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
-    __syncthreads();
     float maximum = -INFINITY;
 #pragma unroll
     for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
@@ -84,6 +85,7 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
         if (__isnanf(values[i])) values[i] = -FLT_MAX;
     }
     float selected = 0.0f, selected_sum = 0.0f;
+#pragma unroll
     for (int rank = 0; rank < 10; ++rank) {
         float best = values[0];
         int expert = lane;
@@ -97,8 +99,13 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
             const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
             if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
         }
-        if ((expert & 31) == lane) {
-            values[expert / 32] = -INFINITY;
+        const int wl = expert & 31, wi = expert >> 5;
+        if (wl == lane) {
+            // Constant indices only: a dynamic `values[expert / 32]` put the whole array in local memory, and the
+            // ten rank passes then cost 0.11 ms a layer for eight warps of work.
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == wi) values[i] = -INFINITY;
             ids[rank] = expert;
             // Deliberately accumulate by WINNING EXPERT lane, not output rank.
             // Multiple selected experts in one lane add in selection order.
@@ -126,7 +133,7 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
         || overlap(ids, 10 * 4, weights, 10 * 4))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<<<1, route_block(), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    route<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, 1);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -134,7 +141,8 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    route<<<(unsigned) n_tok, route_block(), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    if (n_tok <= 8) route<<<1, (unsigned) (32 * n_tok), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    else route<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

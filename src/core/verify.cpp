@@ -197,6 +197,7 @@ Verifier::~Verifier() {
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
     if (prof_shared_) cudaFree(prof_shared_);
+    if (prof_hc_) cudaFree(prof_hc_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_};
     for (void* h : hosts)
@@ -385,6 +386,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
             cudaMemset(prof_shared_, 0, (size_t) g.n_layers * 8 * 8);
             prof_sh_h_.assign((size_t) g.n_layers * 8, 0);
         } else { cudaGetLastError(); prof_shared_ = nullptr; }
+        if (prof_on_ && cudaMalloc((void**) &prof_hc_, (size_t) g.n_layers * 8 * 8) == cudaSuccess) {
+            cudaMemset(prof_hc_, 0, (size_t) g.n_layers * 8 * 8);
+            prof_hc_h_.assign((size_t) g.n_layers * 8, 0);
+        } else { cudaGetLastError(); prof_hc_ = nullptr; }
     }
     Bump real;
     real.base = (uint8_t*) arena_;
@@ -643,8 +648,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             static const bool hc_split = [] { const char* v = std::getenv("MAYA_HC_SPLIT"); return v == nullptr || v[0] != '0'; }();
             if (!hc_split)
                 for (int t = 0; t < n; ++t) fa[t].partial = nullptr;
-            fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
-                                (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+            // stamps: half 0 uses prof_ + l*32+27 (norm, down-split, down-reduce); half 1 uses prof_hc_ + l*8
+            // (norm, down-split, down-reduce) so its third stamp is not past the layer's 32-slot block.
+            unsigned long long* sb = nullptr;
+            int si0 = 0;
+            if (prof_on_ && grp == 0) {
+                if (half == 0) { sb = prof_; si0 = (int) (l * kProfPer + 27); }
+                else if (prof_hc_ != nullptr) { sb = prof_hc_ + (size_t) l * 8; si0 = 0; }
+            }
+            fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, sb, si0);
+        };
+        auto hc_stamp = [&](int k) {   // hc1 up / router / plan / doorbell: prof_hc_ slots 3..7
+            if (prof_on_ && grp == 0 && prof_hc_ != nullptr) gpu_stamp(prof_hc_, (int) (l * 8 + k), cs);
         };
         gr_read_group(0, pending, inj2_, inj_);
         stamp(l, 1, grp);
@@ -831,6 +846,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         stamp(l, 16, grp);
         if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: pre l=%lld A (mixer done)\n", (long long) l);
         gr_read_group(1, true, inj_, inj2_);
+        hc_stamp(3);   // hc1 up done
         // the window's rows routed in 2 launches (one router GEMV reading the weight once, one
         // top-10) instead of 2 per token; every row's arithmetic is the single-token call's (MAYA_DEC_BATCH=0: old)
         const WeightRef* w_router = v.get("ffn_gate_inp.weight");
@@ -838,7 +854,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             try {
                 bf16_gemv_fp32_mmvf_multi(mixed_ + tb * N, N, (const uint16_t*) w_router->data, logits_ + tb * NE, NE, N,
                                           NE, n, cs);
+                hc_stamp(4);   // router GEMV done
                 native_router_top10_multi(logits_ + tb * NE, ids_ + tb * K, w_ + tb * K, n, cs);
+                hc_stamp(5);   // router top-10 done
             } catch (const std::exception& e) { err = "verify router: " + std::string(e.what()); return false; }
         } else
         for (int t = tb; t < te; ++t) {
@@ -856,10 +874,12 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                           hits_.cache_base, slot_off_d_, (long long) hits_.blob,
                           plan_ + (size_t) grp * (size_t) (plan_i32_ + 16), (long long) max_t_ * K, skip_ + grp,
                           (uint32_t) ((l - (int64_t) seg_first_layer_) * G + grp + 1), cs);   // from the window's first layer, as the host counts
+        hc_stamp(6);   // resident_plan done
         if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: post l=%lld resident_plan ok\n", (long long) l);
         if (!no_doorbell_)   // (all resident: the device plan covers every group, nothing waits for the host)
             doorbell_publish(xm, ids_ + tb * K, w_ + tb * K, (int64_t) n * N, (int64_t) n * K, m_x_ + tb * N,
                              m_ids_ + tb * K, m_w_ + tb * K, m_seq_, cs);
+        hc_stamp(7);   // doorbell done
         if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: post l=%lld doorbell ok\n", (long long) l);
         stamp(l, 17, grp);
         {
@@ -1106,21 +1126,46 @@ std::string Verifier::profile_report() {
     }
     std::snprintf(b, sizeof b, " | total %.2f ms/window over %lld windows", total * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_, (long long) prof_windows_);
     out += b;
+    int ng[2] = {0, 0};   // this stage's GDN / QSA layers
+    for (int64_t l = lb_; l < le_ && l < g_->n_layers; ++l) ++ng[is_qsa_layer(*g_, l) ? 1 : 0];
+    const double per_k = g_prof_ns_per_cycle / 1e6 / (double) prof_windows_;
     if (prof_shared_ != nullptr) {   // the shared expert block, per layer (ms): the steps inside s17..s18
         static const char* sn[8] = {"quant", "gate", "up", "swiglu", "down", "gate_dot", "scale", "tail"};
         for (int k = 0; k < 2; ++k) {
+            if (ng[k] == 0) continue;
             double sum = 0;
             for (int i = 0; i < 8; ++i) sum += prof_sh_sum_[k][i];
             if (sum <= 0) continue;
             out += k == 0 ? " | shared GDN (ms/layer):" : " | shared QSA (ms/layer):";
             for (int i = 0; i < 8; ++i) {
-                std::snprintf(b, sizeof b, " %s %.3f", sn[i], prof_sh_sum_[k][i] * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_);
+                std::snprintf(b, sizeof b, " %s %.3f", sn[i], prof_sh_sum_[k][i] * per_k / (double) ng[k]);
                 out += b;
             }
-            std::snprintf(b, sizeof b, " = %.3f", sum * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_);
+            std::snprintf(b, sizeof b, " = %.3f", sum * per_k / (double) ng[k]);
             out += b;
         }
         for (auto& r : prof_sh_sum_) for (double& d : r) d = 0;
+    }
+    if (prof_hc_ != nullptr) {   // HC read + router, per layer (ms): hc0 from prof_ 27/28/29, hc1..doorbell from prof_hc_
+        static const char* hn[8] = {"norm", "down", "reduce", "up", "router_gemv", "router_top10", "plan", "doorbell"};
+        for (int k = 0; k < 2; ++k) {
+            if (ng[k] == 0) continue;
+            double sum = 0;
+            for (int i = 0; i < 8; ++i) sum += prof_hc_sum_[k][i];
+            double hc0 = prof_sum_[k][27] + prof_sum_[k][28] + prof_sum_[k][29];
+            if (sum + hc0 <= 0) continue;
+            out += k == 0 ? " | hc/router GDN (ms/layer):" : " | hc/router QSA (ms/layer):";
+            std::snprintf(b, sizeof b, " hc0 norm %.3f down %.3f up %.3f |", prof_sum_[k][27] * per_k / (double) ng[k],
+                          prof_sum_[k][28] * per_k / (double) ng[k], prof_sum_[k][29] * per_k / (double) ng[k]);
+            out += b;
+            for (int i = 0; i < 8; ++i) {
+                std::snprintf(b, sizeof b, " %s %.3f", hn[i], prof_hc_sum_[k][i] * per_k / (double) ng[k]);
+                out += b;
+            }
+            std::snprintf(b, sizeof b, " = %.3f", (sum + hc0) * per_k / (double) ng[k]);
+            out += b;
+        }
+        for (auto& r : prof_hc_sum_) for (double& d : r) d = 0;
     }
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
@@ -1715,6 +1760,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         }
         auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
         auto ats = [&](int64_t l, int i) { return prof_sh_h_[(size_t) (l * 8 + i)]; };
+        auto ath = [&](int64_t l, int i) { return prof_hc_h_[(size_t) (l * 8 + i)]; };
+        if (prof_hc_ != nullptr) {
+            cudaMemcpy(prof_hc_h_.data(), prof_hc_, prof_hc_h_.size() * 8, cudaMemcpyDeviceToHost);
+            if (g_profdump != nullptr)
+                for (int64_t l = lb_; l < le_ && l < L; ++l)
+                    for (int i = 0; i < 8; ++i)
+                        std::fprintf(g_profdump, "H %lld %d %llu\n", (long long) l, i,
+                                     (unsigned long long) prof_hc_h_[(size_t) (l * 8 + i)]);
+        }
         if (prof_shared_ != nullptr) {
             cudaMemcpy(prof_sh_h_.data(), prof_shared_, prof_sh_h_.size() * 8, cudaMemcpyDeviceToHost);
             if (g_profdump != nullptr)
@@ -1737,6 +1791,15 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 for (int i = 1; i < 9; ++i) {
                     if (dst[i] == 0 || dst[i] < src[i]) continue;
                     prof_sh_sum_[kind][map[i]] += (double) (dst[i] - src[i]);
+                }
+            }
+            if (prof_hc_ != nullptr) {   // s16 -> hc1 norm, down, reduce, up -> router gemv, top10 -> plan, doorbell -> s17
+                unsigned long long prevh = at(l, 16);
+                for (int k = 0; k < 8; ++k) {
+                    const unsigned long long x = ath(l, k);
+                    if (x == 0 || x < prevh) continue;   // T=1 layers take the per-token router path: no gemv/top10 stamps
+                    prof_hc_sum_[kind][k] += (double) (x - prevh);
+                    prevh = x;
                 }
             }
             unsigned long long prev = at(l, 0);

@@ -119,6 +119,78 @@ __global__ void bf16_f32_mmvf_multi_kernel(const float* __restrict__ x, int64_t 
             if (k < n_tok) y[(size_t) k * ldy + blockIdx.x] = acc[k];
 }
 
+// ROWS output rows a block: the activation row (8 tokens x n_in floats) is read once and reused by every row, so
+// the router's [512, 2560] x 8 batch reads 80 KB of activations 128 times instead of 512 (40 MB -> 10 MB of L2
+// traffic).  Every row keeps the single-row kernel's pair partition, ordered FMAs and warp/block reductions, so
+// each output is bit-identical to it.
+template <int BLOCK_SIZE, int NT, int ROWS>
+__global__ void bf16_f32_mmvf_multi_rows_kernel(const float* __restrict__ x, int64_t ldx, const uint16_t* __restrict__ w,
+                                               float* __restrict__ y, int64_t ldy, int n_in, int n_tok, int n_out) {
+    const int t = threadIdx.x;
+    const int row0 = int(blockIdx.x) * ROWS;
+    __shared__ float partials[ROWS][NT][32];
+    if constexpr (BLOCK_SIZE > 32) {
+        if (t < 32)
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) partials[r][k][t] = 0.0f;
+        __syncthreads();
+    }
+    float acc[ROWS][NT];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = 0.0f;
+    for (int pair = t; pair < n_in / 2; pair += BLOCK_SIZE) {
+        float2 input[NT];
+#pragma unroll
+        for (int k = 0; k < NT; ++k)
+            if (k < n_tok) input[k] = reinterpret_cast<const float2*>(x + (size_t) k * ldx)[pair];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = row0 + r;
+            if (row < n_out) {
+                const uint32_t weight = reinterpret_cast<const uint32_t*>(w + (size_t) row * n_in)[pair];
+                const float w0 = f32_from_bf16((uint16_t) weight), w1 = f32_from_bf16((uint16_t) (weight >> 16));
+#pragma unroll
+                for (int k = 0; k < NT; ++k) {
+                    if (k < n_tok) {
+                        acc[r][k] = __fmaf_rn(w0, input[k].x, acc[r][k]);
+                        acc[r][k] = __fmaf_rn(w1, input[k].y, acc[r][k]);
+                    }
+                }
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(acc[r][k]);
+    if constexpr (BLOCK_SIZE > 32) {
+        if ((t & 31) == 0)
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) partials[r][k][t / 32] = acc[r][k];
+        __syncthreads();
+        if (t < 32)
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+                for (int k = 0; k < NT; ++k) acc[r][k] = mmvf_warp_sum(partials[r][k][t]);
+    }
+    if (t == 0)
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = row0 + r;
+            if (row < n_out)
+#pragma unroll
+                for (int k = 0; k < NT; ++k)
+                    if (k < n_tok) y[(size_t) k * ldy + row] = acc[r][k];
+        }
+}
+
 int mmvf_block_size(int64_t n_in) {
     int best = 32;
     int64_t best_iterations = (n_in + 63) / 64;
@@ -144,11 +216,34 @@ void bf16_gemv_fp32_mmvf_multi(const float* x, int64_t ldx, const uint16_t* w, f
 #define STRATA_MMVF_M(N) case N: \
     if (n_tok <= 4) bf16_f32_mmvf_multi_kernel<N, 4><<<(unsigned) n_out, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok); \
     else bf16_f32_mmvf_multi_kernel<N, 8><<<(unsigned) n_out, N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok); break
+#define STRATA_MMVF_R(N) case N: { \
+    if (rows == 2) { \
+        if (n_tok <= 4) bf16_f32_mmvf_multi_rows_kernel<N, 4, 2><<<(unsigned) ((n_out + 1) / 2), N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+        else bf16_f32_mmvf_multi_rows_kernel<N, 8, 2><<<(unsigned) ((n_out + 1) / 2), N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+    } else if (rows == 8) { \
+        if (n_tok <= 4) bf16_f32_mmvf_multi_rows_kernel<N, 4, 8><<<(unsigned) ((n_out + 7) / 8), N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+        else bf16_f32_mmvf_multi_rows_kernel<N, 8, 8><<<(unsigned) ((n_out + 7) / 8), N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+    } else { \
+        if (n_tok <= 4) bf16_f32_mmvf_multi_rows_kernel<N, 4, 4><<<(unsigned) ((n_out + 3) / 4), N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+        else bf16_f32_mmvf_multi_rows_kernel<N, 8, 4><<<(unsigned) ((n_out + 3) / 4), N, 0, st>>>(x, ldx, w, y, ldy, (int) n_in, n_tok, (int) n_out); \
+    } \
+    break; }
+    // MAYA_BF16_MULTI_ROWS: output rows a block (1 = the old one-row-a-block kernel, 2/4/8); rows>1 only for n_out>=64
+    // Default 1: the ROWS=4 layout measured 0.229 ms against 0.074 ms for one row a block (a 4x8 accumulator
+    // spills on this compiler); MAYA_BF16_MULTI_ROWS=2/4/8 keeps it for a re-test on another compiler.
+    static const int rows = [] { const char* v = std::getenv("MAYA_BF16_MULTI_ROWS"); return v != nullptr ? std::atoi(v) : 1; }();
+    if (rows > 1 && n_out >= 64) {
+        switch (mmvf_block_size(n_in)) {
+            STRATA_MMVF_R(32); STRATA_MMVF_R(64); STRATA_MMVF_R(96); STRATA_MMVF_R(128);
+            STRATA_MMVF_R(160); STRATA_MMVF_R(192); STRATA_MMVF_R(224); STRATA_MMVF_R(256);
+        }
+    } else
     switch (mmvf_block_size(n_in)) {
         STRATA_MMVF_M(32); STRATA_MMVF_M(64); STRATA_MMVF_M(96); STRATA_MMVF_M(128);
         STRATA_MMVF_M(160); STRATA_MMVF_M(192); STRATA_MMVF_M(224); STRATA_MMVF_M(256);
     }
 #undef STRATA_MMVF_M
+#undef STRATA_MMVF_R
     const cudaError_t result = cudaGetLastError();
     if (result != cudaSuccess)
         throw std::runtime_error(std::string("bf16_gemv_fp32_mmvf_multi launch: ") + cudaGetErrorString(result));

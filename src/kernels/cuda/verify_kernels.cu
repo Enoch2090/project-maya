@@ -725,15 +725,19 @@ __global__ void wait_flag_ge_kernel(const volatile uint32_t* flag, uint32_t valu
 }  // namespace
 
 namespace {
+// One warp builds the plan in shared memory and the whole block writes it out: the old single-thread version read
+// ids[] and wrote dst[]/tok[]/ptr[] in global memory in an O(n^2) loop (80 entries, ~60 groups: 0.28 ms a layer,
+// the largest item of the HC read + router path).  Content and order are the host loop's: groups in first-
+// occurrence order, a group's entries ascending.
 __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                      uint32_t ring) {
-    // one thread: at most kVerifyMaxT * 10 entries, the host's exact loop
-    for (int i = 0; i < n; ++i) {
-        const int32_t e = ids[i];
-        if (e < 0 || e >= n_expert || res[e] < 0) { *skip = 0; return; }
-    }
+    __shared__ int32_t s_ids[128], s_slot[128], g_cnt[128], g_start[129], g_entry[128], crs[128], g_slot[128];
+    __shared__ int32_t e_dst[128], e_tok[128];
+    __shared__ int16_t g_of[1024];        // expert -> group index (the expert count is 512 here)
+    __shared__ int32_t s_groups;
+    const int t = threadIdx.x;
     int32_t* counts = pl;
     int32_t* start = pl + 4;
     int32_t* dst = start + capx + 1;
@@ -741,30 +745,57 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
     unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
     int32_t* start2 = pl + ptr_off + 4 * capx;
-    int groups = 0, entries = 0;
-    for (int i0 = 0; i0 < n; ++i0) {
-        bool first = true;
-        for (int j = 0; j < i0; ++j) if (ids[j] == ids[i0]) { first = false; break; }
-        if (!first) continue;
-        const int32_t slot = res[ids[i0]];
-        ptr[groups] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
-        start[groups] = entries;
-        for (int i = i0; i < n; ++i)
-            if (ids[i] == ids[i0]) {
-                // an entry belongs to i0's group when its first occurrence is i0: the same expert id
-                dst[entries] = i;
-                tok[entries] = i / k;
-                ++entries;
-            }
-        ++groups;
+    if (n <= 0 || n > 128 || n_expert > 1024) {
+        if (t == 0) { counts[0] = 0; counts[1] = 0; counts[2] = 0; start[0] = 0; start2[0] = 0; *skip = 0; }
+        return;
     }
-    start[groups] = entries;
-    start2[0] = entries;
-    counts[0] = groups;
-    counts[1] = entries;
-    counts[2] = 0;
-    __threadfence();
-    *skip = ring;
+    bool bad = false;
+    for (int i = t; i < n; i += blockDim.x) {
+        const int32_t e = ids[i];
+        const int32_t s = (e >= 0 && e < n_expert) ? res[e] : -1;
+        s_ids[i] = e; s_slot[i] = s;
+        if (s < 0) bad = true;
+    }
+    for (int e = t; e < n_expert; e += blockDim.x) g_of[e] = -1;
+    __syncthreads();
+    if (__syncthreads_or(bad)) { if (t == 0) *skip = 0; return; }
+    if (t == 0) {
+        int groups = 0;
+        for (int i = 0; i < n; ++i) {
+            const int32_t e = s_ids[i];
+            int g = g_of[e];
+            if (g < 0) { g = groups; g_of[e] = (int16_t) g; g_cnt[g] = 0; g_slot[g] = s_slot[i]; ++groups; }
+            g_entry[i] = g;
+            ++g_cnt[g];
+        }
+        int sum = 0;
+        for (int g = 0; g < groups; ++g) { g_start[g] = sum; crs[g] = sum; sum += g_cnt[g]; }
+        g_start[groups] = sum;
+        for (int i = 0; i < n; ++i) {
+            const int g = g_entry[i];
+            const int pos = crs[g]++;
+            e_dst[pos] = i;
+            e_tok[pos] = i / k;
+        }
+        s_groups = groups;
+    }
+    __syncthreads();
+    const int groups = s_groups;
+    for (int i = t; i < n; i += blockDim.x) { dst[i] = e_dst[i]; tok[i] = e_tok[i]; }
+    for (int g = t; g < groups; g += blockDim.x) {
+        const uint32_t slot = (uint32_t) g_slot[g];
+        start[g] = g_start[g];
+        ptr[g] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+    }
+    if (t == 0) {
+        counts[0] = groups; counts[1] = n; counts[2] = 0;
+        start[groups] = n;
+        start2[0] = n;
+    }
+    // No __threadfence: the plan and *skip are consumed by the next kernels in this stream (wait_flag_ge_or, the
+    // grouped expert kernel), and kernel completion already publishes every write to them.
+    __syncthreads();
+    if (t == 0) *skip = ring;
 }
 __global__ void record_u32x3_kernel(const volatile uint32_t* a, const volatile uint32_t* b, const volatile uint32_t* c,
                                         uint32_t* out) {
@@ -795,8 +826,9 @@ __global__ void copy_or_zero_kernel(float4* __restrict__ dst, const volatile flo
 void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_layer, int n_expert,
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream) {
-    resident_plan_kernel<<<1, 1, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base, slot_off,
-                                                             blob, plan, capx, skip, ring);
+    // 128 threads: a physical warp on MUSA is 128 lanes; a 64-thread block measured ~0.10 ms for this kernel.
+    resident_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base,
+                                                              slot_off, blob, plan, capx, skip, ring);
     check("resident_plan");
 }
 void record_u32x3(const uint32_t* a, const uint32_t* b, const uint32_t* c, uint32_t* out, void* stream) {
