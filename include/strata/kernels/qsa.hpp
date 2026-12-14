@@ -363,4 +363,11 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
                     const KvHostPools* host = nullptr);
 
+/// `n_tok` tokens at once: token t's step record is steps + t*kStepCount and its rows are kcur/vcur + t*N.
+/// Grid (heads*dim/threads, n_tok), so each token's cell is written by the same thread with the same fp16
+/// conversion as the single-token call; the cells are distinct, so the result is bitwise the loop of calls.
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
+                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream,
+                     const KvHostPools* host = nullptr, int n_tok = 1);
+
 }  // namespace strata::kernels

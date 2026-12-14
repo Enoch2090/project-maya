@@ -184,6 +184,81 @@ __global__ void append_tail(const float* __restrict__ raw, int64_t n, int64_t p0
     if (cell < p0) return;
     tail[s * D + d] = __half2float(__float2half_rn(raw[(cell - p0) * D + d]));
 }
+// ---- C-3: the batch with the position on the DEVICE.  The position of the batch's first cell is read from
+// p0_dev, so a captured window graph replays the right cells; the completed-block range is derived on the device
+// (the grid is the host constant n, one block per possible completion).  The arithmetic is append_first /
+// append_blocks / append_tail's, in that order, so the buffers match n calls of append in order.
+__global__ void append_first_dev(const float* __restrict__ raw, const int32_t* __restrict__ p0_dev,
+                                 const float* __restrict__ gamma, float epsilon, float* __restrict__ dead,
+                                 float* __restrict__ pooled, float theta_scale, const int32_t* mtab) {
+    if (__ldg(p0_dev) != 0) return;
+    const int d = threadIdx.x;
+    __shared__ float values[D];
+    __shared__ float partials[32];
+    float mean = 0.0f;
+    if (d < D) {
+        const float incoming = __half2float(__float2half_rn(raw[d]));
+        float sum = incoming;
+#pragma unroll
+        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, incoming);
+        mean = __fmaf_rn(0.25f, sum, 0.0f);
+    }
+    const float square_sum = norm_scale(mean, partials, d);
+    const float scale = rsqrtf(square_sum / D + epsilon);
+    if (d < D) values[d] = scale * mean * gamma[d];
+    __syncthreads();
+    if (d >= D) return;
+    const float y = pooled_value(values, d, 0, theta_scale, mtab, true);
+    pooled[d] = y;
+    dead[d] = y;
+}
+__global__ void append_blocks_dev(const float* __restrict__ raw, int64_t n, const int32_t* __restrict__ p0_dev,
+                                  int pos_base, const float* __restrict__ gamma, float epsilon,
+                                  const float* __restrict__ tail, const float* __restrict__ dead,
+                                  float* __restrict__ pooled, int32_t* __restrict__ block_pos, float theta_scale,
+                                  const int32_t* mtab) {
+    const int64_t p0 = (int64_t) __ldg(p0_dev);
+    const int64_t first = p0 <= R - 1 ? 0 : (p0 - (R - 1) + R - 1) / R;
+    const int64_t last_cell = p0 + n - 1;
+    const int64_t hi = last_cell >= R - 1 ? (last_cell - (R - 1)) / R : -1;
+    const int64_t b = first + blockIdx.x;
+    if (b > hi) return;
+    const int d = threadIdx.x;
+    __shared__ float values[D];
+    __shared__ float partials[32];
+    float mean = 0.0f;
+    if (d < D) {
+        auto key = [&](int j) -> float {
+            const int64_t cell = b * R + j;
+            return cell >= p0 ? __half2float(__float2half_rn(raw[(cell - p0) * D + d])) : tail[j * D + d];
+        };
+        float sum = key(0);
+#pragma unroll
+        for (int j = 1; j < R; ++j) sum = __fadd_rn(sum, key(j));
+        mean = __fmaf_rn(0.25f, sum, 0.0f);
+    }
+    const float square_sum = norm_scale(mean, partials, d);
+    const float scale = rsqrtf(square_sum / D + epsilon);
+    if (d < D) values[d] = scale * mean * gamma[d];
+    __syncthreads();
+    if (d >= D) return;
+    const int rope_pos = pos_base + R * (int) b;
+    pooled[std::size_t(b) * D + d] = pooled_value(values, d, rope_pos, theta_scale, mtab, false);
+    if (b == hi) {
+        pooled[std::size_t(b + 1) * D + d] = dead[d];
+        if (d == 0) *block_pos = rope_pos;
+    }
+}
+__global__ void append_tail_dev(const float* __restrict__ raw, int64_t n, const int32_t* __restrict__ p0_dev,
+                                float* __restrict__ tail) {
+    const int s = blockIdx.x, d = threadIdx.x;
+    if (d >= D) return;
+    const int64_t p0 = (int64_t) __ldg(p0_dev);
+    const int64_t last = p0 + n - 1;
+    int64_t cell = last - ((last % R) - s + R) % R;
+    if (cell < p0) return;
+    tail[s * D + d] = __half2float(__float2half_rn(raw[(cell - p0) * D + d]));
+}
 struct Span { const void* p; std::size_t n; };
 void validate(Span s) {
     const auto p = reinterpret_cast<std::uintptr_t>(s.p);
@@ -237,6 +312,25 @@ void native_qsa_indexer_append_batch(const float* raw, int64_t n, int64_t p0, in
                                                                        b.dead, b.pooled, b.block_pos, first, hi,
                                                                        theta_scale, mtab);
     append_tail<<<R - 1, D, 0, st>>>(raw, n, p0, b.tail);
+    const auto error = cudaGetLastError();
+    if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
+}
+void native_qsa_indexer_append_batch_step(const float* raw, const int32_t* p0_dev, int64_t n, int32_t pos_base,
+                                          const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                                          const QsaShapes& s, int64_t max_cells, float freq_base, void* stream) {
+    if (n <= 0) return;
+    if (!stream || !p0_dev || s.idx_dim != D || s.idx_block != R || s.n_rot != ROT || n > INT32_MAX ||
+        max_cells < 1 || max_cells > INT32_MAX || pos_base < 0 || pos_base % R ||
+        int64_t(pos_base) + max_cells > INT32_MAX || !std::isfinite(epsilon) || epsilon <= 0.0f ||
+        !std::isfinite(freq_base) || freq_base <= 1.0f)
+        throw std::invalid_argument("native QSA indexer (batch, device pos): bad geometry or parameters");
+    const float theta_scale = powf(freq_base, -2.0f / ROT);
+    const cudaStream_t st = static_cast<cudaStream_t>(stream);
+    const int32_t* mtab = mrope_table();
+    append_first_dev<<<1, THREADS, 0, st>>>(raw, p0_dev, gamma, epsilon, b.dead, b.pooled, theta_scale, mtab);
+    append_blocks_dev<<<(unsigned) n, THREADS, 0, st>>>(raw, n, p0_dev, pos_base, gamma, epsilon, b.tail, b.dead,
+                                                        b.pooled, b.block_pos, theta_scale, mtab);
+    append_tail_dev<<<R - 1, D, 0, st>>>(raw, n, p0_dev, b.tail);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }

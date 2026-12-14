@@ -141,6 +141,33 @@ __global__ void kv_append_kernel(uint16_t* __restrict__ k_pool, uint16_t* __rest
     }
 }
 
+// `kv_append_kernel` for a window's rows: blockIdx.y is the token, its step record and rows are indexed by it.
+// Same per-thread work as the single-token kernel (same fp16 conversion, same page/row arithmetic), the cells
+// are distinct, so the output is bitwise the loop of single-token launches - one launch instead of n.
+__global__ void kv_append_multi_kernel(uint16_t* __restrict__ k_pool, uint16_t* __restrict__ v_pool,
+                                       const int32_t* __restrict__ table, const int32_t* __restrict__ steps,
+                                       const float* __restrict__ kcur, const float* __restrict__ vcur, int kv_heads,
+                                       int head_dim, int page_size, KvHostPools host, int n_tok) {
+    const int tok = blockIdx.y;
+    const long long pos = (long long) __ldg(steps + (size_t) tok * kStepCount + kStepPos);
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= kv_heads * head_dim) return;
+    const int h = i / head_dim, d = i - h * head_dim;
+    const float* kc = kcur + (size_t) tok * (size_t) (kv_heads * head_dim);
+    const float* vc = vcur + (size_t) tok * (size_t) (kv_heads * head_dim);
+    const long long page = (long long) table[pos / page_size];
+    if (page >= 0) {
+        const long long row = (page * kv_heads + h) * page_size + (pos % page_size);
+        k_pool[row * head_dim + d] = f16_from_f32(kc[i]);
+        v_pool[row * head_dim + d] = f16_from_f32(vc[i]);
+    }
+    if (host.k_pool != nullptr) {
+        const long long row = ((pos / page_size) * kv_heads + h) * page_size + (pos % page_size);
+        host.k_pool[row * head_dim + d] = f16_from_f32(kc[i]);
+        host.v_pool[row * head_dim + d] = f16_from_f32(vc[i]);
+    }
+}
+
 // ================= 2. indexer_key_append =================
 
 /// Appends the raw key, and on a block completion pools AND ROTATES the pooled row.  One thread per indexer
@@ -592,6 +619,20 @@ void kv_append_step(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_tabl
     kv_append_kernel<<<grid_for(n, THREADS), THREADS, 0, (cudaStream_t) stream>>>(
         k_pool, v_pool, page_table, step, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
         host ? *host : KvHostPools{});
+    check_launch("kv_append");
+    if (stream == nullptr) check_sync("kv_append");
+}
+
+void kv_append_steps(uint16_t* k_pool, uint16_t* v_pool, const int32_t* page_table, const int32_t* steps,
+                     const float* kcur, const float* vcur, const QsaShapes& s, void* stream, const KvHostPools* host,
+                     int n_tok) {
+    validate(s, "kv_append");
+    if (steps == nullptr) fail("kv_append: step is null");
+    if (n_tok <= 0) return;
+    const long long n = s.n_head_kv * s.head_dim;
+    kv_append_multi_kernel<<<dim3(grid_for(n, THREADS), (unsigned) n_tok), THREADS, 0, (cudaStream_t) stream>>>(
+        k_pool, v_pool, page_table, steps, kcur, vcur, (int) s.n_head_kv, (int) s.head_dim, (int) s.page_size,
+        host ? *host : KvHostPools{}, n_tok);
     check_launch("kv_append");
     if (stream == nullptr) check_sync("kv_append");
 }

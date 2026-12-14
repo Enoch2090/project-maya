@@ -39,4 +39,11 @@ void native_qsa_indexer_append(const float* raw, const int32_t* relative_pos_dev
                                const QsaIndexerBuffers& buffers, const QsaShapes& shapes,
                                int64_t max_cells, float freq_base, void* stream);
 
+// The same for a captured graph: the first cell's position is read from the DEVICE (`p0_dev`), so the launch has
+// no per-token host scalar.  n is a host constant (one window's group); grid is n blocks, the row range a
+// block-completion can fall in is computed on the device.  Bitwise the n single-appends in order.
+void native_qsa_indexer_append_batch_step(const float* raw, const int32_t* p0_dev, int64_t n, int32_t pos_base,
+                                          const float* gamma, float epsilon, const QsaIndexerBuffers& b,
+                                          const QsaShapes& s, int64_t max_cells, float freq_base, void* stream);
+
 } // namespace strata::kernels

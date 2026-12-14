@@ -778,6 +778,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 8, grp);
                 if (grp == 0) copy_from_mapped(tail_snap_ + (size_t) qi * TS, st.idx_tail, TS, cs);
+                if (!st.kv_hybrid && !st.kv_q4 && !st.kv_int8)
+                    kv_append_steps(st.k_pool, st.v_pool, st.page_table, step_ + tb * kStepCount,
+                                    kcur_ + tb * NKV * HD, vcur_ + tb * NKV * HD, s, cs, &st.host, n);
+                else
                 for (int t = tb; t < te; ++t) {
                     const int32_t* step_t = step_ + t * kStepCount;
                     if (st.kv_hybrid) {   // K8V4: the unused half's lanes folded onto the used pool (layer.cpp)
@@ -796,10 +800,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                        vcur_ + t * NKV * HD, s, cs, &st.host);
                 }
                 const QsaIndexerBuffers ib{st.idx_tail, st.idx_dead, st.idx_pooled, st.idx_block_pos};
-                for (int t = tb; t < te; ++t)
-                    native_qsa_indexer_append(idx_raw + t * ID, step_ + t * kStepCount + kStepPos, 0,
-                                              (const float*) wikn->data, EPS, ib, s, st.max_cells,
-                                              (float) qsa_freq_base(), cs);
+                native_qsa_indexer_append_batch_step(idx_raw + tb * ID, step_ + tb * kStepCount + kStepPos, n, 0,
+                                                     (const float*) wikn->data, EPS, ib, s, st.max_cells,
+                                                     (float) qsa_freq_base(), cs);
                 stamp(l, 9, grp);
                 mmvq_dense(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n);
                 if (qb) {

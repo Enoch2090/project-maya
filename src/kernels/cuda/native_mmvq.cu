@@ -1432,19 +1432,19 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
             return v != nullptr ? std::atoi(v) : 1;
         }();
         if (fast_mode != 0 && n_out % (WARPS * 4) == 0) {
-            // ROWS rows a warp: 2 for the larger matrices (half the accumulators and registers, twice the blocks -
-            // measured 17% faster on the 248320-row head and 21% on qkv), 4 for the small ones (out-proj was 14%
-            // slower at 2).  MAYA_MMVQ_R2_MIN sets the row-count threshold (default 6144).
+            // ROWS rows a warp (research/mp22/q6k_v2_bench.mu, cold L2, net of the ~60us launch/event overhead):
+            //   head 248320, qkv 10240, gate 6144, q 12288: R2 0.342 ms on qkv vs R1 0.378 / R4 0.411 (R2 best);
+            //   out-proj [6144,2560] (n_out 2560): R1 0.244 ms vs R4 0.297 vs R2 0.356 (R1 best, 18% over R4);
+            //   shared-expert gate/up [2560,640]: R1 0.057 ms vs R2 0.094 vs R4 0.156 (R1 best).
+            // So: two rows a warp when the matrix is large (n_out >= MAYA_MMVQ_R2_MIN, default 6144), one row a
+            // warp otherwise.  All three are the same kernel arithmetic and stay bitwise identical.
             static const int r2_min = [] {
                 const char* v = std::getenv("MAYA_MMVQ_R2_MIN");
                 return v != nullptr ? std::atoi(v) : 6144;
             }();
             const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
             const auto* wq = reinterpret_cast<const Q6KBlock*>(w);
-            // also the small shared-expert matrices (n_out 512..1023, e.g. 640): R4 gives only 40 blocks there,
-            // R2 doubles them to 80 and measured 0.156 -> 0.095 ms net on [2560,640] (bitwise equal).
-            const bool use_r2 = n_out >= r2_min || (n_out >= 512 && n_out < 1024);
-            if (use_r2) {
+            if (n_out >= r2_min) {
                 constexpr int R = 2;
                 const unsigned blocks = unsigned(n_out / (WARPS * R));
                 if (fast_mode == 2)
@@ -1452,7 +1452,7 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
                 else
                     native_q6k_fast_kernel<NCOLS, WARPS, R, 0><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
             } else {
-                constexpr int R = 4;
+                constexpr int R = 1;
                 const unsigned blocks = unsigned(n_out / (WARPS * R));
                 if (fast_mode == 2)
                     native_q6k_fast_kernel<NCOLS, WARPS, R, 1><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
