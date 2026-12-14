@@ -5,6 +5,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(STRATA_USE_MUSA)
+#include <mma.h>
+#endif
 #include <cmath>
 
 #include <cstdio>
@@ -672,11 +675,484 @@ bool launch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const
     return true;
 }
 
+#if defined(STRATA_USE_MUSA)
+// ---- MUSA mp_22 prompt attention: a small Query tile over the UNION of its selected cells, mtmusa::wmma m16n16k16.
+//
+// Why this exists: on MUSA the tensor-core kernels above are compiled out (the compat header maps MUSA onto
+// __HIPCC__: no mma.sync / cp.async), so `qsa_prompt_attn_batch` refused and the prompt fell back to the FP32
+// split-K decode kernel (10.63 s of the 30.4 s card-0 GPU timeline on a 32K prompt).  Measured facts from the
+// selection dump (`MAYA_QSA_DUMP`) and a WMMA microbenchmark:
+//   * every query's top-2051 selection shares its first 2048 cells (block 0..511); only the last 3 cells differ
+//     between neighbouring queries.  So a tile of adjacent queries reads one K/V union of ~2054 cells instead of
+//     one 2051-cell set per query (the union of 4 queries is 1.0015x, of 8 queries 1.0029x, of 32 1.0117x).
+//     Those cells are the same for every query of the chunk, so the gather is L2-resident after the first tile.
+//   * the first version of this kernel (one 512-thread block per 4 queries, one physical warp per query with all
+//     256 output dims in registers) spilled 1112 B/thread to local memory: 16 accumulator fragments (128 floats)
+//     + the QK/PV fragments exceed the 248-register budget, and the local-memory round trip made it 0.26x the old
+//     kernel.  This version splits the 256 output dims across two physical warps (128 dims each, 8 accumulator
+//     fragments = 64 floats), so it fits in registers with no spill, and keeps the tile's Q in shared memory
+//     (read once per block) instead of reloading the replicated A fragments from global memory on every chunk.
+//
+// One block = 2 adjacent queries x 1 KV head, 512 threads = 4 MUSA physical warps = (query, dim half):
+//   * all four warps walk the union of the tile's selections chunk by chunk (a common-prefix + 3-cell-tail fast
+//     path for the measured shape; a generic 4-way merge otherwise);
+//   * each union cell's K and V rows are gathered ONCE into shared memory with 128-bit loads (512 B contiguous
+//     per 32-lane warp);
+//   * each warp computes its 128 dims of q.k (m16n16k16, M = 12 heads + 4 pad rows, N = 16 cells, K = 256) with
+//     q split into FP16 hi + lo parts (two WMMA per step, ~22 bits), K exact FP16; the two dim halves are summed
+//     in shared memory (fixed order: deterministic), masked by the per-cell selection bit, and go through an
+//     FP32 online softmax (p scaled by 2^14, split into hi + lo FP16);
+//   * each warp accumulates its 128 dims of p.v (m16n16k16, A = P, B = V row-major), and the accumulator is
+//     rescaled by the online-softmax alpha each chunk (fragment layout: x[2j], x[2j+1] belong to row
+//     (lane >> 3) + 4*j, as verified by the WMMA probe).
+constexpr int MT_HD = 256;                      // head dim
+constexpr int MT_G = 12;                        // query heads per KV head
+constexpr int MT_QT = 2;                        // adjacent queries per tile
+constexpr int MT_DH = MT_HD / 2;                // output dims per physical warp
+constexpr int MT_DT = MT_DH / 16;               // 16-dim output tiles per warp
+constexpr int MT_KS = MT_DH / 16;               // 16-dim K steps per warp for q.k
+constexpr int MT_WAVES = 4;                     // (query, dim half)
+constexpr int MT_THREADS = 128 * MT_WAVES;      // 512
+constexpr int MT_CH = 32;                       // cells per chunk (two 16-cell WMMA N tiles)
+constexpr float MT_PSCALE = 16384.0f;           // p is scaled by 2^14 so its lo half stays in FP16's normal range
+constexpr float MT_PDOWN = 1.0f / 16384.0f;
+
+struct TileSmem {
+    __half qhi[MT_QT][MT_G][MT_HD];             // 12 KB: this tile's Q (hi parts), this KV head
+    __half qlo[MT_QT][MT_G][MT_HD];             // 12 KB: Q lo parts
+    __half k[MT_CH][MT_HD];                     // 16 KB: this chunk's union K rows
+    __half v[MT_CH][MT_HD];                     // 16 KB: this chunk's union V rows
+    float part[MT_QT][2][16][MT_CH];            // 8 KB: q.k partial sums of the two dim halves
+    __half p_hi[MT_QT][16][MT_CH];              // 2 KB: p hi / lo parts (rows 12..15 zero)
+    __half p_lo[MT_QT][16][MT_CH];              // 2 KB
+    float alpha[MT_QT][16];                     // online-softmax rescale per row
+    float lsum[MT_QT][16];                      // running softmax denominator
+    int32_t cell[MT_CH];                        // union cell id of this chunk (-1 = padding)
+    int32_t row[MT_CH];                         // pool row of that cell (-1 = padding)
+    uint8_t mask[MT_CH];                        // bit q: query q of the tile selected this cell
+    int32_t ip[MT_QT];                          // 4-way merge cursors (generic path)
+    int32_t ucnt;                               // exact union size of the tile (generic path)
+    int32_t mode;                               // 1: shared first w-3 cells + per-query 3-cell tail (common shape)
+    int32_t ntail;                              // distinct tail cells of the tile
+    int32_t tail_raw[3 * MT_QT];                // the queries' 3 tail cells
+    int32_t tail_cell[3 * MT_QT];               // sorted distinct tail cells
+    uint8_t tail_mask[3 * MT_QT];               // which queries selected each tail cell
+};
+
+__global__ void __launch_bounds__(MT_THREADS) prompt_attn_tile_kernel(
+        const float* __restrict__ q, const uint16_t* __restrict__ k_pool, const uint16_t* __restrict__ v_pool,
+        const int32_t* __restrict__ page_table, const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+        int n_kv_heads, int page_size, float scale_log2, float* __restrict__ attn, int cap, int64_t n_q) {
+    using namespace mtmusa::wmma;
+    extern __shared__ __align__(16) unsigned char smem_raw[];
+    TileSmem& S = *reinterpret_cast<TileSmem*>(smem_raw);
+    const int t = threadIdx.x;
+    const int64_t q0 = (int64_t)blockIdx.x * MT_QT;
+    const int kvh = blockIdx.y;
+    const int nq = (int)((n_q - q0) < MT_QT ? (n_q - q0) : MT_QT);
+    const int wave = t >> 7;          // one MUSA physical warp per (query, dim half)
+    const int qq = wave >> 1;         // query in the tile: 0 or 1
+    const int h = wave & 1;           // dim half: 0 = dims 0..127, 1 = 128..255
+    const int tw = t & 127;
+    const int lane = t & 31;
+    const int r = tw >> 3;            // softmax row (0..15; rows 12..15 are the pad rows)
+    const int sub = tw & 7;           // cell lane within the row's 8-lane group
+    const int dim_base = h * MT_DH;
+
+    int w[MT_QT];
+#pragma unroll
+    for (int q = 0; q < MT_QT; ++q)
+        w[q] = (q < nq) ? (int)__ldg(steps + (q0 + q) * kStepCount + kStepWidth) : 0;
+
+    // ---- Q -> FP16 hi/lo in shared memory (read once per block; 2 queries x 12 heads x 256 dims)
+    for (int i = t; i < MT_QT * MT_G * (MT_HD / 2); i += MT_THREADS) {
+        const int row = i / (MT_HD / 2), d2 = (i % (MT_HD / 2)) * 2;
+        const int qi = row / MT_G, rr = row % MT_G;
+        const int qsrc = (qi < nq) ? (int)(q0 + qi) : (int)q0;
+        const float2 x = *reinterpret_cast<const float2*>(q + ((size_t)qsrc * 24 + kvh * MT_G + rr) * MT_HD + d2);
+        const __half2 hi = __floats2half2_rn(x.x, x.y);
+        const float2 f = __half22float2(hi);
+        const __half2 lo = __floats2half2_rn(x.x - f.x, x.y - f.y);
+        *reinterpret_cast<__half2*>(&S.qhi[qi][rr][d2]) = hi;
+        *reinterpret_cast<__half2*>(&S.qlo[qi][rr][d2]) = lo;
+    }
+    // ---- union shape, in order of preference:
+    //   (a) adjacent queries share the first w-3 cells and differ only in their last 3 (the full-width shape
+    //       measured from MAYA_QSA_DUMP): compare the common prefix in parallel, merge <= 6 tail cells;
+    //   (b) anything else (the early chunk, whose widths grow from query to query, or selections that really
+    //       differ): a generic 4-way merge, counted first so the chunk loop does not run over the sum-of-widths
+    //       bound.  The early chunk's generic merge is a small share of the prompt (positions 0..2047 of 32768).
+    if (t == 0) {
+        S.mode = 2;
+        S.ntail = 0;
+        for (int q = 0; q < MT_QT; ++q) S.ip[q] = 0;
+    }
+    __syncthreads();
+    {
+        bool eqw = (w[0] >= 4);
+        for (int q = 1; q < nq; ++q)
+            if (w[q] != w[0]) eqw = false;
+        if (!eqw) {
+            if (t == 0) S.mode = 0;
+        } else {
+            const int L = w[0] - 3;
+            for (int i = t; i < L; i += MT_THREADS) {
+                const int v = __ldg(ids + q0 * cap + i);
+                for (int q = 1; q < nq; ++q)
+                    if (__ldg(ids + (q0 + q) * cap + i) != v) S.mode = 0;
+            }
+            if (t < nq * 3) S.tail_raw[t] = __ldg(ids + (q0 + t / 3) * cap + (w[0] - 3 + t % 3));
+        }
+        __syncthreads();
+        if (t == 0 && S.mode == 2) {
+            const int L = w[0] - 3;
+            const int c_last = __ldg(ids + q0 * cap + L - 1);
+            bool ok = true;
+            for (int i = 0; i < nq * 3; ++i)
+                if (S.tail_raw[i] <= c_last) ok = false;
+            int n = 0;
+            if (ok) {
+                for (int i = 0; i < nq * 3; ++i) {
+                    const int c = S.tail_raw[i], q = i / 3;
+                    int pp = 0;
+                    while (pp < n && S.tail_cell[pp] < c) ++pp;
+                    if (pp < n && S.tail_cell[pp] == c) {
+                        S.tail_mask[pp] |= (uint8_t)(1 << q);
+                    } else {
+                        for (int j = n; j > pp; --j) {
+                            S.tail_cell[j] = S.tail_cell[j - 1];
+                            S.tail_mask[j] = S.tail_mask[j - 1];
+                        }
+                        S.tail_cell[pp] = c;
+                        S.tail_mask[pp] = (uint8_t)(1 << q);
+                        ++n;
+                    }
+                }
+            }
+            S.ntail = n;
+            S.mode = ok ? 1 : 0;
+        }
+        __syncthreads();
+    }
+    const int mode = S.mode;
+    int ucnt;
+    if (mode == 1) {
+        ucnt = (w[0] - 3) + S.ntail;
+    } else {
+        // generic path: count the exact union once so the chunk loop does not run over the sum-of-widths bound
+        if (t == 0) {
+            int ip[MT_QT] = {0, 0};
+            int u = 0;
+            for (;;) {
+                int best = 0x7fffffff;
+                for (int q = 0; q < nq; ++q) {
+                    const int ii = ip[q];
+                    if (ii < w[q]) {
+                        const int c = __ldg(ids + (q0 + q) * cap + ii);
+                        if (c < best) best = c;
+                    }
+                }
+                if (best == 0x7fffffff) break;
+                for (int q = 0; q < nq; ++q) {
+                    const int ii = ip[q];
+                    if (ii < w[q] && __ldg(ids + (q0 + q) * cap + ii) == best) ip[q] = ii + 1;
+                }
+                ++u;
+            }
+            S.ucnt = u;
+        }
+        __syncthreads();
+        ucnt = S.ucnt;
+    }
+    const int chunks = (ucnt + MT_CH - 1) / MT_CH;
+    const int qmask = (1 << nq) - 1;
+
+    fragment<accumulator, 16, 16, 16, float> acc[MT_DT];
+#pragma unroll
+    for (int d = 0; d < MT_DT; ++d) fill_fragment(acc[d], 0.0f);
+    float mrow = -INFINITY, lsum = 0.0f;
+
+    for (int ci = 0; ci < chunks; ++ci) {
+        const int c0 = ci * MT_CH;
+        // ---- this chunk's union cells, their pool rows, and the per-query selection mask
+        if (mode == 1) {
+
+            const int L = w[0] - 3, ntail = S.ntail;
+            if (c0 + MT_CH <= L) {
+                if (t < MT_CH) {
+                    const int cell = __ldg(ids + q0 * cap + c0 + t);
+                    S.cell[t] = cell;
+                    S.mask[t] = (uint8_t)qmask;
+                    const long long page = (long long)__ldg(page_table + cell / page_size);
+                    S.row[t] = (int)((page * n_kv_heads + kvh) * page_size + (cell % page_size));
+                }
+            } else if (c0 < L + ntail && t == 0) {
+                for (int k = 0; k < MT_CH; ++k) {
+                    const int g = c0 + k;
+                    int cell = -1, mk = 0;
+                    if (g < L) {
+                        cell = __ldg(ids + q0 * cap + g);
+                        mk = qmask;
+                    } else if (g < L + ntail) {
+                        cell = S.tail_cell[g - L];
+                        mk = (int)S.tail_mask[g - L];
+                    }
+                    S.cell[k] = cell;
+                    S.mask[k] = (uint8_t)mk;
+                    if (cell >= 0) {
+                        const long long page = (long long)__ldg(page_table + cell / page_size);
+                        S.row[k] = (int)((page * n_kv_heads + kvh) * page_size + (cell % page_size));
+                    } else {
+                        S.row[k] = -1;
+                    }
+                }
+            } else if (t < MT_CH) {
+                S.cell[t] = -1;
+                S.mask[t] = 0;
+                S.row[t] = -1;
+            }
+        } else if (t == 0) {
+            for (int k = 0; k < MT_CH; ++k) {
+                int best = 0x7fffffff;
+                for (int q = 0; q < nq; ++q) {
+                    const int ii = S.ip[q];
+                    if (ii < w[q]) {
+                        const int c = __ldg(ids + (q0 + q) * cap + ii);
+                        if (c < best) best = c;
+                    }
+                }
+                if (best == 0x7fffffff) {
+                    S.cell[k] = -1;
+                    S.mask[k] = 0;
+                    S.row[k] = -1;
+                    continue;
+                }
+                int mk = 0;
+                for (int q = 0; q < nq; ++q) {
+                    const int ii = S.ip[q];
+                    if (ii < w[q] && __ldg(ids + (q0 + q) * cap + ii) == best) {
+                        mk |= 1 << q;
+                        S.ip[q] = ii + 1;
+                    }
+                }
+                const long long page = (long long)__ldg(page_table + best / page_size);
+                S.cell[k] = best;
+                S.mask[k] = (uint8_t)mk;
+                S.row[k] = (int)((page * n_kv_heads + kvh) * page_size + (best % page_size));
+            }
+        }
+        __syncthreads();
+        // ---- gather the chunk's K and V rows once for the whole tile: 32 x 16 B pieces per row, 512 B contiguous
+        // per 32-lane warp, into shared memory (one 32-bit index read per piece).
+        for (int i = t; i < MT_CH * 64; i += MT_THREADS) {
+            const int c = i >> 6, side = (i >> 5) & 1, pc = i & 31;
+            const int row = S.row[c];
+            uint4 val = make_uint4(0, 0, 0, 0);
+            if (row >= 0) {
+                const uint4* base = reinterpret_cast<const uint4*>((side ? v_pool : k_pool) + (size_t)row * MT_HD);
+                val = __ldg(base + pc);
+            }
+            uint4* dst = reinterpret_cast<uint4*>(side ? &S.v[c][0] : &S.k[c][0]) + pc;
+            *dst = val;
+        }
+        __syncthreads();
+        // ---- q.k: this warp's 128 dims of its query, 16 rows (12 heads + 4 pad) x 32 cells; q hi + lo, K exact FP16
+        {
+            fragment<accumulator, 16, 16, 16, float> c_hi[2], c_lo[2];
+            fill_fragment(c_hi[0], 0.0f);
+            fill_fragment(c_hi[1], 0.0f);
+            fill_fragment(c_lo[0], 0.0f);
+            fill_fragment(c_lo[1], 0.0f);
+            const __half* qh = &S.qhi[qq][0][0];
+            const __half* ql = &S.qlo[qq][0][0];
+#pragma unroll 1
+            for (int k = 0; k < MT_KS; ++k) {
+                fragment<matrix_a, 16, 16, 16, __half, row_major> ah, al;
+                load_matrix_sync(ah, qh + dim_base + k * 16, MT_HD);
+                load_matrix_sync(al, ql + dim_base + k * 16, MT_HD);
+                fragment<matrix_b, 16, 16, 16, __half, col_major> bk0, bk1;
+                load_matrix_sync(bk0, &S.k[0][dim_base + k * 16], MT_HD);
+                load_matrix_sync(bk1, &S.k[16][dim_base + k * 16], MT_HD);
+                mma_sync(c_hi[0], ah, bk0, c_hi[0]);
+                mma_sync(c_hi[1], ah, bk1, c_hi[1]);
+                mma_sync(c_lo[0], al, bk0, c_lo[0]);
+                mma_sync(c_lo[1], al, bk1, c_lo[1]);
+            }
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                c_hi[0].x[j] += c_lo[0].x[j];
+                c_hi[1].x[j] += c_lo[1].x[j];
+            }
+            store_matrix_sync(&S.part[qq][h][0][0], c_hi[0], MT_CH, mem_row_major);
+            store_matrix_sync(&S.part[qq][h][0][16], c_hi[1], MT_CH, mem_row_major);
+        }
+        __syncthreads();
+        // ---- masked online softmax: the h == 0 warps do their query's 12 rows x 32 cells (8 lanes a row, 4 cells
+        // each); p is scaled by 2^14 and split into hi + lo FP16 (rows 12..15 get p = 0).
+        if (h == 0) {
+            if (r < MT_G) {
+                float x[4];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = sub + 8 * j;
+                    const bool valid = ((S.mask[c] >> qq) & 1) != 0;
+                    x[j] = valid ? (S.part[qq][0][r][c] + S.part[qq][1][r][c]) * scale_log2 : -INFINITY;
+                }
+                float mx = -INFINITY;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) mx = fmaxf(mx, x[j]);
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                const float m_old = mrow;
+                const float m_new = fmaxf(m_old, mx);
+                const float alpha = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+                float sum = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    float p = 0.0f;
+                    if (x[j] != -INFINITY && m_new != -INFINITY) p = exp2f(x[j] - m_new);
+                    const float ps = p * MT_PSCALE;
+                    const __half hi = __float2half_rn(ps);
+                    const __half lo = __float2half_rn(ps - __half2float(hi));
+                    const int c = sub + 8 * j;
+                    S.p_hi[qq][r][c] = hi;
+                    S.p_lo[qq][r][c] = lo;
+                    sum += p;
+                }
+#pragma unroll
+                for (int o = 1; o < 8; o <<= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+                lsum = fmaf(lsum, alpha, sum);
+                mrow = m_new;
+                if (sub == 0) S.alpha[qq][r] = alpha;
+            } else {
+                if (sub == 0) S.alpha[qq][r] = 0.0f;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const int c = sub + 8 * j;
+                    S.p_hi[qq][r][c] = __float2half(0.0f);
+                    S.p_lo[qq][r][c] = __float2half(0.0f);
+                }
+            }
+        }
+        __syncthreads();
+        // ---- rescale the accumulator by alpha (fragment layout: row = (lane >> 3) + 4*j is x[2j], x[2j+1]),
+        // then p.v for this warp's 128 dims: A = P (16 x 32), B = V (32 x 256) row-major.
+        {
+            float a[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) a[j] = S.alpha[qq][(lane >> 3) + 4 * j];
+#pragma unroll
+            for (int d = 0; d < MT_DT; ++d) {
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    acc[d].x[2 * j] *= a[j];
+                    acc[d].x[2 * j + 1] *= a[j];
+                }
+            }
+#pragma unroll
+            for (int kc = 0; kc < MT_CH / 16; ++kc) {
+                fragment<matrix_a, 16, 16, 16, __half, row_major> ph, pl;
+                load_matrix_sync(ph, &S.p_hi[qq][0][kc * 16], MT_CH);
+                load_matrix_sync(pl, &S.p_lo[qq][0][kc * 16], MT_CH);
+#pragma unroll
+                for (int d = 0; d < MT_DT; ++d) {
+                    fragment<matrix_b, 16, 16, 16, __half, row_major> bv;
+                    load_matrix_sync(bv, &S.v[kc * 16][dim_base + d * 16], MT_HD);
+                    mma_sync(acc[d], ph, bv, acc[d]);
+                    mma_sync(acc[d], pl, bv, acc[d]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (h == 0 && sub == 0 && r < MT_G) S.lsum[qq][r] = lsum;
+    __syncthreads();
+    // ---- normalize and store the 12 heads x this warp's 128 dims.  The partial-score region is free now: four
+    // 16x16 float scratch tiles (one per warp, ldm 16).
+    {
+        float* scratch = &S.part[0][0][0][0] + wave * 512;
+#pragma unroll
+        for (int d = 0; d < MT_DT; ++d) {
+            store_matrix_sync(scratch, acc[d], 16, mem_row_major);
+            __syncthreads();
+            if (qq < nq) {
+                for (int idx = tw; idx < MT_G * 16; idx += 128) {
+                    const int rr = idx >> 4, cc = idx & 15;
+                    const float l = S.lsum[qq][rr];
+                    const float v = l > 0.0f ? scratch[rr * 16 + cc] * MT_PDOWN / l : 0.0f;
+                    attn[((size_t)(q0 + qq) * 24 + kvh * MT_G + rr) * MT_HD + dim_base + d * 16 + cc] = v;
+                }
+            }
+            __syncthreads();
+        }
+    }
+}
+
+bool launch_tile(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    if (s.n_head != 24 || s.n_head_kv != 2 || s.head_dim != MT_HD || s.idx_block != 4) return false;
+    if (pools.k_pool == nullptr || pools.v_pool == nullptr || pools.k_q != nullptr) return false;   // FP16 pools
+    if (pools.page_table == nullptr || ids == nullptr || steps == nullptr || cap <= 0 || cap > 4096) return false;
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) {
+        cudaGetLastError();
+        return false;
+    }
+    static bool attr[64] = {};
+    const int bytes = (int)sizeof(TileSmem);
+    if (!attr[dev]) {
+        if (cudaFuncSetAttribute(prompt_attn_tile_kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes) !=
+            cudaSuccess) {
+            cudaGetLastError();
+            return false;
+        }
+        attr[dev] = true;
+    }
+    const float scale_log2 = 1.4426950408889634f / sqrtf((float)MT_HD);
+    const unsigned tiles = (unsigned)((n_q + MT_QT - 1) / MT_QT);
+    prompt_attn_tile_kernel<<<dim3(tiles, (unsigned)s.n_head_kv), MT_THREADS, bytes, st>>>(
+        q, (const uint16_t*)pools.k_pool, (const uint16_t*)pools.v_pool, pools.page_table, ids, steps,
+        (int)s.n_head_kv, (int)s.page_size, scale_log2, attn, (int)cap, n_q);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_prompt_attn_tile: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    static const bool dbg = std::getenv("MAYA_PROMPT_ATTN_TILE_DEBUG") != nullptr;
+    if (dbg) {
+        cudaFuncAttributes fa;
+        if (cudaFuncGetAttributes(&fa, prompt_attn_tile_kernel) == cudaSuccess)
+            std::fprintf(stderr, "tile kernel: threads %d smem %d B; numRegs %d localSize %zu sharedSize %zu maxThreads %d\n",
+                         MT_THREADS, bytes, fa.numRegs, (size_t)fa.localSizeBytes, (size_t)fa.sharedSizeBytes,
+                         fa.maxThreadsPerBlock);
+        int occ = 0;
+        if (cudaOccupancyMaxActiveBlocksPerMultiprocessor(&occ, prompt_attn_tile_kernel, MT_THREADS, bytes) == cudaSuccess)
+            std::fprintf(stderr, "tile kernel: %d blocks/SM\n", occ);
+    }
+    return true;
+}
+#endif  // defined(STRATA_USE_MUSA)
+
 }  // namespace
 
 bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps,
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
+#if defined(STRATA_USE_MUSA)
+    // MUSA: the PTX tensor-core kernels above are compiled out (MUSA has no mma.sync/cp.async and the compat
+    // header maps it onto __HIPCC__), so the prompt path was falling back to the FP32 decode kernel.  This is the
+    // MUSA tile kernel (mtmusa::wmma m16n16k16, one K/V read per Q_TILE queries).  MAYA_PROMPT_ATTN_TILE=0
+    // disables it (the A/B: the caller then runs qsa_decode_attn_batch, as before).
+    {
+        static const bool tile_on = [] {
+            const char* v = std::getenv("MAYA_PROMPT_ATTN_TILE");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (tile_on && launch_tile(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream)) return true;
+        return false;
+    }
+#endif
     {   // sm_80 or newer (the MMA and cp.async above); an older card keeps the old kernel
         static int cc_major[64] = {};
         int dev = 0;
@@ -713,5 +1189,295 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     if (!pools.k_pool || !pools.v_pool) return false;
     return launch<0>(q, pools, ids, steps, cap, s, attn, n_q, st);
 }
+
+
+#if defined(STRATA_USE_MUSA)
+// ---- dense-base prompt attention kernels (see include/strata/prefill/qsa_dense.hpp) ----------------------------
+//
+// Why a second MUSA path: the tile kernel above is limited by shared-memory bandwidth, not tensor-core
+// throughput.  load_matrix_sync reads a 16x16 FP16 fragment as 128 threads x 16 halves = 4 KB from shared memory
+// for 512 B of matrix data (the physical warp's 4 sub-warps hold 4 replicas, each duplicated twice), and MUSA's
+// shared memory moves ~27 B/cycle/SM: each 4 KB fragment load costs ~150-200 cycles, so a tile kernel with 208
+// such loads per 32-cell chunk moves ~832 KB of shared memory per chunk for 2.1 MFLOPs (~0.4 B/flop) and is
+// capped at ~1.5 TB/s aggregate (~18 B/cycle/SM measured) regardless of how the MMA loop is arranged.
+//
+// The selection dump shows a better shape for this prompt: every query's top-2051 is the same 2048-cell prefix
+// (cells 0..2047) plus 3 cells, so the union of a whole chunk of queries is just cells 0..2050 (= the prefix and
+// the first three tie-fill cells) plus each query's own <=3 recent tail cells.  Attention over the shared prefix
+// is then a dense GEMM (Q x K_base^T, P x V_base) that the engine already multiplies at ~70 TFLOPS through
+// muBLAS, with a per-query mask for the <=3 prefix cells a query did not select and a small FP32 tail kernel for
+// the recent cells.  These kernels do the pieces the GEMMs cannot:
+//   dense_check_kernel  verify the structure (ids[0..min(w,2048)-1] == 0.., every id in base or in {pos-2,pos-1,pos})
+//                       and build per-query masks/tails; any violation makes the caller fall back to the tile kernel
+//   dense_qsplit_kernel Q [nq][24][256] fp32 -> Qhi/Qlo [nq][12][256] fp16 for this KV head
+//   dense_gather_k_kernel / dense_gather_vt_kernel  base cells 0..base-1: K rows contiguous, V transposed to [256][kp]
+//   dense_softmax_kernel  masked log2-softmax of S [rows][base] (P hi/lo fp16, m and l per row)
+//   dense_tail_kernel     merge the <=3 selected tail cells (FP32 q.k, FP16 K/V rows) into the GEMM result
+constexpr int DQ_HD = 256;
+constexpr int DQ_G = 12;
+constexpr int DQ_INFO = 6;      // per query: width, base mask bits (cells 2048..2050), 3 tail cells, tail count
+
+__device__ __forceinline__ int dq_find(const int32_t* __restrict__ sel, int w, int c) {
+    int lo = 0, hi = w - 1;
+    while (lo <= hi) {
+        const int m = (lo + hi) >> 1;
+        const int v = __ldg(sel + m);
+        if (v == c) return 1;
+        if (v < c) lo = m + 1;
+        else hi = m - 1;
+    }
+    return 0;
+}
+
+__global__ void __launch_bounds__(32) dense_check_kernel(const int32_t* __restrict__ ids,
+                                                         const int32_t* __restrict__ steps, int cap, int64_t n_q,
+                                                         int64_t pos0, int base_cells, int32_t* __restrict__ info,
+                                                         int32_t* __restrict__ flag) {
+    __shared__ int bad;
+    const int i = blockIdx.x;
+    const int t = threadIdx.x;
+    if (i >= n_q) return;
+    if (t == 0) bad = 0;
+    __syncthreads();
+    const int64_t pos = pos0 + i;
+    const int w = (int)__ldg(steps + (int64_t)i * kStepCount + kStepWidth);
+    const int32_t* sel = ids + (int64_t)i * cap;
+    const int np = w < 2048 ? w : 2048;
+    for (int j = t; j < np; j += 32)
+        if (__ldg(sel + j) != j) bad = 1;
+    __syncthreads();
+    if (t != 0) return;
+    int ok = bad == 0;
+    if (ok) {
+        for (int j = 0; j < w; ++j) {
+            const int c = __ldg(sel + j);
+            if (c < base_cells) continue;
+            if (c == pos - 2 || c == pos - 1 || c == pos) continue;
+            ok = 0;
+            break;
+        }
+    }
+    int bm = 0;
+    if (ok && base_cells > 2048)
+        for (int c = 2048; c < base_cells; ++c)
+            if (dq_find(sel, w, c)) bm |= 1 << (c - 2048);
+    int nt = 0;
+    int32_t* out = info + (int64_t)i * DQ_INFO;
+    if (ok) {
+        for (int k = 1; k <= 3; ++k) {   // pos-2, pos-1, pos ascending
+            const int c = (int)pos - (3 - k);
+            if (c >= base_cells && dq_find(sel, w, c)) out[2 + nt++] = c;
+        }
+    }
+    out[0] = w;
+    out[1] = bm;
+    out[5] = nt;
+    for (int k = 2 + nt; k < 5; ++k) out[k] = -1;
+    if (!ok) flag[0] = 1;
+}
+
+__global__ void __launch_bounds__(256) dense_qsplit_kernel(const float* __restrict__ q, int64_t q0, int nq, int kvh,
+                                                            __half* __restrict__ qhi, __half* __restrict__ qlo) {
+    const int i = blockIdx.x;
+    const int t = threadIdx.x;
+    if (i >= nq) return;
+    const float2* src = reinterpret_cast<const float2*>(q + ((q0 + i) * 24 + kvh * DQ_G) * DQ_HD);
+    uint32_t* dhi = reinterpret_cast<uint32_t*>(qhi + (size_t)i * DQ_G * DQ_HD);
+    uint32_t* dlo = reinterpret_cast<uint32_t*>(qlo + (size_t)i * DQ_G * DQ_HD);
+    for (int k = t; k < DQ_G * DQ_HD / 2; k += 256) {
+        const float2 x = src[k];
+        const __half2 hi = __floats2half2_rn(x.x, x.y);
+        const float2 f = __half22float2(hi);
+        const __half2 lo = __floats2half2_rn(x.x - f.x, x.y - f.y);
+        dhi[k] = *reinterpret_cast<const uint32_t*>(&hi);
+        dlo[k] = *reinterpret_cast<const uint32_t*>(&lo);
+    }
+}
+
+__global__ void __launch_bounds__(256) dense_gather_k_kernel(const uint16_t* __restrict__ kpool,
+                                                             const int32_t* __restrict__ pt, int nkv, int ps,
+                                                             int kvh, int cells, uint16_t* __restrict__ kbase) {
+    const int t = threadIdx.x;
+    const int c = blockIdx.x * 8 + (t >> 5), pc = t & 31;
+    if (c >= cells) return;
+    const int32_t page = __ldg(pt + c / ps);
+    const long long row = ((long long)page * nkv + kvh) * ps + (c % ps);
+    const uint4 v = __ldg(reinterpret_cast<const uint4*>(kpool + (size_t)row * DQ_HD) + pc);
+    reinterpret_cast<uint4*>(kbase + (size_t)c * DQ_HD)[pc] = v;
+}
+
+// V rows of the base cells -> V^T [256][kp] (the GEMM wants W[N=256][K=base]); 32x32 smem tiles.
+__global__ void __launch_bounds__(256) dense_gather_vt_kernel(const uint16_t* __restrict__ vpool,
+                                                              const int32_t* __restrict__ pt, int nkv, int ps,
+                                                              int kvh, int cells, int kp, uint16_t* __restrict__ vt) {
+    __shared__ uint16_t tile[32][33];
+    const int c0 = blockIdx.x * 32, d0 = blockIdx.y * 32;
+    const int t = threadIdx.x;
+    {
+        const int cell = t >> 3, j = t & 7;
+        const int c = c0 + cell;
+        uint16_t vals[4] = {0, 0, 0, 0};
+        if (c < cells) {
+            const int32_t page = __ldg(pt + c / ps);
+            const long long row = ((long long)page * nkv + kvh) * ps + (c % ps);
+            const uint2 raw = __ldg(reinterpret_cast<const uint2*>(vpool + (size_t)row * DQ_HD + d0 + j * 4));
+            vals[0] = (uint16_t)(raw.x & 0xffffu);
+            vals[1] = (uint16_t)(raw.x >> 16);
+            vals[2] = (uint16_t)(raw.y & 0xffffu);
+            vals[3] = (uint16_t)(raw.y >> 16);
+        }
+        for (int k = 0; k < 4; ++k) tile[cell][j * 4 + k] = vals[k];
+    }
+    __syncthreads();
+    {
+        const int d = t >> 3, cg = t & 7;
+        uint16_t vals[4];
+        for (int k = 0; k < 4; ++k) vals[k] = tile[cg * 4 + k][d];
+        for (int k = 0; k < 4; ++k) {
+            const int c = c0 + cg * 4 + k;
+            if (c < kp) vt[(size_t)(d0 + d) * kp + c] = vals[k];
+        }
+    }
+}
+
+// masked log2-softmax: one warp per row, two passes over S (no per-thread score array: a 66-float array with a
+// runtime loop bound lands in local memory and made this kernel 161 ms of the 200 ms dense call).
+__global__ void __launch_bounds__(256) dense_softmax_kernel(const float* __restrict__ S, int rows, int base_cells,
+                                                             int sp, const int32_t* __restrict__ info,
+                                                             __half* __restrict__ phi, __half* __restrict__ plo,
+                                                             float* __restrict__ mbuf, float* __restrict__ lbuf,
+                                                             float g) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+    const int qi = r / DQ_G;
+    const int w = info[qi * DQ_INFO + 0], bm = info[qi * DQ_INFO + 1];
+    const float* srow = S + (size_t)r * sp;
+    __half* ph = phi + (size_t)r * sp;
+    __half* pl = plo + (size_t)r * sp;
+    const int maxj = (base_cells + 31) >> 5;
+    auto score = [&](int c, bool& valid) -> float {
+        valid = false;
+        if (c < base_cells) {
+            if (c < 2048) valid = c < w;
+            else valid = c < w && ((bm >> (c - 2048)) & 1) != 0;
+        }
+        return valid ? __ldg(srow + c) * g : -INFINITY;
+    };
+    float mx = -INFINITY;
+    for (int j = 0; j < maxj; ++j) {
+        bool valid;
+        const float sc = score(j * 32 + lane, valid);
+        mx = fmaxf(mx, sc);
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float sum = 0.0f;
+    for (int j = 0; j < maxj; ++j) {
+        const int c = j * 32 + lane;
+        if (c >= sp) continue;
+        bool valid;
+        const float sc = score(c, valid);
+        const float p = (valid && mx != -INFINITY) ? exp2f(sc - mx) : 0.0f;
+        const float ps = p * 16384.0f;
+        const __half hi = __float2half_rn(ps);
+        ph[c] = hi;
+        pl[c] = __float2half_rn(ps - __half2float(hi));
+        sum += p;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) {
+        mbuf[r] = mx;
+        lbuf[r] = sum;
+    }
+}
+
+// merge the query's <=3 selected tail cells (beyond the base) into the GEMM output and normalise.
+__global__ void __launch_bounds__(384) dense_tail_kernel(const float* __restrict__ q, int64_t q0, int nq, int kvh,
+                                                          const uint16_t* __restrict__ kpool,
+                                                          const uint16_t* __restrict__ vpool,
+                                                          const int32_t* __restrict__ pt, int nkv, int ps,
+                                                          const int32_t* __restrict__ info,
+                                                          const float* __restrict__ O, const float* __restrict__ mbuf,
+                                                          const float* __restrict__ lbuf, float* __restrict__ attn,
+                                                          float g) {
+    const int i = blockIdx.x;
+    if (i >= nq) return;
+    const int h = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    if (h >= DQ_G) return;
+    const int r = i * DQ_G + h;
+    const int nt = info[i * DQ_INFO + 5];
+    const int64_t qi = q0 + i;
+    const float* qrow = q + (qi * 24 + kvh * DQ_G + h) * DQ_HD;
+    float qv[8];
+#pragma unroll
+    for (int k = 0; k < 8; ++k) qv[k] = __ldg(qrow + lane + 32 * k);
+    float st[3];
+    long long trow[3];
+    for (int t = 0; t < nt; ++t) {
+        const int cell = info[i * DQ_INFO + 2 + t];
+        const int32_t page = __ldg(pt + cell / ps);
+        const long long row = ((long long)page * nkv + kvh) * ps + (cell % ps);
+        trow[t] = row;
+        const __half* kh = reinterpret_cast<const __half*>(kpool + (size_t)row * DQ_HD);
+        float dot = 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) dot += qv[k] * __half2float(__ldg(kh + lane + 32 * k));
+        for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
+        st[t] = dot * g;
+    }
+    const float mb = mbuf[r], lb = lbuf[r];
+    float mn = mb;
+    for (int t = 0; t < nt; ++t) mn = fmaxf(mn, st[t]);
+    const float scale = (mb == -INFINITY) ? 0.0f : exp2f(mb - mn);
+    float ptl[3];
+    float sumt = 0.0f;
+    for (int t = 0; t < nt; ++t) {
+        ptl[t] = exp2f(st[t] - mn);
+        sumt += ptl[t];
+    }
+    const float denom = lb * scale + sumt;
+    const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
+    const float* orow = O + (size_t)r * DQ_HD;
+    float* arow = attn + (qi * 24 + kvh * DQ_G + h) * DQ_HD;
+#pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        const int d = lane + 32 * k;
+        float acc = __ldg(orow + d) * (1.0f / 16384.0f) * scale;
+        for (int t = 0; t < nt; ++t) {
+            const __half vh = *reinterpret_cast<const __half*>(vpool + (size_t)trow[t] * DQ_HD + d);
+            acc += ptl[t] * __half2float(vh);
+        }
+        arow[d] = acc * inv;
+    }
+}
+
+void dense_check(const int32_t* ids, const int32_t* steps, int cap, int64_t n_q, int64_t pos0, int base_cells,
+                 int32_t* info, int32_t* flag, cudaStream_t st) {
+    dense_check_kernel<<<(unsigned)n_q, 32, 0, st>>>(ids, steps, cap, n_q, pos0, base_cells, info, flag);
+}
+void dense_qsplit(const float* q, int64_t q0, int nq, int kvh, void* qhi, void* qlo, cudaStream_t st) {
+    dense_qsplit_kernel<<<(unsigned)nq, 256, 0, st>>>(q, q0, nq, kvh, (__half*)qhi, (__half*)qlo);
+}
+void dense_gather_k(const uint16_t* kpool, const int32_t* pt, int nkv, int ps, int kvh, int cells, uint16_t* kbase,
+                    cudaStream_t st) {
+    dense_gather_k_kernel<<<(unsigned)((cells + 7) / 8), 256, 0, st>>>(kpool, pt, nkv, ps, kvh, cells, kbase);
+}
+void dense_gather_vt(const uint16_t* vpool, const int32_t* pt, int nkv, int ps, int kvh, int cells, int kp,
+                     uint16_t* vt, cudaStream_t st) {
+    dense_gather_vt_kernel<<<dim3((unsigned)((cells + 31) / 32), 8u), 256, 0, st>>>(vpool, pt, nkv, ps, kvh, cells,
+                                                                                    kp, vt);
+}
+void dense_softmax(const float* S, int rows, int base_cells, int sp, const int32_t* info, void* phi, void* plo,
+                   float* mbuf, float* lbuf, float g, cudaStream_t st) {
+    dense_softmax_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, st>>>(S, rows, base_cells, sp, info, (__half*)phi,
+                                                                     (__half*)plo, mbuf, lbuf, g);
+}
+void dense_tail(const float* q, int64_t q0, int nq, int kvh, const uint16_t* kpool, const uint16_t* vpool,
+                const int32_t* pt, int nkv, int ps, const int32_t* info, const float* O, const float* mbuf,
+                const float* lbuf, float* attn, float g, cudaStream_t st) {
+    dense_tail_kernel<<<(unsigned)nq, 384, 0, st>>>(q, q0, nq, kvh, kpool, vpool, pt, nkv, ps, info, O, mbuf, lbuf,
+                                                     attn, g);
+}
+#endif  // defined(STRATA_USE_MUSA)
 
 }  // namespace strata::kernels
