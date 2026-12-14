@@ -1688,7 +1688,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             std::fflush(g_profdump);
         }
         auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
-        for (int64_t l = 0; l < L; ++l) {
+        // this stage's own layers only: a layer split's stage 1 has no stamps for 0..lb_-1 (a report over all
+        // 48 read its l=23 gap as at(24,0) - a stamp stage 1 did write - minus its own 0, and printed ~1.9e8 ms)
+        for (int64_t l = lb_; l < le_ && l < L; ++l) {
             const int kind = is_qsa_layer(g, l) ? 1 : 0;
             unsigned long long prev = at(l, 0);
             for (int i = 1; i <= 24; ++i) {
@@ -1700,7 +1702,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             // (every delta guarded against a non-monotonic read: a slot a layer did not write is 0, and a raw
             //  unsigned subtraction then wraps to ~2^64 cycles and swamps the table with ~1e13 ms.  A layer's
             //  first/last stamps are skipped when a later layer did not write its start (stage 0 has no layer 24).)
-            if (l + 1 < L && at(l + 1, 0) > at(l, 24))
+            if (l + 1 < le_ && at(l + 1, 0) > at(l, 24))
                 prof_sum_[kind][25] += (double) (at(l + 1, 0) - at(l, 24));
             if (at(l, 27) > at(l, 0)) prof_sum_[kind][27] += (double) (at(l, 27) - at(l, 0));    // hc0: norm
             if (at(l, 28) > at(l, 27)) prof_sum_[kind][28] += (double) (at(l, 28) - at(l, 27)); //      down
@@ -1709,7 +1711,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             if (at(l, 30) > at(l, 16)) prof_sum_[kind][30] += (double) (at(l, 30) - at(l, 16)); // hc1: norm
             if (at(l, 31) > at(l, 30)) prof_sum_[kind][31] += (double) (at(l, 31) - at(l, 30)); //      down
         }
-        if (at(L, 1) > at(L, 0)) prof_sum_[0][26] += (double) (at(L, 1) - at(L, 0));
+        if (le_ >= L && at(L, 1) > at(L, 0)) prof_sum_[0][26] += (double) (at(L, 1) - at(L, 0));
         ++prof_windows_;
     }
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
