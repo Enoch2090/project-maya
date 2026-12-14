@@ -21,6 +21,7 @@
 #include "strata/kernels/verify_kernels.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_prompt_attn.hpp"
+#include "strata/prefill/qsa_dense.hpp"
 #include "strata/kernels/qsa_select.hpp"
 #include "strata/prefill/gemm.hpp"
 #include "strata/prefill/moe_mmq.hpp"
@@ -1619,8 +1620,20 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     // decode kernel, 32 queries at a time (K8V4 runs the tensor kernel's mode 3: INT8 K,
                     // V dequantized from its q4_0 blocks to fp16 at gather)
                     static const bool old_attn = std::getenv("MAYA_PROMPT_ATTN_OLD") != nullptr;
-                    if (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
-                                                                            m.attn, T, m.cs))
+                    // MUSA dense-base fast path (MAYA_PROMPT_ATTN_DENSE=0 disables): every full-width query selects
+                    // cells 0..2047 plus 3 cells, so the shared prefix is one dense muBLAS GEMM pair with a per-query
+                    // mask and a small tail kernel (src/prefill/qsa_dense.cpp).  It refuses (returns false) when the
+                    // selection shape does not hold, and the tile / decode kernels run instead.
+                    static const bool dense_on = [] {
+                        const char* v = std::getenv("MAYA_PROMPT_ATTN_DENSE");
+                        return v == nullptr || std::atoi(v) != 0;
+                    }();
+                    const bool dense_ok =
+                        !old_attn && dense_on &&
+                        strata::prefill::qsa_prompt_attn_dense(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T,
+                                                               p0, m.gemm, m.cs);
+                    if (!dense_ok && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                                                                            m.attn, T, m.cs)))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
                             strata::kernels::qsa_decode_attn_batch(m.q + t0 * ZV, pools, m.sel_ids + t0 * m.cap,
