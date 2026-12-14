@@ -156,6 +156,24 @@ __global__ void history_batch_kernel(float* history, const float* normalized, in
     for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = h[r];
 }
 
+// The history after t tokens of the window (t = 1..T, T <= 8): rows are the pre-window history rows t..8 followed
+// by the first t normalized rows - element for element the state T calls of history_advance_kernel leave after t
+// tokens, so a commit that keeps t tokens restores exactly what the per-token path would have snapshotted.
+__global__ void hist_restore_kernel(float* history, const float* hist0, const float* normalized, const int32_t* count) {
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    if (c >= D) return;
+    const int t = *count;
+    if (t <= 0 || t > 8) return;
+    float h[HISTORY];
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) {
+        const int p = t - HISTORY + r;
+        h[r] = p >= 0 ? normalized[size_t(p) * D + c] : hist0[size_t(c) * HISTORY + (t + r)];
+    }
+#pragma unroll
+    for (int r = 0; r < HISTORY; ++r) history[size_t(c) * HISTORY + r] = h[r];
+}
+
 struct Span { const void* p; size_t bytes; size_t alignment; };
 bool overlaps(Span a, Span b) {
     const auto x = reinterpret_cast<uintptr_t>(a.p), y = reinterpret_cast<uintptr_t>(b.p);
@@ -216,6 +234,14 @@ void native_ple_postops_batch(float* key, float* hidden, const float* value, flo
     rms_rep_kernel<<<rows, 1024, 0, st>>>(gated, w.norm_conv, query_norm);
     conv_residual_batch_kernel<<<blocks, 256, 0, st>>>(history, query_norm, w.conv1d_f16, hidden, gated, T);
     history_batch_kernel<<<D / 256, 256, 0, st>>>(history, query_norm, T);
+    launch_check();
+}
+
+void native_ple_hist_restore(float* history, const float* hist0, const float* normalized, const int32_t* count,
+                             void* stream) {
+    if (!stream || !history || !hist0 || !normalized || !count)
+        throw std::invalid_argument("native PLE hist restore: null argument or stream");
+    hist_restore_kernel<<<D / 256, 256, 0, static_cast<cudaStream_t>(stream)>>>(history, hist0, normalized, count);
     launch_check();
 }
 } // namespace strata::kernels
