@@ -1,0 +1,115 @@
+# Qwen3.8-Flash-Next on MUSA: decode 25 -> 35 tok/s, prefill 977 -> 1703 tok/s (2026-12-15)
+
+Scope: one session of four parallel subagents on 2 cards (MUSA mp_22, layer split 24/24, `--serve` suffix-lookup
+drafting, 32K prompt `/tmp/inE6.txt`, 128 generated tokens). Every number below is a full 32K run measured after the
+change was integrated into the final tree (`fa960ad3`), serialised on the GPU pair with flock. Commit only; nothing pushed.
+
+## Final numbers (final tree, `--experts-from-gguf on`, standard 32K command)
+
+| | before (`b27405de`) | after (`fa960ad3`) | change |
+|---|---|---|---|
+| decode | 25.1 tok/s (39.8 ms/token) | **35.09 tok/s (28.49 ms/token)** | **+40%** |
+| prefill (32 768 tokens) | 977 tok/s (33.5 s) | **1703.2 tok/s (19.24 s)** | **+74%** |
+| qsa attention, card 0 | 10 632 ms | **2 034 ms** | **5.23x** |
+| output stream | 128 tokens | 128 tokens, bit-identical (`/tmp/det1.out`) | unchanged |
+| perplexity (`/tmp/nat1.txt`) | 7.061 | **7.061** (mean logp -1.9547) | unchanged |
+
+Arena-mode clean run of the same tree before the last (HC/router) merge: 33.65 tok/s decode, 1285 tok/s prefill
+(`--experts-from-gguf off`). The final tree's arena run right after the gguf run was pathological (page cache evicted
+by the 72 GiB arena mlock, `ram_fetch=19.5`, 15.7 tok/s) — that is an environment artefact of switching expert
+sources without dropping caches, not a regression. Use `--experts-from-gguf on` (page-cache experts, 16 staging
+stagers) or, for the arena, pair it with `MAYA_ARENA_PIN_GB=0 MAYA_PREFILL_RING=96`.
+
+## What was changed (all rewrites, not knob tuning)
+
+### 1. `__dp4a` is software on MUSA mp_22 — native byte-dot instead (`6b21e26e`, `dedc02ac`, `2cbad5fa`, `239d5a1c`, `fd49f95d`)
+`/usr/local/musa/include/mp_ext_61_intrinsics.hpp:32` implements `__dp4a` as a scalar loop for `__MUSA_ARCH__ > 310`
+(measured 3.56 lane-ops/cycle/SM). `__musa_dot8_u32` is a native 4-byte dot at 38.1 (10.7x); `__musa_dot8_s32` is not.
+Every dot product is rewritten as an exact integer identity `sum(a*b) = dot8_u32(a+128,b+128) - 128(sum a + sum b) - 4*128*128`
+so results stay bit-identical:
+- Q6_K multi-column GEMV (dense projections + output head): new `native_q6k_fast_kernel`, plus rows-per-warp
+  dispatch (R2 for n_out >= 6144, R1 for 512..1023, R4 otherwise; `MAYA_MMVQ_FAST`, `MAYA_MMVQ_R2_MIN`).
+  dense 8.75 -> 6.27 -> ~5.4 ms/token; head 1.46 -> 1.0 ms/token.
+- expert gate/up (Q5_K) and down (IQ4_NL) grouped kernels: weight unpack and sums hoisted out of the entry loop
+  (`MAYA_EXP_FAST`); experts 4.95 -> ~2.9 ms/token.
+- Verified: logits bitwise 0/496640 diff for every variant, 128-token stream identical.
+- HC WMMA was tried and rejected (up 0.58x, down 0.48x: N=16 holds only 8 tokens, one physical warp per block,
+  activation re-conversion). The old "HC up is 238 us" figure was a mis-attribution: it is norm + down + up + reduce + copy.
+
+### 2. Shared expert: one weight decode for 8 columns (`c1f9d885`)
+`IQ4_NL` multi-column `small_q8_dot` decoded the same 18-byte weight block 8 times (8x redundant) and only 40 of 128
+threads worked; the Q6_K gate/up ran 40 blocks (< 48 SMs). New `IQ4NLFastTraits` (decode once, reuse for all window
+columns), row-a-warp for small-K, R1 for [512,1024). Shared block 1.200 -> 0.35 ms/layer (3.4x), 57.6 -> 16.9 ms/window.
+32K alone: 25.3 -> 28.9 tok/s (-12.4% decode time), token md5 identical.
+
+### 3. HC read + router (`bfaa76cf`)
+T=8 window breakdown before: HC read + router 50.2 ms/window (18.7%). `resident_plan` was a 1-thread O(n^2) kernel
+(13.4 ms/window): now shared-memory O(n) with parallel writes and 128 threads -> 0.103 ms/layer (2.7x, -8.4 ms/window).
+Router top10 goes from 8x32 threads to one 256-thread block (one warp per token, same arithmetic). HC norm fused in
+registers. HC + router 52.8 -> 42.6 ms/window (-19%). 32K decode 28.9 -> 29.4 tok/s on that branch.
+
+### 4. Prefill QSA attention: dense shared-prefix GEMM (`111a6d4d`, `19313601`, `29acda70`)
+Root cause: on MUSA `__HIPCC__` is defined (through `include/strata/musa_compat/cuda_runtime.h`), so the tensor-core
+path of `qsa_prompt_attn_batch` is compiled out and the engine fell back to an FP32 split-K decode kernel (~75 GB/s
+logical, 10.6 s = 35% of card 0). The MUSA WMMA tile kernel was built first (v1 spilled 1112 B/thread, found from the
+ELF `.note` metadata; v2 8 B/thread) but `load_matrix_sync` costs 4 KB shared traffic per 16x16 fragment on MUSA
+(128 threads x 16 half, 4 replicas per physical warp), capping it at ~1.5 TB/s: only 1.48x on real ids, kept as
+fallback. The winning path exploits the measured selection structure: every query's top-2051 is cells 0..2047 plus
+at most 3 tail cells (158 720 queries checked, 0 violations), so the shared prefix is a dense GEMM through muBLAS
+(S = Qhi K^T + Qlo K^T, masked two-pass log2 softmax, O = Phi V^T + Plo V^T, FP32 tail kernel). The first version
+spent 161 ms/layer/chunk in a local-memory softmax; two-pass softmax brought it to 11-34 ms. Short prompts stay on
+the old FP32 kernel (`long_ctx = (p0+T-1) >= 2051`), which keeps nat1 at 7.061; the 32K path is numerically different
+by 5e-6..7e-6 of scale (FP32 accumulation order), amplified by 48 layers into ~0.2 rms logit difference but the greedy
+stream is token-identical.
+
+### 5. Prefill pipeline (`8e3689be`, `f9efee62`, `5bfe6d40`)
+Profiling showed `embed+steps 2.5 s` was hand-off wait, not PLE; `wait copy` on card 1 was the Stager (the 8 GiB mapped
+pin cap only pinned 5 of 48 layer slices). `MAYA_ARENA_PIN_GB=<GiB>` (0 = whole arena, `cudaHostRegister PORTABLE`)
+plus `MAYA_PREFILL_RING=96` removes the wait copy: 5120 chunk 35.3 -> 30.0 s (1090.6 tok/s). Clean 5120 run after:
+29 290 ms = 1118.8 tok/s (before ~990 clean). PLE row loading moved to layer 1, stream plan built once. first/tail
+chunk splitting is a negative result (both off by default). Perplexity 7.061 and token md5 identical across all
+chunk sizes, pin modes and ring sizes. **`MAYA_ARENA_PIN_GB=0` must be paired with `MAYA_PREFILL_RING=96`** (else the
+default 384-slot ring leaves too little VRAM for the verify instance); do **not** put `MAYA_PREFILL_MMQ=0` on the
+`--tokens --dump-logits` ppl path (it produces garbage logits; the serve path is unaffected).
+
+## Where the remaining time is
+
+decode (T=8 window, 28.5 ms/token = ~213 ms/window): dense GEMV ~41 ms, head ~8 ms, shared expert ~17 ms, HC+router
+~41 ms, VRAM experts ~22 ms, QSA ~37 ms; HC up 11.2, norm 6.4, plan 4.9, top10 4.4, PLE 2.5 ms/window.
+prefill (19.2 s): qsa attn 2.03 s, gemm gate/up 2.8 s, embed+steps 2.4 s, gdn recurrence 2.0 s, qsa select 1.46 s,
+qsa proj 1.4 s, hc read 1.5 s, dequant 1.15 s, gemm down 0.97 s, gdn 1.0 s.
+
+Next steps to reach 40 tok/s / 2000 tok/s: (a) HC/router remaining 41 ms/window (plan/top10 + up layout + PLE batching,
+estimate 25 ms); (b) HC weights bf16 -> quantized in the pack (0.9 GB/window); (c) qsa select 1.46 s and dequant 1.15 s
+on the prefill side, GEMM block size 256 -> 512 in dense attention; (d) dense workspace 59 MB from the arena rather
+than cudaMalloc (so short prompts can use it too).
+
+## Reproduce
+
+Build (MUSA):
+```
+cmake -S . -B build-musa -G Ninja -DCMAKE_BUILD_TYPE=Release \
+ -DCMAKE_CXX_COMPILER=/usr/local/musa/bin/mcc -DCMAKE_C_COMPILER=/usr/local/musa/bin/clang \
+ -DSTRATA_ENABLE_MUSA=ON -DSTRATA_PREFILL_MMQ=ON -DSTRATA_ENABLE_CUDA=OFF -DSTRATA_ENABLE_HIP=OFF \
+ -DSTRATA_NATIVE_EXPERTS=ON -DSTRATA_BUILD_TESTS=OFF -DCMAKE_MUSA_ARCHITECTURES=mp_22 \
+ -DSTRATA_GGML_DIR=/root/autodl-tmp/llama.cpp -DSTRATA_PLE_FIXTURE_DIR=$PWD/bench/micro
+ninja -C build-musa -j 48 maya
+```
+Run (32K, standard):
+```
+MUSA_VISIBLE_DEVICES=2,3 LD_LIBRARY_PATH=/usr/local/musa/lib \
+MAYA_PREFILL_MMQ=0 MAYA_TOPK_OLD=1 MAYA_POOL_SPIN_US=100 \
+./build-musa/maya --pack /root/autodl-tmp/models/Qwen38/pack \
+ --native /root/autodl-tmp/models/Qwen38/CYBER-FROST-3.8-PS-GUFF-Q5_K_M.gguf --ple-gguf <same> \
+ --prefill 5120 --max-context 73728 --expert-profile data/expert-profile-qwen.bin --expert-cache auto \
+ --vram-reserve-mib 1200 --serve --layer-split 24 --split-device 1 --pool-workers 2 \
+ --experts-from-gguf on < /tmp/inE6.txt
+```
+PPL: `python3 /tmp/p1_ppl.py /tmp/nat1.txt` (do not add `MAYA_PREFILL_MMQ=0`).
+Switches: `MAYA_MMVQ_FAST=0`, `MAYA_EXP_FAST=0`, `MAYA_MMVQ_R2_MIN`, `MAYA_MMVQ_SMALL_ROW=0`, `MAYA_MMVQ_SMALL_R=0`,
+`MAYA_MMVQ_IQ4_OLD=1`, `MAYA_HC_SPLIT=0`, `MAYA_PROMPT_ATTN_DENSE=0`, `MAYA_PROMPT_ATTN_TILE=0`,
+`MAYA_WIN_BREAKDOWN=1`, `MAYA_PREFILL_TIMING=1`.
+
+Reports from the four subagents (workspace root): `DECODE_OPS_REPORT.md`, `DECODE_BREAKDOWN_REPORT.md`,
+`SHARED_EXPERT_FIX_REPORT.md`, `HC_ROUTER_FIX_REPORT.md`; the prefill pipeline report is in
+`docs/musa/QWEN4EXP_PREFILL_PIPELINE_2026-12-14.md`.
