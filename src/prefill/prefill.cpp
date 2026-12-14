@@ -1709,11 +1709,16 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         const char* v = std::getenv("MAYA_PROMPT_ATTN_DENSE");
                         return v == nullptr || std::atoi(v) != 0;
                     }();
+                    // The dense path is for long contexts: a chunk whose last query is still inside the shared
+                    // base (all selections identity, positions < 2051) keeps the reference FP32 decode kernel, which
+                    // is both exact and cheap for such prompts (this is also what the perplexity check exercises).
+                    const bool long_ctx = (p0 + T - 1) >= 2051;
                     const bool dense_ok =
-                        !old_attn && dense_on &&
+                        !old_attn && dense_on && long_ctx &&
                         strata::prefill::qsa_prompt_attn_dense(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T,
                                                                p0, m.gemm, m.cs);
-                    if (!dense_ok && (old_attn || !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
+                    if (!dense_ok && (old_attn || !long_ctx ||
+                                      !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                             m.attn, T, m.cs)))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
                             const int64_t nb = std::min(m.attn_batch, T - t0);
