@@ -1387,14 +1387,30 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
             return v != nullptr ? std::atoi(v) : 1;
         }();
         if (fast_mode != 0 && n_out % (WARPS * 4) == 0) {
-            constexpr int R = 4;
-            const unsigned blocks = unsigned(n_out / (WARPS * R));
+            // ROWS rows a warp: 2 for the larger matrices (half the accumulators and registers, twice the blocks -
+            // measured 17% faster on the 248320-row head and 21% on qkv), 4 for the small ones (out-proj was 14%
+            // slower at 2).  MAYA_MMVQ_R2_MIN sets the row-count threshold (default 6144).
+            static const int r2_min = [] {
+                const char* v = std::getenv("MAYA_MMVQ_R2_MIN");
+                return v != nullptr ? std::atoi(v) : 6144;
+            }();
             const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
             const auto* wq = reinterpret_cast<const Q6KBlock*>(w);
-            if (fast_mode == 2)
-                native_q6k_fast_kernel<NCOLS, WARPS, R, 1><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
-            else
-                native_q6k_fast_kernel<NCOLS, WARPS, R, 0><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
+            if (n_out >= r2_min) {
+                constexpr int R = 2;
+                const unsigned blocks = unsigned(n_out / (WARPS * R));
+                if (fast_mode == 2)
+                    native_q6k_fast_kernel<NCOLS, WARPS, R, 1><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
+                else
+                    native_q6k_fast_kernel<NCOLS, WARPS, R, 0><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
+            } else {
+                constexpr int R = 4;
+                const unsigned blocks = unsigned(n_out / (WARPS * R));
+                if (fast_mode == 2)
+                    native_q6k_fast_kernel<NCOLS, WARPS, R, 1><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
+                else
+                    native_q6k_fast_kernel<NCOLS, WARPS, R, 0><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
+            }
             return;
         }
     }

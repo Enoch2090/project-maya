@@ -153,6 +153,7 @@ int main(int argc, char** argv) {
     int n_in = 2560, n_out = 248320, ncols = 8;
     if (!strcmp(which, "qkv")) { n_in = 2560; n_out = 10240; }
     else if (!strcmp(which, "out")) { n_in = 6144; n_out = 2560; }
+    else if (!strcmp(which, "shexp")) { n_in = 2560; n_out = 640; }
     const int nblk = n_in / 256;
     const size_t wb_raw = (size_t) nblk * 210 * (size_t) n_out;
     const size_t row_stride = align16((size_t) nblk * 210);
@@ -238,11 +239,14 @@ int main(int argc, char** argv) {
         };
         pr("dot8 R4", (const void*) dot8_kernel<8, 4, 4, false, false>);
         pr("dot8 R2", (const void*) dot8_kernel<8, 4, 2, false, false>);
+        pr("dot8 R1", (const void*) dot8_kernel<8, 4, 1, false, false>);
         pr("dot8 R4 allsmem", (const void*) dot8_kernel<8, 4, 4, true, false>);
         pr("dot8 R4 plane", (const void*) dot8_kernel<8, 4, 4, false, true>);
     }
     run("dot8 R4 (current fast)", itersm, [&] { dot8_kernel<8, 4, 4, false, false><<<n_out / 16, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     run("dot8 R2", itersm, [&] { dot8_kernel<8, 4, 2, false, false><<<n_out / 8, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
+    if (n_out % 4 == 0)
+        run("dot8 R1", itersm, [&] { dot8_kernel<8, 4, 1, false, false><<<n_out / 4, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     run("dot8 R4 allsmem (1 sync)", allsm, [&] { dot8_kernel<8, 4, 4, true, false><<<n_out / 16, 128, allsm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     run("dot8 R4 plane", itersm, [&] { dot8_kernel<8, 4, 4, false, true><<<n_out / 16, 128, itersm, st>>>(dpack, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, true);
     run("dot8 R4 plane allsmem", allsm, [&] { dot8_kernel<8, 4, 4, true, true><<<n_out / 16, 128, allsm, st>>>(dpack, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, true);
