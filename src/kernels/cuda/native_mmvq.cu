@@ -1088,25 +1088,42 @@ struct SmallTraits {
 // integer work for a shared expert whose down projection is 0.92 MB and should cost tens of microseconds.  The
 // W struct holds exactly the values the single-column kernel loads (the two table entries and the fp16 scale),
 // and apply does the same four dp4a in the same order, so every column is bitwise the single-column result.
+// MUSA's __dp4a is an emulated scalar loop (3.56 lane-dots/cycle/SM) while __musa_dot8_u32 is native (38.1).
+// The signed 4-byte dot is exact in unsigned form: with a'=a^0x80 (=a+128), b'=b^0x80 (=b+128),
+//   sum a*b = dot8(a',b',0) - 128*(sum a + sum b) - 4*128*128,
+// and the integer sum is associative, so this is bitwise the four __dp4a.  research/mp22/shared_bench5.mu:
+// down [640->2560] x8: 174.5 -> 151.2 us raw (net ~119 -> ~96 us), bitwise 0/20480 vs the engine.
+__device__ __forceinline__ int iq4_signed_word_dot(unsigned vb, int sv, int qw, int sq) {
+    return (int) __musa_dot8_u32(vb, (unsigned) qw ^ 0x80808080u, 0u) - 128 * (sv + sq) - 65536;
+}
 struct IQ4NLFastTraits {
     using Block = IQ4NLBlock;
     static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
     __device__ static int kqs(int tid) { return 2 * (tid % 2); }
-    struct W { int2 v[2]; float d; };
+    struct W { unsigned vb[4]; int sv[4]; float d; };
     __device__ static W load(const Block* __restrict__ w, int iqs) {
         W r;
 #pragma unroll
-        for (int i = 0; i < 2; ++i) r.v[i] = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
+        for (int i = 0; i < 2; ++i) {
+            const int2 v = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
+            r.vb[2 * i + 0] = (unsigned) v.x ^ 0x80808080u;
+            r.vb[2 * i + 1] = (unsigned) v.y ^ 0x80808080u;
+            r.sv[2 * i + 0] = (int) __musa_dot8_u32(r.vb[2 * i + 0], 0x01010101u, 0u) - 512;
+            r.sv[2 * i + 1] = (int) __musa_dot8_u32(r.vb[2 * i + 1], 0x01010101u, 0u) - 512;
+        }
         r.d = __half2float(w->d);
         return r;
+    }
+    __device__ static int word_sum(int qw) {
+        return (int) __musa_dot8_u32((unsigned) qw ^ 0x80808080u, 0x01010101u, 0u) - 512;
     }
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
         const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
         int sumi = 0;
-        sumi = __dp4a(r.v[0].x, q8[0], sumi);
-        sumi = __dp4a(r.v[0].y, q8[4], sumi);
-        sumi = __dp4a(r.v[1].x, q8[1], sumi);
-        sumi = __dp4a(r.v[1].y, q8[5], sumi);
+        sumi += iq4_signed_word_dot(r.vb[0], r.sv[0], q8[0], word_sum(q8[0]));
+        sumi += iq4_signed_word_dot(r.vb[1], r.sv[1], q8[4], word_sum(q8[4]));
+        sumi += iq4_signed_word_dot(r.vb[2], r.sv[2], q8[1], word_sum(q8[1]));
+        sumi += iq4_signed_word_dot(r.vb[3], r.sv[3], q8[5], word_sum(q8[5]));
         const float d = r.d * __low2float(x->ds);
         return d * sumi;
     }
@@ -1427,6 +1444,98 @@ __global__ void native_q6k_fast_kernel(const Q6KBlock* __restrict__ w, const Q81
             s[r][j] = warp_sum(s[r][j]);
             if (lane == 0 && row0 + r < n_out) y[(size_t) j * n_out + row0 + r] = s[r][j];
         }
+}
+
+
+// ---- two Q6_K matrices (gate + up) in one kernel: same row layout and arithmetic as the R1 fast kernel --------
+// The shared expert's gate and up are two [2560, 640] Q6_K matrices read by the same q8_1 activations: one
+// launch over both halves the activation staging and the barriers, and lets each warp interleave two
+// independent weight rows (ILP) while the weight loads of both are hoisted before the staging barrier.  Every
+// output is bitwise the standalone R1 fast kernel (same per-row code, same accumulation order).
+template<int NCOLS, int NW>
+__launch_bounds__(NW * WARP, 1)
+__global__ void native_q6k_fast2_kernel(const Q6KBlock* __restrict__ wg, const Q6KBlock* __restrict__ wu,
+                                        const Q81Block* __restrict__ x, float* __restrict__ yg,
+                                        float* __restrict__ yu, int n_in, int n_out) {
+    constexpr unsigned ONES = 0x01010101u;
+    const int lane = threadIdx.x & 31, warp = int(threadIdx.x) >> 5;
+    const int row = int(blockIdx.x) * NW + warp;
+    if (row >= n_out) return;
+    const int nblk = n_in / 256, x_stride = n_in / 32;
+    extern __shared__ char shraw[];
+    Q81Block* sh = reinterpret_cast<Q81Block*>(shraw);
+    float sg[NCOLS], su[NCOLS];
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) { sg[j] = 0.0f; su[j] = 0.0f; }
+    for (int k = lane; k < nblk * 32; k += WARP) {
+        const int kbx = k / 32, kqs = k % 32;
+        const int bq8 = 4 * (kqs / 16) + (kqs % 16) / 8;
+        const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
+        const int vh_shift = 2 * ((kqs % 16) / 8);
+        const int qh_idx = 8 * (kqs / 16) + kqs % 8;
+        const Q6KBlock* Bg = wg + (size_t) row * nblk + kbx;
+        const Q6KBlock* Bu = wu + (size_t) row * nblk + kbx;
+        const int gvl = load_int_b2(Bg->ql, kqs), gvh = load_int_b2(Bg->qh, qh_idx) >> vh_shift;
+        const int8_t* gsc = Bg->scales + scale_offset;
+        const float gd = __half2float(Bg->d);
+        const int uvl = load_int_b2(Bu->ql, kqs), uvh = load_int_b2(Bu->qh, qh_idx) >> vh_shift;
+        const int8_t* usc = Bu->scales + scale_offset;
+        const float ud = __half2float(Bu->d);
+        for (int i = (int) threadIdx.x; i < NCOLS * 8; i += NW * WARP) {
+            const int col = i / 8, blk = i % 8;
+            sh[i] = x[(size_t) col * x_stride + (size_t) kbx * 8 + blk];
+        }
+        __syncthreads();
+        int u[NCOLS][2];
+        float d8[NCOLS][2];
+        unsigned ub[NCOLS][2];
+        int sb[NCOLS][2];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                u[j][i] = reinterpret_cast<const int*>(sh[j * 8 + bq8 + 2 * i].qs)[kqs % 8];
+                d8[j][i] = __low2float(sh[j * 8 + bq8 + 2 * i].ds);
+                ub[j][i] = (unsigned) u[j][i] ^ 0x80808080u;
+                sb[j][i] = (int) q6k_udot(ub[j][i], ONES, 0u) - 512;
+            }
+        }
+        auto dotrow = [&](int vl, int vh, const int8_t* sc, float d, float* s) {
+            const int code0 = ((vl >> 0) & 0x0f0f0f0f) | ((vh << 4) & 0x30303030);
+            const int code1 = ((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030);
+            const unsigned ab0 = (unsigned) (code0 + 0x60606060);
+            const unsigned ab1 = (unsigned) (code1 + 0x60606060);
+            const int sa0 = (int) q6k_udot(ab0, ONES, 0u) - 512;
+            const int sa1 = (int) q6k_udot(ab1, ONES, 0u) - 512;
+            const int rc0 = -128 * sa0 - 65536, rc1 = -128 * sa1 - 65536;
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const int U0 = (int) q6k_udot(ab0, ub[j][0], 0u);
+                const int U1 = (int) q6k_udot(ab1, ub[j][1], 0u);
+                const int dp0 = U0 + rc0 - 128 * sb[j][0];
+                const int dp1 = U1 + rc1 - 128 * sb[j][1];
+                float ss = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int dp = i == 0 ? dp0 : dp1;
+                    ss += d8[j][i] * (dp * sc[4 * i]);
+                }
+                s[j] += d * ss;
+            }
+        };
+        dotrow(gvl, gvh, gsc, gd, sg);
+        dotrow(uvl, uvh, usc, ud, su);
+        __syncthreads();
+    }
+#pragma unroll
+    for (int j = 0; j < NCOLS; ++j) {
+        sg[j] = warp_sum(sg[j]);
+        su[j] = warp_sum(su[j]);
+        if (lane == 0) {
+            yg[(size_t) j * n_out + row] = sg[j];
+            yu[(size_t) j * n_out + row] = su[j];
+        }
+    }
 }
 
 template<typename F, int NCOLS>
@@ -1907,6 +2016,35 @@ void native_q8_0_mmvq(const void* weights, const void* x_q8_1, float* y,
 void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
                       float* y, int n_in, int n_out, int ncols, void* stream) {
     small_f32<Q80Block, 8>(weights, x, scratch_q8_1, y, n_in, n_out, ncols, stream);
+}
+
+bool native_q6k_pair_mmvq(const void* w_gate, const void* w_up, const void* x_q8_1, float* y_gate, float* y_up,
+                          int n_in, int n_out, int ncols, void* stream) {
+    static const int fast_mode = [] {
+        const char* v = std::getenv("MAYA_MMVQ_FAST");
+        return v != nullptr ? std::atoi(v) : 1;
+    }();
+    if (fast_mode != 1 || n_in <= 0 || n_in % 256 != 0 || n_out <= 0 || n_out % WARPS != 0 || ncols < 2 || ncols > 8)
+        return false;
+    if (w_gate == nullptr || w_up == nullptr || x_q8_1 == nullptr || y_gate == nullptr || y_up == nullptr) return false;
+    const auto* wg = reinterpret_cast<const Q6KBlock*>(w_gate);
+    const auto* wu = reinterpret_cast<const Q6KBlock*>(w_up);
+    const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    const unsigned blocks = unsigned(n_out / WARPS);
+    const size_t shbytes = sizeof(Q81Block) * (size_t) ncols * 8;
+    const auto s = static_cast<cudaStream_t>(stream);
+    switch (ncols) {
+        case 2: native_q6k_fast2_kernel<2, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
+        case 3: native_q6k_fast2_kernel<3, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
+        case 4: native_q6k_fast2_kernel<4, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
+        case 5: native_q6k_fast2_kernel<5, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
+        case 6: native_q6k_fast2_kernel<6, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
+        case 7: native_q6k_fast2_kernel<7, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
+        default: native_q6k_fast2_kernel<8, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
+    }
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) throw std::runtime_error(std::string("native_q6k_pair_mmvq: ") + cudaGetErrorString(e));
+    return true;
 }
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,

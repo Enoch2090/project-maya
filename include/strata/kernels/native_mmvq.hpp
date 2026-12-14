@@ -112,4 +112,10 @@ std::size_t native_mmvq_weight_bytes(int ggml_type, int n_in, int n_out);
 void native_mmvq(int ggml_type, const void* weights, const void* x_q8_1, float* y,
                  int n_in, int n_out, int ncols, void* stream);
 
+/// The shared expert's two Q6_K projections (gate and up, same shape) in one launch: same row layout and
+/// arithmetic as the R1 fast kernel, so each output is bitwise native_mmvq on its own matrix (needs
+/// n_in % 256 == 0, n_out % 4 == 0, ncols 2..8, MAYA_MMVQ_FAST=1).  Returns false when not applicable.
+bool native_q6k_pair_mmvq(const void* w_gate, const void* w_up, const void* x_q8_1, float* y_gate, float* y_up,
+                          int n_in, int n_out, int ncols, void* stream);
+
 } // namespace strata::kernels

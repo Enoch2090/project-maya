@@ -171,6 +171,102 @@ __global__ void stream_read_kernel(const uint4* __restrict__ w, size_t n4, float
     }
     if ((acc.x ^ acc.y ^ acc.z ^ acc.w) == 0xdeadbeefu) out[0] = 1.0f;
 }
+
+// K-split: two blocks a row group, each over half the k-blocks, partials added by a reduce kernel (fixed order
+// p0+p1).  The accumulation order per column changes (each lane's chain is half as long, then two warp sums are
+// added), so this is NOT bitwise the unsplit kernel - for the token-stream check only.
+template<int NCOLS, int NW, int ROWS, int KSPLIT>
+__launch_bounds__(NW * WARP, 1)
+__global__ void dot8_ks_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x,
+                               float* __restrict__ yp, int n_in, int n_out, size_t row_stride) {
+    const int lane = threadIdx.x & 31, warp = int(threadIdx.x) >> 5;
+    const int row0 = (int(blockIdx.x) * NW + warp) * ROWS;
+    const int kpart = blockIdx.y;
+    const int nblk = n_in / 256, x_stride = n_in / 32;
+    const int k0 = (nblk * kpart) / KSPLIT, k1 = (nblk * (kpart + 1)) / KSPLIT;
+    extern __shared__ char shraw[];
+    Q81Block* sh = reinterpret_cast<Q81Block*>(shraw);
+    float s[ROWS][NCOLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) s[r][j] = 0.0f;
+    for (int kbx = k0; kbx < k1; ++kbx) {
+        const int kqs = lane;
+        const int bq8 = 4 * (kqs / 16) + (kqs % 16) / 8;
+        const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
+        const int vh_shift = 2 * ((kqs % 16) / 8);
+        const int qh_idx = 8 * (kqs / 16) + kqs % 8;
+        int hvl[ROWS], hvh[ROWS]; const int8_t* hsc[ROWS]; float hd[ROWS];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const Q6KBlock* B = reinterpret_cast<const Q6KBlock*>(w) + (size_t) (row0 + r) * nblk + kbx;
+            hvl[r] = load_int_b2(B->ql, kqs);
+            hvh[r] = load_int_b2(B->qh, qh_idx) >> vh_shift;
+            hsc[r] = B->scales + scale_offset;
+            hd[r] = __half2float(B->d);
+        }
+        for (int i = (int) threadIdx.x; i < NCOLS * 8; i += NW * WARP) {
+            const int col = i / 8, blk = i % 8;
+            sh[i] = x[(size_t) col * x_stride + (size_t) kbx * 8 + blk];
+        }
+        __syncthreads();
+        int u[NCOLS][2]; float d8[NCOLS][2]; unsigned ub[NCOLS][2]; int sb[NCOLS][2];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                u[j][i] = reinterpret_cast<const int*>(sh[j * 8 + bq8 + 2 * i].qs)[kqs % 8];
+                d8[j][i] = __low2float(sh[j * 8 + bq8 + 2 * i].ds);
+                ub[j][i] = (unsigned) u[j][i] ^ 0x80808080u;
+                sb[j][i] = (int) __musa_dot8_u32(ub[j][i], ONES, 0u) - 512;
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int vl = hvl[r], vh = hvh[r];
+            const int8_t* sc = hsc[r];
+            const float d = hd[r];
+            const int code0 = ((vl >> 0) & 0x0f0f0f0f) | ((vh << 4) & 0x30303030);
+            const int code1 = ((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030);
+            const unsigned ab0 = (unsigned) (code0 + 0x60606060);
+            const unsigned ab1 = (unsigned) (code1 + 0x60606060);
+            const int sa0 = (int) __musa_dot8_u32(ab0, ONES, 0u) - 512;
+            const int sa1 = (int) __musa_dot8_u32(ab1, ONES, 0u) - 512;
+            const int rc0 = -128 * sa0 - 65536, rc1 = -128 * sa1 - 65536;
+#pragma unroll
+            for (int j = 0; j < NCOLS; ++j) {
+                const int U0 = (int) __musa_dot8_u32(ab0, ub[j][0], 0u);
+                const int U1 = (int) __musa_dot8_u32(ab1, ub[j][1], 0u);
+                const int dp0 = U0 + rc0 - 128 * sb[j][0];
+                const int dp1 = U1 + rc1 - 128 * sb[j][1];
+                float ss = 0.0f;
+#pragma unroll
+                for (int i = 0; i < 2; ++i) { const int dp = i == 0 ? dp0 : dp1; ss += d8[j][i] * (dp * sc[4 * i]); }
+                s[r][j] += d * ss;
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            s[r][j] = warp_sum(s[r][j]);
+            if (lane == 0 && row0 + r < n_out)
+                yp[((size_t) kpart * NCOLS + j) * n_out + row0 + r] = s[r][j];
+        }
+}
+template<int KSPLIT>
+__global__ void reduce_k_split_kernel(const float* __restrict__ yp, float* __restrict__ y, int n_out, int ncols) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const size_t n = (size_t) n_out * ncols;
+    if (i >= n) return;
+    float s = yp[i];
+#pragma unroll
+    for (int k = 1; k < KSPLIT; ++k) s += yp[(size_t) k * n + i];
+    y[i] = s;
+}
 __global__ void flush_kernel(const uint4* __restrict__ p, size_t n4, float* __restrict__ out) {
     uint4 acc = make_uint4(0, 0, 0, 0);
     for (size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x; i < n4; i += (size_t) gridDim.x * blockDim.x) {
@@ -288,6 +384,30 @@ int main(int argc, char** argv) {
     if (n_out % 8 == 0) {
         run("dot8 R2 STAGE4", itersm, [&] { dot8_kernel<8, 4, 2, false, false, 1><<<n_out / 8, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
         run("dot8 R1 STAGE4", itersm, [&] { dot8_kernel<8, 4, 1, false, false, 1><<<n_out / 4, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
+    }
+    // K-split 2 (non-bitwise; reduce p0+p1): needs KSPLIT*n_out*ncols floats of partials
+    float* dyp = nullptr;
+    if (musaMalloc((void**) &dyp, (size_t) 2 * n_out * ncols * 4) == musaSuccess) {
+        auto ksplit_run = [&](const char* name, int R) {
+            musaMemset(dy, 0, (size_t) n_out * ncols * 4);
+            if (R == 2)
+                dot8_ks_kernel<8, 4, 2, 2><<<dim3(n_out / 8, 2), 128, itersm, st>>>(draw, (const Q81Block*) xq, dyp, n_in, n_out, row_stride);
+            else
+                dot8_ks_kernel<8, 4, 1, 2><<<dim3(n_out / 4, 2), 128, itersm, st>>>(draw, (const Q81Block*) xq, dyp, n_in, n_out, row_stride);
+            reduce_k_split_kernel<2><<<(n_out * ncols + 255) / 256, 256, 0, st>>>(dyp, dy, n_out, ncols);
+            musaStreamSynchronize(st);
+            check(name);
+            time_arm(name, [&] {
+                if (R == 2)
+                    dot8_ks_kernel<8, 4, 2, 2><<<dim3(n_out / 8, 2), 128, itersm, st>>>(draw, (const Q81Block*) xq, dyp, n_in, n_out, row_stride);
+                else
+                    dot8_ks_kernel<8, 4, 1, 2><<<dim3(n_out / 4, 2), 128, itersm, st>>>(draw, (const Q81Block*) xq, dyp, n_in, n_out, row_stride);
+                reduce_k_split_kernel<2><<<(n_out * ncols + 255) / 256, 256, 0, st>>>(dyp, dy, n_out, ncols);
+            });
+        };
+        if (n_out % 8 == 0) ksplit_run("dot8 R2 KSPLIT2", 2);
+        if (n_out % 4 == 0 && n_out < 60000) ksplit_run("dot8 R1 KSPLIT2", 1);
+        musaFree(dyp);
     }
     if (n_out % 8 == 0)
         run("dot8 R2 HOIST", itersm, [&] { dot8_kernel<8, 4, 2, false, false, 0, 1><<<n_out / 8, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
