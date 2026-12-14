@@ -729,7 +729,7 @@ namespace {
 // ids[] and wrote dst[]/tok[]/ptr[] in global memory in an O(n^2) loop (80 entries, ~60 groups: 0.28 ms a layer,
 // the largest item of the HC read + router path).  Content and order are the host loop's: groups in first-
 // occurrence order, a group's entries ascending.
-__global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+__global__ void resident_plan_kernel_old(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
                                      int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
                                      long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
                                      uint32_t ring) {
@@ -797,6 +797,99 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     __syncthreads();
     if (t == 0) *skip = ring;
 }
+// Parallel build of the per-layer expert plan (MAYA_PLAN_OLD=1 switches back to the serial-thread build).
+// The old kernel spent ~78 us/layer and the first parallel version still ~53 us: the remaining cost was two
+// serial prefix loops by one thread over shared ints (a lone thread's shared accesses are ~130-200 ns each on
+// MUSA).  Here every entry finds its expert's first occurrence and its rank among earlier equal entries itself,
+// and both prefixes are Hillis-Steele scans over shared ints (barriers cost only ~0.2 us).  The plan's contents
+// and order are exactly the old kernel's: groups in first-occurrence order, entries ascending within a group.
+__global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                     int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                                     long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+                                     uint32_t ring) {
+    __shared__ int32_t s_ids[128], s_slot[128], s_rank[128], s_first[128];
+    __shared__ int32_t s_flag[128], s_tmp[128], s_group[128], s_cnt[128], s_start[129], s_fent[128];
+    __shared__ int32_t s_bad;
+    const int t = threadIdx.x, B = blockDim.x;
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+    if (n <= 0 || n > 128 || n_expert > 1024) {
+        if (t == 0) { counts[0] = 0; counts[1] = 0; counts[2] = 0; start[0] = 0; start2[0] = 0; *skip = 0; }
+        return;
+    }
+    if (t == 0) s_bad = 0;
+    for (int i = t; i < n; i += B) {
+        const int32_t e = ids[i];
+        const int32_t s = (e >= 0 && e < n_expert) ? res[e] : -1;
+        s_ids[i] = e; s_slot[i] = s;
+        if (s < 0) s_bad = 1;
+    }
+    for (int g = t; g < 128; g += B) s_cnt[g] = 0;
+    __syncthreads();
+    if (s_bad) { if (t == 0) *skip = 0; return; }
+    // per entry: rank among earlier entries of the same expert (its position inside the group), first
+    // occurrence index (identifies the group) and first-occurrence flag
+    for (int i = t; i < n; i += B) {
+        const int32_t e = s_ids[i];
+        int rank = 0, first = i;
+        for (int j = 0; j < i; ++j)
+            if (s_ids[j] == e) { if (rank == 0) first = j; ++rank; }
+        s_rank[i] = rank;
+        s_first[i] = first;
+        s_flag[i] = (rank == 0) ? 1 : 0;
+    }
+    __syncthreads();
+    // inclusive prefix of the first-occurrence flags (Hillis-Steele, in place): a group's index is the number of
+    // first occurrences at earlier indices, i.e. the prefix just before its first occurrence
+    for (int off = 1; off < n; off <<= 1) {
+        for (int i = t; i < n; i += B) s_tmp[i] = (i >= off) ? s_flag[i - off] : 0;
+        __syncthreads();
+        for (int i = t; i < n; i += B) s_flag[i] += s_tmp[i];
+        __syncthreads();
+    }
+    for (int i = t; i < n; i += B) {
+        const int f = s_first[i];
+        const int g = (f == 0) ? 0 : s_flag[f - 1];
+        s_group[i] = g;
+        if (s_rank[i] == 0) s_fent[g] = i;   // group g's first occurrence: its slot is the group's slot
+        atomicAdd((unsigned int*) &s_cnt[g], 1u);
+    }
+    __syncthreads();
+    const int groups = s_flag[n - 1];
+    // inclusive prefix of the group sizes -> exclusive group starts
+    for (int off = 1; off < groups; off <<= 1) {
+        for (int g = t; g < groups; g += B) s_tmp[g] = (g >= off) ? s_cnt[g - off] : 0;
+        __syncthreads();
+        for (int g = t; g < groups; g += B) s_cnt[g] += s_tmp[g];
+        __syncthreads();
+    }
+    for (int g = t; g < groups; g += B) s_start[g] = (g == 0) ? 0 : s_cnt[g - 1];
+    __syncthreads();
+    for (int i = t; i < n; i += B) {
+        const int g = s_group[i];
+        const int pos = s_start[g] + s_rank[i];
+        dst[pos] = i;
+        tok[pos] = i / k;
+    }
+    for (int g = t; g < groups; g += B) {
+        start[g] = s_start[g];
+        const uint32_t slot = (uint32_t) s_slot[s_fent[g]];
+        ptr[g] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+    }
+    if (t == 0) {
+        counts[0] = groups; counts[1] = n; counts[2] = 0;
+        start[groups] = n;
+        start2[0] = n;
+        // No fence: the next kernels in this stream consume the plan, and kernel completion publishes writes.
+        *skip = ring;
+    }
+}
+
 __global__ void record_u32x3_kernel(const volatile uint32_t* a, const volatile uint32_t* b, const volatile uint32_t* c,
                                         uint32_t* out) {
     if (threadIdx.x == 0) { out[0] = *a; out[1] = *b; out[2] = *c; }
@@ -827,8 +920,13 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
                    const uint8_t* cache_base, const unsigned long long* slot_off, long long blob, int32_t* plan,
                    long long capx, uint32_t* skip, uint32_t ring, void* stream) {
     // 128 threads: a physical warp on MUSA is 128 lanes; a 64-thread block measured ~0.10 ms for this kernel.
-    resident_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base,
-                                                              slot_off, blob, plan, capx, skip, ring);
+    static const bool plan_old = [] { const char* v = std::getenv("MAYA_PLAN_OLD"); return v != nullptr && std::atoi(v) != 0; }();
+    if (plan_old)
+        resident_plan_kernel_old<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base,
+                                                                       slot_off, blob, plan, capx, skip, ring);
+    else
+        resident_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base,
+                                                                   slot_off, blob, plan, capx, skip, ring);
     check("resident_plan");
 }
 void record_u32x3(const uint32_t* a, const uint32_t* b, const uint32_t* c, uint32_t* out, void* stream) {

@@ -296,6 +296,13 @@ private:
     uint16_t* sh_bf16_ = nullptr;
     float *sh_gate_ = nullptr, *sh_up_ = nullptr, *sh_g_ = nullptr;
     float* hist_snap_ = nullptr;                              // T * NG_HIST * NG_HC_DIM
+    float* ple_hist0_ = nullptr;                              // NG_HIST * NG_HC_DIM: history before this window's PLE
+    float* ple_qn_ = nullptr;                                 // T * NG_HC_DIM: this window's normalized rows (commit restore)
+    float* ple_key_ = nullptr;                                // T * NG_HC_DIM: batched PLE key projection
+    float* ple_val_ = nullptr;                                // T * n_embd: batched PLE value projection
+    float* ple_gated_ = nullptr;                              // T * NG_HC_DIM: batched PLE scratch
+    float* ple_gate_ = nullptr;                               // T * 4: batched PLE gate scratch
+    uint8_t* ple_q8_ = nullptr;                               // T columns of q8_1 for the native key path
     int64_t cap_ = 0, max_blocks_ = 0, attn_scratch_floats_ = 0;
 };
 
