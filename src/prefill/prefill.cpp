@@ -1035,7 +1035,8 @@ namespace {
 // the time between two consecutive marks is charged to the phase of the first, so a gap where the GPU waits (for the
 // host's expert grouping, or for an expert's copy) lands on the phase that was waiting.  Events are reused: the marks
 // are folded at every MoE layer's host sync, after which all of them have completed.
-enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaSelTopk, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
+enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaQ, kPfQsaIdxProj, kPfQsaNorm, kPfQsaNormK, kPfQsaSplit,
+               kPfQsaNormQ, kPfQsaQRope, kPfQsaIdx, kPfQsaSel, kPfQsaSelTopk, kPfQsaAttn, kPfRouter, kPfHostGroup, kPfGather,
                kPfWaitCopy, kPfDequant, kPfGemmGU, kPfGemmD, kPfCombine, kPfPle, kPfKvStage, kPfGdnConv, kPfGdnRec, kPfGdnOut,
                // the chunk's bookkeeping, split out of "embed+steps" (which used to hold the hand-off wait too): the
                // tokens' embedding, the PLE rows' read + upload, the QSA step table, the expert stream plan, the
@@ -1045,7 +1046,8 @@ enum PfPhase { kPfStart, kPfHc, kPfGdn, kPfQsa, kPfQsaIdx, kPfQsaSel, kPfQsaSelT
                // copy of the expert's blob on the copy stream).
                kPfPleWait, kPfSteps, kPfPlan, kPfHandoff, kPfDrain, kPfChunkEnd, kPfWaitCopyGpu,
                kPfCount };
-const char* const kPfNames[kPfCount] = {"embed", "hc read", "gdn", "qsa proj", "qsa indexer", "qsa sel scores",
+const char* const kPfNames[kPfCount] = {"embed", "hc read", "gdn", "qsa proj k", "qsa proj v", "qsa proj q", "qsa proj idx",
+                                        "qsa norm k", "qsa split q", "qsa norm q", "qsa rope q", "qsa indexer", "qsa sel scores",
                                         "qsa sel topk", "qsa attn", "router+shared", "host grouping", "gather", "wait copy", "dequant",
                                         "gemm gate/up", "gemm down", "combine", "ple", "kv stage", "gdn conv+gates",
                                         "gdn recurrence", "gdn out proj", "ple wait", "steps", "plan", "handoff",
@@ -1638,10 +1640,14 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     if (!wq || !wk || !wv || !wo || !wik || !wiq || !wqn || !wkn || !wiqn || !wikn) return false;
                     pt.mark(kPfQsa, cs);
                     if (!native_proj(m.gemm, wk, m.mixed_h, m.Kc, T, v.name("attn_k.weight"), err)) return false;
+                    pt.mark(kPfQsaQ, cs);   // "qsa proj k" = wk (512 x 2,560)
                     if (!native_proj(m.gemm, wv, m.mixed_h, m.Vc, T, v.name("attn_v.weight"), err)) return false;
+                    pt.mark(kPfQsaIdxProj, cs);   // "qsa proj v" = wv
                     if (!native_proj(m.gemm, wq, m.mixed_h, m.Qf, T, v.name("attn_q.weight"), err)) return false;
+                    pt.mark(kPfQsaNorm, cs);   // "qsa proj q" = wq (12,288 x 2,560)
                     if (!bf16_proj(m.gemm, wik, m.mixed_bf, m.idx_raw, T, v.name("indexer.k_proj.weight"), err)) return false;
                     if (!bf16_proj(m.gemm, wiq, m.mixed_bf, m.q_idx, T, v.name("indexer.q_proj.weight"), err)) return false;
+                    pt.mark(kPfQsaNormK, cs);   // "qsa proj idx" = indexer k/q
                     rms_rows(m.Kc, (const float*) wkn->data, T * 2, 256, 256, EPS, m.cs);
                     rope(m.Kc, T, 2, 256, 512, p0, (float) strata::kernels::qsa_freq_base(), m.cs);
                     // KV streaming: this layer's cells [0, p0) come in from the host copy to the staging pool, and the
@@ -1652,7 +1658,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         strata::kernels::kv_stage_from_host(pools_of(m.stage, m.ident_table), st.host,
                                                             core::qsa_kv_format(st),
                                                             (p0 + s.page_size - 1) / s.page_size, s, m.cs);
-                        pt.mark(kPfQsa, cs);
+                        pt.mark(kPfQsaNormK, cs);   // staged: the kv append that follows is charged to "qsa norm k"
                     }
                     if (st.kv_hybrid) {   // K8V4: K INT8 unrotated, V rotated Q4_0 (only V and the output rotate)
                         strata::kernels::fwht256_inplace_cuda(m.Vc, T * 2, m.cs);
@@ -1671,8 +1677,11 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                   st.kv_int8 ? nullptr : st.v_pool, st.k_q, st.v_q, st.k_scale, st.v_scale, m.cs,
                                   &st.host, staged ? &m.stage : nullptr);
                     }
+                    pt.mark(kPfQsaSplit, cs);   // "qsa norm k" = rms/rope(Kc) + kv_append
                     split_q(m.Qf, m.q, T, m.cs);
+                    pt.mark(kPfQsaNormQ, cs);   // "qsa split q" = split_q (Qf 12,288 -> q 6,144)
                     rms_rows(m.q, (const float*) wqn->data, T * 24, 256, 256, EPS, m.cs);
+                    pt.mark(kPfQsaQRope, cs);   // "qsa norm q" = rms_rows(q) (122,880 rows)
                     rope(m.q, T, 24, 256, 6144, p0, (float) strata::kernels::qsa_freq_base(), m.cs);
                     if (st.kv_q4) strata::kernels::fwht256_inplace_cuda(m.q, T * 24, m.cs);
                     rms_rows(m.q_idx, (const float*) wiqn->data, T * 4, 128, 128, EPS, m.cs);

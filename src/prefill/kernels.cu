@@ -519,11 +519,14 @@ __global__ void rms_rows_kernel(float* __restrict__ x, const float* __restrict__
     __syncthreads();
     for (int64_t c = threadIdx.x; c < cols; c += blockDim.x) r[c] = s * r[c] * w[c];
 }
-__global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
+// 8 rows (one warp each) per 256-thread block: a 32-thread block per row ran 122,880 blocks at 32 warps/SM (74 GB/s);
+// this is the same arithmetic and the same address per lane, with 8x the rows in flight per block.
+__global__ void rope_kernel(float* __restrict__ x, int64_t nrows, int64_t heads, int64_t dim, int64_t ld, int64_t pos0,
                             float theta_scale, const int32_t* __restrict__ mtab) {
-    const int64_t row = blockIdx.x;             // t * heads + h
-    const int pair = threadIdx.x;               // 0..31
-    const int64_t t = row / heads, h = row % heads;
+    const int64_t row = (int64_t) blockIdx.x * 8 + (threadIdx.x >> 5);   // t * heads + h
+    const int pair = threadIdx.x & 31;                                     // 0..31
+    if (row >= nrows) return;
+    const int64_t t = row / heads, h = row - t * heads;
     float* p = x + t * ld + h * dim;
     const float theta = (float) strata::kernels::mrope_pos(mtab, (int) (pos0 + t), pair) * powf(theta_scale, (float) pair);
     const float c = cosf(theta), s = sinf(theta);
@@ -532,17 +535,20 @@ __global__ void rope_kernel(float* __restrict__ x, int64_t heads, int64_t dim, i
     p[pair + 32] = a * s + b * c;
 }
 __global__ void split_q_kernel(const float* __restrict__ qf, float* __restrict__ q, int64_t T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    q[i] = qf[t * 24 * 512 + h * 512 + d];
+    const int d = threadIdx.x;
+    for (int64_t t = blockIdx.x; t < T; t += gridDim.x) {
+        const int64_t h = blockIdx.y;
+        q[t * 6144 + h * 256 + d] = qf[t * 12288 + h * 512 + d];
+    }
 }
 __global__ void gate_attn_kernel(const float* __restrict__ a, const float* __restrict__ qf, uint16_t* __restrict__ o16,
                                  int64_t T) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * 24 * 256) return;
-    const int64_t t = i / (24 * 256), h = (i / 256) % 24, d = i % 256;
-    o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 24 * 512 + h * 512 + 256 + d]))));
+    const int d = threadIdx.x;
+    for (int64_t t = blockIdx.x; t < T; t += gridDim.x) {
+        const int64_t h = blockIdx.y;
+        const int64_t i = t * 6144 + h * 256 + d;
+        o16[i] = hf(a[i] * (1.0f / (1.0f + expf(-qf[t * 12288 + h * 512 + 256 + d]))));
+    }
 }
 
 // one block per (token, kv head, 64-value group); 64 threads. KV streaming: the pool page only if the block is
@@ -812,15 +818,16 @@ void rms_rows(float* x, const float* w, int64_t rows, int64_t cols, int64_t ld, 
 }
 void rope(float* x, int64_t T, int64_t heads, int64_t dim, int64_t ld, int64_t pos0, float freq_base, void* stream) {
     const float theta_scale = powf(freq_base, -2.0f / 64.0f);
-    rope_kernel<<<(unsigned) (T * heads), 32, 0, (cudaStream_t) stream>>>(x, heads, dim, ld, pos0, theta_scale, strata::kernels::mrope_table());
+    rope_kernel<<<(unsigned) ((T * heads + 7) / 8), 256, 0, (cudaStream_t) stream>>>(x, T * heads, heads, dim, ld, pos0,
+                                                                                  theta_scale, strata::kernels::mrope_table());
     check("rope");
 }
 void split_q(const float* q_full, float* q, int64_t T, void* stream) {
-    split_q_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
+    split_q_kernel<<<dim3((unsigned) (T < 32768 ? T : 32768), 24), 256, 0, (cudaStream_t) stream>>>(q_full, q, T);
     check("split_q");
 }
 void gate_attn(const float* attn, const float* q_full, uint16_t* out16, int64_t T, void* stream) {
-    gate_attn_kernel<<<blocks_for(T * 24 * 256), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
+    gate_attn_kernel<<<dim3((unsigned) (T < 32768 ? T : 32768), 24), 256, 0, (cudaStream_t) stream>>>(attn, q_full, out16, T);
     check("gate_attn");
 }
 
