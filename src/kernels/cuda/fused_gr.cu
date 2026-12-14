@@ -410,11 +410,16 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     if (a[0].partial != nullptr) {
+        // (diagnostic) MAYA_HC_DOWN_REPS: the down pass (split + reduce) is a pure function of xn and the
+        // weights - lo, partial and inject_out are overwritten, never read back - so re-issuing it prices it.
+        static const int down_reps = [] { const char* v = std::getenv("MAYA_HC_DOWN_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
         // the K split: four blocks a row, then the fixed-order reduce
-        gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
-        gr_down_reduce_kernel<<<(kFusedGrMaxT * LR + 127) / 128, 128, 0, st>>>(m);
-        if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 2, stream);
+        for (int rep = 0; rep < down_reps; ++rep) {
+            gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
+            if (rep == down_reps - 1 && stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+            gr_down_reduce_kernel<<<(kFusedGrMaxT * LR + 127) / 128, 128, 0, st>>>(m);
+            if (rep == down_reps - 1 && stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 2, stream);
+        }
         gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
         const cudaError_t e2 = cudaGetLastError();
         if (e2 != cudaSuccess) {

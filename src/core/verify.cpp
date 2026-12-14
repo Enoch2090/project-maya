@@ -449,6 +449,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
     auto Rt = [&](int t) { return R_ + (size_t) t * HC * N; };
     const int G = (split_ && T >= 2) ? 2 : 1;
     static const bool dec_batch = [] { const char* v = std::getenv("MAYA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+    // (diagnostic) repeat-ablation probes: each pass is re-issued with the same inputs and the same output
+    // buffer, so the token stream stays identical and the extra time prices exactly that pass.
+    static const int head_reps = [] { const char* v = std::getenv("MAYA_HEAD_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
+    static const int headmix_reps = [] { const char* v = std::getenv("MAYA_HEADMIX_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
+    static const int dense_reps = [] { const char* v = std::getenv("MAYA_DENSE_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
+    static const int hc_reps = [] { const char* v = std::getenv("MAYA_HC_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
+    auto mmvq_dense = [&](int ty, const void* w, const void* x, float* y, int ni, int no, int nc) {
+        for (int rep = 0; rep < dense_reps; ++rep) native_mmvq(ty, w, x, y, ni, no, nc, cs);
+    };
     auto stamp = [&](int64_t l, int i, int grp) {
         if (prof_on_ && grp == 0) gpu_stamp(prof_, (int) (l * kProfPer + i), cs);
         if (rs_snap_ != nullptr && l < 11 && grp == 0 && i < kStampSlots) {   // (diagnostic) layers 0..6 at every stamp
@@ -617,6 +626,18 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             static const bool hc_split = [] { const char* v = std::getenv("MAYA_HC_SPLIT"); return v == nullptr || v[0] != '0'; }();
             if (!hc_split)
                 for (int t = 0; t < n; ++t) fa[t].partial = nullptr;
+            // MAYA_HC_REPS: `apply` writes R in place, so the R the read saw is saved aside and restored before
+            // every extra pass; after the last pass R holds the value one pass would leave, as if never repeated.
+            if (hc_reps > 1 && state_save_ != nullptr) {
+                const size_t rfloats = (size_t) n * (size_t) (HC * N);
+                (void) cudaMemcpyAsync(state_save_, Rt(tb), rfloats * 4, cudaMemcpyDeviceToDevice, cs);
+                for (int rep = 0; rep < hc_reps; ++rep) {
+                    if (rep > 0) (void) cudaMemcpyAsync(Rt(tb), state_save_, rfloats * 4, cudaMemcpyDeviceToDevice, cs);
+                    fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs,
+                                        (prof_on_ && grp == 0 && rep == 0) ? prof_ : nullptr,
+                                        (int) (l * kProfPer + (half == 0 ? 27 : 30)));
+                }
+            } else
             fused_gr_read_multi(fa, n, xn_ + (size_t) tb * HC * N, cs, (prof_on_ && grp == 0) ? prof_ : nullptr,
                                 (int) (l * kProfPer + (half == 0 ? 27 : 30)));
         };
@@ -648,10 +669,10 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 float* gate = gate_L_ + (size_t) gi * MT * HV;
                 float* beta = beta_L_ + (size_t) gi * MT * HV;
                 native_quantize_q8_1(xm, xq_, (int) N, n, cs);
-                native_mmvq(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n, cs);
+                mmvq_dense(wqkv->native_type, wqkv->native_data, xq_, qkv + (size_t) tb * C, (int) N, (int) C, n);
                 stamp(l, 2, grp);
                 stamp(l, 3, grp);
-                native_mmvq(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n, cs);
+                mmvq_dense(wg->native_type, wg->native_data, xq_, z_ + (size_t) tb * ZV, (int) N, (int) ZV, n);
                 stamp(l, 5, grp);
                 if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: pre l=%lld C (mixer enter)\n", (long long) l);
                 // the recurrence from the untouched state over tokens [0, te); outputs only for this group's
@@ -677,7 +698,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                 (const float*) wnm->data, hb, gate, beta, EPS, (int) C, y_, (int) HK, (int) HV, te, tb,
                                 tb, xq_ + (size_t) tb * (ZV / 32), (int) N, cs);
                 stamp(l, 6, grp);
-                native_mmvq(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n, cs);
+                mmvq_dense(wout->native_type, wout->native_data, xq_, bo_ + tb * N, (int) ZV, (int) N, n);
             } else {
                 // ======================= QSA =======================
                 const int64_t qi = qsa_idx[(size_t) l];
@@ -706,8 +727,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 else for (int t = tb; t < te; ++t)
                     bf16_gemv_fp32_mmvf(mixed_ + t * N, (const uint16_t*) wik->data, idx_raw + t * ID, (int) N, (int) ID, cs);
                 stamp(l, 7, grp);
-                native_mmvq(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
-                native_mmvq(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n, cs);
+                mmvq_dense(wk->native_type, wk->native_data, xq_, kcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n);
+                mmvq_dense(wv->native_type, wv->native_data, xq_, vcur_ + tb * NKV * HD, (int) N, (int) (NKV * HD), n);
                 if (qb) norm_rope(kcur_ + tb * NKV * HD, wkn, (int) (n * NKV), (int) HD, pos_k + tb * NKV);
                 else for (int t = tb; t < te; ++t) norm_rope(kcur_ + t * NKV * HD, wkn, (int) NKV, (int) HD, pos_ + t * NH);
                 if (st.kv_q4) {   // Q4_0 KV (kv_q4.hpp): K and V rotated before they are stored
@@ -741,8 +762,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                                               (const float*) wikn->data, EPS, ib, s, st.max_cells,
                                               (float) qsa_freq_base(), cs);
                 stamp(l, 9, grp);
-                native_mmvq(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD),
-                            n, cs);
+                mmvq_dense(wq->native_type, wq->native_data, xq_, qfull_ + tb * NH * 2 * HD, (int) N, (int) (NH * 2 * HD), n);
                 if (qb) {
                     if (!strata::kernels::memcpy2d_rows(qcur_ + tb * NH * HD, (size_t) HD * 4, qfull_ + tb * NH * 2 * HD, (size_t) HD * 2 * 4,
                                           (size_t) HD * 4, (size_t) (n * NH), cs)) {
@@ -796,7 +816,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
                 }
                 stamp(l, 14, grp);
                 native_quantize_q8_1(attn32_ + tb * NH * HD, xq_, (int) (NH * HD), n, cs);
-                native_mmvq(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n, cs);
+                mmvq_dense(wo->native_type, wo->native_data, xq_, bo_ + tb * N, (int) (NH * HD), (int) N, n);
             }
         } catch (const std::exception& e) {
             err = "verify layer " + std::to_string(l) + ": " + e.what();
@@ -997,6 +1017,7 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
+        for (int rep = 0; rep < headmix_reps; ++rep)
         for (int t = 0; t < T; ++t) {
             BlockBuffers bb = ss.block;
             bb.R = Rt(t);
@@ -1010,7 +1031,8 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         if (head_ != nullptr && head_->loaded()) {
             try {
                 native_quantize_q8_1(head_mixed_, xq_, (int) N, T, cs);
-                native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
+                for (int rep = 0; rep < head_reps; ++rep)
+                    native_mmvq(head_->type(), head_->weights(), xq_, head_logits_, (int) N, (int) n_vocab_, T, cs);
                 if (std::getenv("MAYA_MTP_PROBE") != nullptr) {   // (diagnostic) the main head's input, for the
                     // draft layer's `sample_` to be compared against at the same position
                     float hm[4] = {0, 0, 0, 0};
@@ -1456,6 +1478,23 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
     const cudaError_t se = cudaStreamSynchronize(cs_);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    if (const char* lf = std::getenv("MAYA_DUMP_LOGITS"); lf != nullptr && next_ == nullptr && T >= 2) {
+        // (diagnostic) the first multi-token window's head logits, for a bitwise / tolerance comparison of a
+        // rewritten head or dense path against the baseline binary: one file per run, {T, n_vocab} then floats.
+        static int dumped = 0;
+        if (dumped++ == 0) {
+            std::vector<float> h((size_t) T * (size_t) n_vocab_);
+            if (cudaMemcpy(h.data(), head_logits_, h.size() * 4, cudaMemcpyDeviceToHost) == cudaSuccess) {
+                if (FILE* f = std::fopen(lf, "wb")) {
+                    const int32_t hdr[2] = {(int32_t) T, (int32_t) n_vocab_};
+                    std::fwrite(hdr, 4, 2, f);
+                    std::fwrite(h.data(), 4, h.size(), f);
+                    std::fclose(f);
+                    std::fprintf(stderr, "maya dbg: dumped %d x %lld head logits to %s\n", T, (long long) n_vocab_, lf);
+                }
+            }
+        }
+    }
     if (std::getenv("MAYA_LAUNCH_TIMING") != nullptr) {   // (diagnostic) the launches against the window's wall time
         ++g_win; g_wall += ms_since(t0);
         if (g_ev != nullptr && g_win % 4 == 0 && !nograph_) {

@@ -1000,6 +1000,7 @@ struct Q3KTraits {
 struct Q6KTraits {
     using Block = Q6KBlock;
     static constexpr int DIV = 256, T = 32, KBY = 8, BPI = WARPS * WARP / 32;
+    static constexpr bool fast_q6k = true;   // has a dedicated kernel (native_q6k_fast_kernel)
     // The multi-column kernel can hand one loaded activation slice to several ROWS: the weights differ per row
     // but the activations do not, and re-reading them per row is what took it to 33 GB/s at seven columns.
     static constexpr bool share_act = true;
@@ -1219,6 +1220,157 @@ __global__ void native_mmvq_multi_rows_kernel(const typename F::Block* __restric
         }
 }
 
+
+// ======================= Q6_K multi-column GEMV on the native unsigned byte-dot =======================
+//
+// On MUSA mp_22 the toolkit's `__dp4a` is a source-level scalar loop (mp_ext_61_intrinsics.hpp, the
+// `__MUSA_ARCH__ > 310` branch: four byte extracts, four int multiplies, four adds), measured at 3.56
+// lane-dots/cycle/SM; the native `__musa_dot8_u32(a, b, c)` does an unsigned 4-byte dot in 38.1 lane-dots/cycle/SM
+// (10.7x).  Signed bytes are biased by +128 on both sides and corrected exactly:
+//     sum_i a_i b_i = dot8_u32(a+128, b+128, 0) - 128*(sum a + sum b) - 4*128*128
+//     sum a = dot8_u32(a+128, 0x01010101) - 512                    (same for b)
+// The integer dot is therefore identical to `__dp4a`, and the float accumulation keeps the engine's order, so
+// every column is bitwise equal to the engine's multi_rows kernel.  MODE 1 is an exact FP32 FMA variant (the
+// integer sums stay below 2^24, so every partial sum is exact in float), also bitwise equal.
+// MAYA_MMVQ_FAST=0 restores the old kernel; MAYA_MMVQ_FAST=2 selects the FP32 variant.
+__device__ __forceinline__ unsigned q6k_udot(unsigned a, unsigned b, unsigned c) {
+#if defined(STRATA_USE_MUSA)
+    return __musa_dot8_u32(a, b, c);
+#else
+    unsigned r = c;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) r += (unsigned) ((a >> (8 * i)) & 0xffu) * (unsigned) ((b >> (8 * i)) & 0xffu);
+    return r;
+#endif
+}
+
+template<int NCOLS, int NW, int ROWS, int MODE>
+__launch_bounds__(NW * WARP, 1)
+__global__ void native_q6k_fast_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                       float* __restrict__ y, int n_in, int n_out) {
+    constexpr unsigned ONES = 0x01010101u;
+    const int lane = threadIdx.x & 31, warp = int(threadIdx.x) >> 5;
+    const int row0 = (int(blockIdx.x) * NW + warp) * ROWS;
+    const int nblk = n_in / 256, x_stride = n_in / 32;
+    extern __shared__ char shraw[];
+    Q81Block* sh = reinterpret_cast<Q81Block*>(shraw);
+    float s[ROWS][NCOLS];
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) s[r][j] = 0.0f;
+    for (int k = lane; k < nblk * 32; k += WARP) {
+        const int kbx = k / 32, kqs = k % 32;
+        for (int i = (int) threadIdx.x; i < NCOLS * 8; i += NW * WARP) {
+            const int col = i / 8, blk = i % 8;
+            sh[i] = x[(size_t) col * x_stride + (size_t) kbx * 8 + blk];
+        }
+        __syncthreads();
+        const int bq8 = 4 * (kqs / 16) + (kqs % 16) / 8;
+        const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
+        const int vh_shift = 2 * ((kqs % 16) / 8);
+        const int qh_idx = 8 * (kqs / 16) + kqs % 8;
+        // activation once per column (reused by every row), with its biased form
+        int u[NCOLS][2];
+        float d8[NCOLS][2];
+        unsigned ub[NCOLS][2];
+        int sb[NCOLS][2];
+        float af[NCOLS][8];
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                u[j][i] = reinterpret_cast<const int*>(sh[j * 8 + bq8 + 2 * i].qs)[kqs % 8];
+                d8[j][i] = __low2float(sh[j * 8 + bq8 + 2 * i].ds);
+                if (MODE == 0) {
+                    ub[j][i] = (unsigned) u[j][i] ^ 0x80808080u;
+                    sb[j][i] = (int) q6k_udot(ub[j][i], ONES, 0u) - 512;
+                }
+            }
+            if (MODE == 1) {
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int v = u[j][h];
+                    af[j][4 * h + 0] = (float) (signed char) (v);
+                    af[j][4 * h + 1] = (float) (signed char) (v >> 8);
+                    af[j][4 * h + 2] = (float) (signed char) (v >> 16);
+                    af[j][4 * h + 3] = (float) (signed char) (v >> 24);
+                }
+            }
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const int row = row0 + r;
+            const Q6KBlock* B = w + (size_t) row * nblk + kbx;
+            const int vl = load_int_b2(B->ql, kqs);
+            const int vh = load_int_b2(B->qh, qh_idx) >> vh_shift;
+            const int8_t* sc = B->scales + scale_offset;
+            const float d = __half2float(B->d);
+            if (MODE == 0) {
+                const int code0 = ((vl >> 0) & 0x0f0f0f0f) | ((vh << 4) & 0x30303030);
+                const int code1 = ((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030);
+                const unsigned ab0 = (unsigned) (code0 + 0x60606060);   // (code - 32) + 128
+                const unsigned ab1 = (unsigned) (code1 + 0x60606060);
+                const int sa0 = (int) q6k_udot(ab0, ONES, 0u) - 512;
+                const int sa1 = (int) q6k_udot(ab1, ONES, 0u) - 512;
+                const int rc0 = -128 * sa0 - 65536, rc1 = -128 * sa1 - 65536;
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const int U0 = (int) q6k_udot(ab0, ub[j][0], 0u);
+                    const int U1 = (int) q6k_udot(ab1, ub[j][1], 0u);
+                    const int dp0 = U0 + rc0 - 128 * sb[j][0];
+                    const int dp1 = U1 + rc1 - 128 * sb[j][1];
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int dp = i == 0 ? dp0 : dp1;
+                        ss += d8[j][i] * (dp * sc[4 * i]);
+                    }
+                    s[r][j] += d * ss;
+                }
+            } else {
+                int vi[2];
+#pragma unroll
+                for (int i = 0; i < 2; ++i) {
+                    const int vil = (vl >> (4 * i)) & 0x0f0f0f0f;
+                    const int vih = ((vh >> (4 * i)) << 4) & 0x30303030;
+                    vi[i] = __vsubss4(vil | vih, 0x20202020);
+                }
+                float wf[8];
+#pragma unroll
+                for (int h = 0; h < 2; ++h) {
+                    const int v = vi[h];
+                    wf[4 * h + 0] = (float) (signed char) (v);
+                    wf[4 * h + 1] = (float) (signed char) (v >> 8);
+                    wf[4 * h + 2] = (float) (signed char) (v >> 16);
+                    wf[4 * h + 3] = (float) (signed char) (v >> 24);
+                }
+#pragma unroll
+                for (int j = 0; j < NCOLS; ++j) {
+                    const float g0 = fmaf(wf[0], af[j][0], fmaf(wf[1], af[j][1], fmaf(wf[2], af[j][2], wf[3] * af[j][3])));
+                    const float g1 = fmaf(wf[4], af[j][4], fmaf(wf[5], af[j][5], fmaf(wf[6], af[j][6], wf[7] * af[j][7])));
+                    const int dp0 = (int) g0, dp1 = (int) g1;
+                    float ss = 0.0f;
+#pragma unroll
+                    for (int i = 0; i < 2; ++i) {
+                        const int dp = i == 0 ? dp0 : dp1;
+                        ss += d8[j][i] * (dp * sc[4 * i]);
+                    }
+                    s[r][j] += d * ss;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int r = 0; r < ROWS; ++r)
+#pragma unroll
+        for (int j = 0; j < NCOLS; ++j) {
+            s[r][j] = warp_sum(s[r][j]);
+            if (lane == 0 && row0 + r < n_out) y[(size_t) j * n_out + row0 + r] = s[r][j];
+        }
+}
+
 template<typename F, int NCOLS>
 void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, cudaStream_t s) {
     const auto* w = static_cast<const typename F::Block*>(weights);
@@ -1228,6 +1380,23 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         const unsigned blocks = unsigned((std::size_t(n_out) + 1) / 2);
         native_mmvq_multi_kernel<F, NCOLS, NW, 2><<<blocks, dim3(WARP, NW), 0, s>>>(w, x, y, n_in, n_out);
         return;
+    }
+    if constexpr (requires { F::fast_q6k; }) {
+        static const int fast_mode = [] {
+            const char* v = std::getenv("MAYA_MMVQ_FAST");
+            return v != nullptr ? std::atoi(v) : 1;
+        }();
+        if (fast_mode != 0 && n_out % (WARPS * 4) == 0) {
+            constexpr int R = 4;
+            const unsigned blocks = unsigned(n_out / (WARPS * R));
+            const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
+            const auto* wq = reinterpret_cast<const Q6KBlock*>(w);
+            if (fast_mode == 2)
+                native_q6k_fast_kernel<NCOLS, WARPS, R, 1><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
+            else
+                native_q6k_fast_kernel<NCOLS, WARPS, R, 0><<<blocks, WARPS * WARP, shbytes, s>>>(wq, x, y, n_in, n_out);
+            return;
+        }
     }
     const dim3 threads(WARP, WARPS);
     static const bool row_shape = [] {   // MAYA_MMVQ_ROW=0 restores llama.cpp's layouts
