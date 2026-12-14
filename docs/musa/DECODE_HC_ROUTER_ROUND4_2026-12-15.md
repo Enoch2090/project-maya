@@ -45,20 +45,23 @@ Floors: noop 3.8 us; base (load + softmax normalize + 3 warp sums) 21.0 us, of w
 own (register pressure/spills), shared merge scans cost ~3.6 us/rank (worse than the 10 shuffles), and ballots
 cost ~0.4 us each.
 
-`bench_up4/up5` (up, graph T=8): row-per-warp (10240 rows, 1280 blocks, shared lo) 182 us; block width COLS=4
-85.6, COLS=8 91.8, COLS=16 85.1 (current), COLS=32 127.8 us; all bitwise equal.  Current up stays.
+`bench_up4/up5/up6` (up, graph T=8): row-per-warp (10240 rows, 1280 blocks, shared lo) 182 us; block width
+COLS=4 85.6, COLS=8 91.8, COLS=16 85.1 (current), COLS=32 127.8 us; row grouping R=2 174 us, R=4 287 us
+(weights of several rows in registers spill); all bitwise equal.  Current up stays.
 
-`bench_doorbell`: 80 KB/layer mapped-host x publish; see the report for the price.  Not changed.
+`bench_doorbell`: 80 KB mapped-host x publish, scalar 18.4 us vs float4 13.3 us (-28%), fence+seq without x
+8.0 us.  The float4 form was tried in `doorbell_publish_kernel` and **reverted**: the engine crashed mid-decode
+(rc=139 after 58 tokens, different token stream), so float4 stores to the mapped host span are not safe here;
+doorbell stays scalar (2.17 ms/window).  Skipping the copy needs a host-pool protocol that does not read x.
 
-## Acceptance (p4, wt-d1 on 352091f4 + these two changes)
+## Acceptance (p4: 352091f4 + the two landed changes)
 
 Profiled 32K (T>1, ms/window) baseline -> p4: down hc0 3.34 -> 2.25, down hc1 3.36 -> 2.27 (total 6.70 ->
-4.52, -2.18); top-10 4.37 -> 4.43 (profiled noise; bench says -0.33); everything else unchanged (hc0 norm
-4.25->4.26, up 5.76+5.43, hc1 norm 3.20, gemv 3.82->3.83, plan 2.70->2.72, doorbell 2.18->2.17, red 0.40).
-T>1 verify 178.46 -> 176.58 ms, window 183.38 -> 181.45 ms (profiled).
+4.52, -2.18); top-10 4.37 -> 4.43 (profiled noise; bench -0.33); everything else unchanged.  Total
+HC+router+plan+PLE 38.93 -> 36.84; profiled T>1 verify 178.46 -> 176.58 ms, window 183.38 -> 181.45 ms.
 
 Clean 32K (standard command, warm): decode **3309.0 ms = 38.7 tok/s (25.85 ms/token)** (lead's merged-main
-baseline: 38.61 tok/s / 25.90 ms/token); prefill 1936.2 tok/s; T>1 verify **154.62 ms**, window **159.43 ms**;
-128 tokens md5 `4eb944084f67f8a9280dd7fe91239286` identical to baseline.  The clean total differs from the
-lead's baseline by only -6 ms (clean runs vary by tens of ms); the profiled per-op numbers (-1.9 ms/window on
-T>1, down -2.18) are the reliable measure of the change.
+baseline 38.61 tok/s / 25.90 ms/token); prefill 1936.2 tok/s; T>1 verify **154.62 ms**, window **159.43 ms**;
+128 tokens md5 `4eb944084f67f8a9280dd7fe91239286` identical to baseline.  Down in-engine 0.0697 -> 0.0469
+ms/layer (-33%), matching the bench.  Clean totals of the two runs differ by only -6 ms (clean runs vary by
+tens of ms); the profiled per-op numbers are the reliable measure.
