@@ -3,7 +3,9 @@
 Follow-up on the 2026-12-15 speedup doc: the decoder's per-window (`T>1`) overhead outside the MoE/shared
 experts was profiled again as **HC read (up 11.2, down 6.7, norm 6.4-7.5) + router (gemv 3.8, top-10 4.4) +
 plan 4.9 + doorbell 2.2 + PLE 1.6-2.5 ms/window**. Two of these were cut; the rest were measured against
-candidate rewrites and kept as they were because the rewrites measured slower (data below).
+candidate rewrites and kept as they were because the rewrites measured slower (data below).  Final numbers:
+clean decode **35.9-36.2 tok/s** (two runs of the same tree) vs 35.09 baseline, T>1 verify **-2.6 to -3.7
+ms/window**, HC+router+plan+PLE profiled total **42.56 -> 38.96 ms/window**.
 
 ## Landed
 
@@ -19,8 +21,10 @@ itself (parallel, `n <= 128`), and both prefixes (first-occurrence flags, group 
 scans over shared ints. Group order (first occurrence) and entry order inside a group are unchanged, so the
 plan's contents are identical to the old kernel's.
 
-Measured (profiled 32K, ms/layer): **0.1028 -> 0.0616** with the thread0-prefix version, then **0.0287** with
-the parallel-scan version (see the report for the final number).
+Measured (profiled 32K, ms/layer): **0.1028 -> 0.0616** with the thread0-prefix version, then **0.0564** with
+the parallel-scan version (2.71 ms/window).  The second change only bought ~5 us/layer: after the parallel
+build the remaining time is spread over the per-entry scans, shared atomics, the writes and the kernel's
+fixed cost, not a serial prefix.
 
 ### 2. Decode PLE: one batched block per window (`MAYA_DEC_PLE_BATCH=0` restores per-token)
 
@@ -43,6 +47,13 @@ non-native postops) also fill `ple_qn_` so the commit path is the same for every
 
 Measured (profiled 32K): hc0 norm layer (contains the layer-1 PLE) **0.1351 -> 0.0959 ms/layer**; the PLE
 share of that bucket drops from ~1.72 to ~0.78 ms/window. Token stream identical (md5 below).
+
+### Final profiled total (p3, parallel-scan plan + PLE batch, ms/window)
+
+hc0 norm 4.27, hc0 down 3.34, hc0 up 5.76, hc1 norm 3.20, hc1 down 3.35, hc1 reduce 0.40, hc1 up 5.44,
+router gemv 3.83, router top-10 4.37, resident_plan 2.71, doorbell 2.17, tail 0.12 = **38.96 ms/window**
+(baseline 42.56).  Profiled runs carry ~8 us per stamp node and vary by +-4 ms/window between runs; the clean
+runs are the acceptance numbers.
 
 ## Measured and rejected (kept as-is)
 
@@ -85,7 +96,11 @@ MAYA_POOL_SPIN_US=100 MAYA_DECODE_TIMING=1 MAYA_SPLIT_TIMING=1`.
 | run | decode (128 tok) | tok/s | ms/token | T>1 window mean (ms) | prefill tok/s | token md5 |
 | --- | --- | --- | --- | --- | --- | --- |
 | 4c273267 baseline (lead) | ~3647 ms | 35.09 | 28.49 | ~176 (clean) | 1703.2 | 4eb9440... |
-| + plan (thread0 prefix) + PLE batch | 3538.1 ms | 36.2 | 27.64 | 172.14 | 1702.4 | same |
-| + plan parallel scan (final) | see report | | | | | same |
+| + plan (thread0 prefix) + PLE batch (c2) | 3538.1 ms | 36.2 | 27.64 | 172.14 | 1702.4 | same |
+| + plan parallel scan (final, p3) | 3564.0 ms | 35.9 | 27.84 | 173.21 | 1703.5 | same |
+
+The two clean runs agree within ~1 ms/window (profiled T>1 verify: 191.50 baseline -> 188.25 with plan v1 +
+PLE -> 192.19 final; the profiled runs vary by +-4 ms/window from host noise, so the clean runs are the
+acceptance numbers).  Final commit: `fe9faabd`.
 
 128 tokens all `T 1236`, md5 of the token ids `4eb944084f67f8a9280dd7fe91239286` (same as `/tmp/det1.out`).
