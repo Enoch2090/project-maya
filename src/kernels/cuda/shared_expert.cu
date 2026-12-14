@@ -26,6 +26,7 @@
 #include "strata/kernels/s2_gemv_q8.hpp"
 #include "strata/kernels/s_gemv.hpp"
 #include "strata/kernels/native_mmvq.hpp"
+#include "strata/kernels/verify_kernels.hpp"   // gpu_stamp: MAYA_VERIFY_PROF_DUMP's per-step stamps
 
 #include <cuda_runtime.h>
 
@@ -181,6 +182,7 @@ __global__ void moe_combine_kernel(const float* __restrict__ parts, const float*
 }  // namespace
 
 void shared_expert_set_native_bf16(bool enabled) { native_bf16 = enabled; }
+bool shared_expert_native_bf16() { return native_bf16; }
 
 namespace {
 __global__ void scale_rows_kernel(float* __restrict__ out, const float* __restrict__ g, int n) {
@@ -192,17 +194,26 @@ __global__ void scale_rows_kernel(float* __restrict__ out, const float* __restri
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
                          const uint16_t* gate_inp_bf16, float* gate, float* up, float* g, float* out, int64_t n_embd,
-                         int64_t n_ff, void* stream) {
+                         int64_t n_ff, void* stream, unsigned long long* stamp) {
     if (n_tok < 1 || n_tok > 8 || !nw.q8_1 || !nw.gate_data || !nw.up_data || !nw.down_data || !stream)
         throw std::invalid_argument("shared_expert_multi: needs 1..8 tokens, native weights, scratch and a stream");
     cudaStream_t cs = (cudaStream_t) stream;
+    // MAYA_VERIFY_PROF_DUMP: 8 stamps into the caller's slot: 0 start, 1 after quant, 2 after gate, 3 after up,
+    // 4 after swiglu+quant, 5 after down, 6 after the scalar gate (+sigmoid), 7 after the scale.
+    auto st = [&](int k) { if (stamp != nullptr) gpu_stamp(stamp, k, stream); };
+    st(0);
     native_quantize_q8_1(x, nw.q8_1, (int) n_embd, n_tok, stream);
+    st(1);
     native_mmvq(nw.gate_type, nw.gate_data, nw.q8_1, gate, (int) n_embd, (int) n_ff, n_tok, stream);
+    st(2);
     native_mmvq(nw.up_type, nw.up_data, nw.q8_1, up, (int) n_embd, (int) n_ff, n_tok, stream);
+    st(3);
     const int n = (int) (n_ff * n_tok);
     native_swiglu_quant_kernel<<<(unsigned) ((n + THREADS - 1) / THREADS), THREADS, 0, cs>>>(
         gate, up, gate, (char*) nw.q8_1, n);
+    st(4);
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
+    st(5);
     static const bool batch = [] { const char* v = std::getenv("MAYA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
     if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows (outputs identical), one sigmoid launch
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
@@ -216,8 +227,10 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
             scalar_gate_kernel<<<1, 256, 0, cs>>>(x_bf16 + (size_t) t * n_embd, gate_inp_bf16, g + t, (int) n_embd);
         }
     }
+    st(6);
     scale_rows_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0, cs>>>(
         out, g, (int) n_embd);
+    st(7);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) throw std::runtime_error(std::string("shared_expert_multi: ") + cudaGetErrorString(e));
 }

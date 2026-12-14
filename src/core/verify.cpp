@@ -196,6 +196,7 @@ Verifier::~Verifier() {
     if (cs_) cudaStreamDestroy(cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
+    if (prof_shared_) cudaFree(prof_shared_);
     void* hosts[] = {h_tok_, h_step_, h_pos_, h_commit_, h_ple_, h_out_, h_x_, h_ids_, h_w_, h_seq_, h_flag_, h_ymiss_,
                      h_flagA_, h_plan_, h_flagB_};
     for (void* h : hosts)
@@ -380,6 +381,10 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         const size_t np = (size_t) g.n_layers * kProfPer + 4;
         if (cudaMalloc((void**) &prof_, np * 8) != cudaSuccess) { prof_on_ = false; prof_ = nullptr; cudaGetLastError(); }
         else { cudaMemset(prof_, 0, np * 8); prof_h_.assign(np, 0); }
+        if (prof_on_ && cudaMalloc((void**) &prof_shared_, (size_t) g.n_layers * 8 * 8) == cudaSuccess) {
+            cudaMemset(prof_shared_, 0, (size_t) g.n_layers * 8 * 8);
+            prof_sh_h_.assign((size_t) g.n_layers * 8, 0);
+        } else { cudaGetLastError(); prof_shared_ = nullptr; }
     }
     Bump real;
     real.base = (uint8_t*) arena_;
@@ -869,12 +874,17 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             nsw.up_type = wsu->native_type; nsw.up_data = wsu->native_data;
             nsw.down_type = wsd->native_type; nsw.down_data = wsd->native_data;
             nsw.q8_1 = xq_;
-            if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows
-            else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);
+            // the bf16 copy of x is only read by the shared expert's scalar gate on the LEGACY path; with the
+            // native BF16 gate (our configuration) it is dead, so skip the kernel (one launch and 80 KB a layer)
+            if (!shared_expert_native_bf16()) {
+                if (dec_batch) f32_to_bf16_bulk(mixed_ + tb * N, sh_bf16_ + tb * N, (int64_t) n * N, cs);   // contiguous rows
+                else for (int t = tb; t < te; ++t) f32_to_bf16_bulk(mixed_ + t * N, sh_bf16_ + t * N, N, cs);
+            }
             try {
                 if (std::getenv("MAYA_MUSA_TRACE")) std::fprintf(stderr, "maya dbg: pre l=%lld B (router done)\n", (long long) l);
                 shared_expert_multi(n, xm, sh_bf16_ + tb * N, nsw, (const uint16_t*) wgi->data, sh_gate_ + (size_t) tb * g.n_ff,
-                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs);
+                                    sh_up_ + (size_t) tb * g.n_ff, sh_g_ + tb, shared_ + tb * N, N, g.n_ff, cs,
+                                    (prof_on_ && grp == 0 && prof_shared_ != nullptr) ? (prof_shared_ + (size_t) l * 8) : nullptr);
             } catch (const std::exception& e) {
                 err = std::string("verify shared expert: ") + e.what();
                 return false;
@@ -1096,6 +1106,22 @@ std::string Verifier::profile_report() {
     }
     std::snprintf(b, sizeof b, " | total %.2f ms/window over %lld windows", total * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_, (long long) prof_windows_);
     out += b;
+    if (prof_shared_ != nullptr) {   // the shared expert block, per layer (ms): the steps inside s17..s18
+        static const char* sn[8] = {"quant", "gate", "up", "swiglu", "down", "gate_dot", "scale", "tail"};
+        for (int k = 0; k < 2; ++k) {
+            double sum = 0;
+            for (int i = 0; i < 8; ++i) sum += prof_sh_sum_[k][i];
+            if (sum <= 0) continue;
+            out += k == 0 ? " | shared GDN (ms/layer):" : " | shared QSA (ms/layer):";
+            for (int i = 0; i < 8; ++i) {
+                std::snprintf(b, sizeof b, " %s %.3f", sn[i], prof_sh_sum_[k][i] * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_);
+                out += b;
+            }
+            std::snprintf(b, sizeof b, " = %.3f", sum * g_prof_ns_per_cycle / 1e6 / (double) prof_windows_);
+            out += b;
+        }
+        for (auto& r : prof_sh_sum_) for (double& d : r) d = 0;
+    }
     for (auto& r : prof_sum_) for (double& d : r) d = 0;
     prof_windows_ = 0;
     return out;
@@ -1688,10 +1714,31 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             std::fflush(g_profdump);
         }
         auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
+        auto ats = [&](int64_t l, int i) { return prof_sh_h_[(size_t) (l * 8 + i)]; };
+        if (prof_shared_ != nullptr) {
+            cudaMemcpy(prof_sh_h_.data(), prof_shared_, prof_sh_h_.size() * 8, cudaMemcpyDeviceToHost);
+            if (g_profdump != nullptr)
+                for (int64_t l = lb_; l < le_ && l < L; ++l)
+                    for (int i = 0; i < 8; ++i)
+                        std::fprintf(g_profdump, "S %lld %d %llu\n", (long long) l, i,
+                                     (unsigned long long) prof_sh_h_[(size_t) (l * 8 + i)]);
+        }
         // this stage's own layers only: a layer split's stage 1 has no stamps for 0..lb_-1 (a report over all
         // 48 read its l=23 gap as at(24,0) - a stamp stage 1 did write - minus its own 0, and printed ~1.9e8 ms)
         for (int64_t l = lb_; l < le_ && l < L; ++l) {
             const int kind = is_qsa_layer(g, l) ? 1 : 0;
+            if (prof_shared_ != nullptr) {   // the shared expert block: s17 .. 0..7 (8 steps) .. s18
+                const unsigned long long sh[8] = {ats(l, 0), ats(l, 1), ats(l, 2), ats(l, 3),
+                                                  ats(l, 4), ats(l, 5), ats(l, 6), ats(l, 7)};
+                // sh[0] is just before quant; sh[1..7] after quant/gate/up/swiglu/down/gate_dot/scale; s18 after tail
+                const unsigned long long src[9] = {at(l, 17), sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], sh[6], sh[7]};
+                const unsigned long long dst[9] = {sh[0], sh[1], sh[2], sh[3], sh[4], sh[5], sh[6], sh[7], at(l, 18)};
+                const int map[9] = {8, 0, 1, 2, 3, 4, 5, 6, 7};   // [s17->sh0: drop, quant, gate, up, swiglu, down, gate_dot, scale, tail]
+                for (int i = 1; i < 9; ++i) {
+                    if (dst[i] == 0 || dst[i] < src[i]) continue;
+                    prof_sh_sum_[kind][map[i]] += (double) (dst[i] - src[i]);
+                }
+            }
             unsigned long long prev = at(l, 0);
             for (int i = 1; i <= 24; ++i) {
                 const unsigned long long x = at(l, i);

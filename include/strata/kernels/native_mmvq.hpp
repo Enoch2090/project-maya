@@ -31,6 +31,9 @@ std::size_t native_q8_1_bytes(int n_in, int ncols = 1);
 // graph capture; captured graphs keep the kernels they captured.
 void native_mmvq_set_multi_exact(bool exact);
 bool native_mmvq_multi_exact();
+void native_mmvq_set_small_r(bool on);      // (diagnostic A/B) small n_out -> one row a warp
+void native_mmvq_set_small_r_mode(int mode); // 0 R4 / 1 row-a-warp / 2 R2 / 3 R1 (small n_out, share_act)
+void native_mmvq_set_small_row(bool on);    // (diagnostic A/B) small-K formats -> one row a warp
 
 // One quantization may serve multiple weight matrices sharing the same input.
 // Q8_1 stores FP16 scale and FP16 warp sum of the ORIGINAL float inputs; it does
