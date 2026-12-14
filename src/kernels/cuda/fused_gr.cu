@@ -208,7 +208,52 @@ constexpr int TQ = TILE / 8 / 32;      // uint4 weight chunks per lane per tile
 // comparable).  research/mp22/hc_down_bench.mu measures the pair at 2.28x the single-block version.
 constexpr int kGrChunks = 4;        // D / TILE for this model (10240 / 2560)
 
-__global__ void __launch_bounds__(THREADS) gr_down_split_kernel(GrMulti m) {
+// Same as gr_down_split_qouter_kernel with the two loops swapped: per token k the ten chunks are read back to
+// back, so the token's 10 KB x tile stays hot in L1 across all eight warps' rows (the block reads the same x as
+// the other warps).  Per (k, q) the dot8 and its place in token k's accumulation order are unchanged, so the
+// partials are bitwise the same; `bench_up4` measured 73.8 us vs 102.3 us for the q-outer order (T=8).
+__global__ void __launch_bounds__(THREADS) gr_down_split_kouter_kernel(GrMulti m) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int T = m.T;
+    const bool inject_block = blockIdx.x == DOWN_BLOCKS;
+    const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
+    const int chunk = blockIdx.y;
+    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC)) &&
+                        !(inject_block && chunk != 0);   // the inject rows are one chunk's worth
+    const int base = chunk * TILE;
+    const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
+    const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
+    float acc[kFusedGrMaxT];
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) acc[k] = 0.0f;
+    uint4 wv[TQ];
+    if (active) {
+#pragma unroll
+        for (int q = 0; q < TQ; ++q) wv[q] = __ldg(w4 + base / 8 + lane + 32 * q);
+    }
+    if (active) {
+#pragma unroll
+        for (int k = 0; k < kFusedGrMaxT; ++k) {
+            if (k >= T) break;
+            const float* xk = m.xn + (size_t) k * (size_t) D + base;
+#pragma unroll
+            for (int q = 0; q < TQ; ++q) acc[k] += dot8(wv[q], xk + (lane + 32 * q) * 8);
+        }
+    }
+    if (!active) return;
+#pragma unroll
+    for (int k = 0; k < kFusedGrMaxT; ++k) {
+        if (k >= T) continue;
+        const float v = warp_sum(acc[k]);
+        if (inject_block) {
+            if (lane == k && chunk == 0) m.a[k].inject_out[row] = v;
+        } else if (lane == k) {
+            m.a[0].partial[((size_t) chunk * kFusedGrMaxT + k) * LR + row] = v;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(THREADS) gr_down_split_qouter_kernel(GrMulti m) {
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int T = m.T;
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
@@ -430,7 +475,10 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         // weights - lo, partial and inject_out are overwritten, never read back - so re-issuing it prices it.
         static const int down_reps = [] { const char* v = std::getenv("MAYA_HC_DOWN_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
         for (int rep = 0; rep < down_reps; ++rep) {
-            gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
+            // MAYA_HC_DOWN_OLD=1: the q-outer loop order (pre-2026-12-15); the k-outer order is bitwise the same.
+            static const bool down_old = [] { const char* v = std::getenv("MAYA_HC_DOWN_OLD"); return v != nullptr && std::atoi(v) != 0; }();
+            if (down_old) gr_down_split_qouter_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
+            else gr_down_split_kouter_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
             if (rep == down_reps - 1) stamp_at(1);
             gr_down_reduce_kernel<<<(kFusedGrMaxT * LR + 127) / 128, 128, 0, st>>>(m);
             if (rep == down_reps - 1) stamp_at(2);

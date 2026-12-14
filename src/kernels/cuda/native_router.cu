@@ -56,7 +56,7 @@ __device__ __forceinline__ float warp_max(float value) {
     return value;
 }
 __launch_bounds__(256, 1)
-__global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
+__global__ void route_old(const float* __restrict__ logits, int32_t* __restrict__ ids,
                       float* __restrict__ weights, int n_tok) {
     // One warp a token; the multi-token call packs all tokens into ONE 256-thread block (32 threads a token
     // measured ~0.11 ms a layer on MUSA - 8 blocks of one 32-lane sub-warp).  The per-token lane mapping, the
@@ -117,6 +117,69 @@ __global__ void route(const float* __restrict__ logits, int32_t* __restrict__ id
     const float inverse_selected_sum = 1.0f / selected_sum;
     if (lane < 10) weights[lane] = selected * inverse_selected_sum;
 }
+// MAYA_ROUTER_OLD=1 keeps the per-rank full rescan.  Here each lane caches its local best (value, expert)
+// across ranks and only the winning lane rescans after clearing its value; every other lane's local best is
+// unchanged.  The rank's best/expert, tie-break, the winning-lane accumulation of selected_sum and the weights
+// are exactly the old kernel's (bench_top10_4: 60.1 us vs 66.9 us, bitwise equal on random and tied logits).
+__launch_bounds__(256, 1)
+__global__ void route(const float* __restrict__ logits, int32_t* __restrict__ ids,
+                      float* __restrict__ weights, int n_tok) {
+    const int token = int(blockIdx.x) * (int(blockDim.x) >> 5) + (int(threadIdx.x) >> 5);
+    const int lane = int(threadIdx.x) & 31;
+    if (token >= n_tok) return;
+    logits += (size_t) token * 512; ids += (size_t) token * 10; weights += (size_t) token * 10;
+    float values[16];
+#pragma unroll
+    for (int i = 0; i < 16; ++i) values[i] = logits[lane + i * 32];
+    float maximum = -INFINITY;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) maximum = max(maximum, values[i]);
+    maximum = warp_max(maximum);
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        values[i] = expf(values[i] - maximum);
+        sum += values[i];
+    }
+    const float reciprocal = 1.0f / warp_sum(sum);
+#pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        values[i] *= reciprocal;
+        if (__isnanf(values[i])) values[i] = -FLT_MAX;
+    }
+    float lb = values[0];
+    int le = lane;
+#pragma unroll
+    for (int i = 1; i < 16; ++i) if (values[i] > lb) { lb = values[i]; le = lane + i * 32; }
+    float selected = 0.0f, selected_sum = 0.0f;
+#pragma unroll
+    for (int rank = 0; rank < 10; ++rank) {
+        float best = lb;
+        int expert = le;
+#pragma unroll
+        for (int mask = 16; mask; mask >>= 1) {
+            const float other = __shfl_xor_sync(0xffffffffu, best, mask, 32);
+            const int other_id = __shfl_xor_sync(0xffffffffu, expert, mask, 32);
+            if (other > best || (other == best && other_id < expert)) { best = other; expert = other_id; }
+        }
+        const int wl = expert & 31, wi = expert >> 5;
+        if (wl == lane) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i)
+                if (i == wi) values[i] = -INFINITY;
+            ids[rank] = expert;
+            selected_sum += best;
+            lb = values[0];
+            le = lane;
+#pragma unroll
+            for (int i = 1; i < 16; ++i) if (values[i] > lb) { lb = values[i]; le = lane + i * 32; }
+        }
+        if (rank == lane) selected = best;
+    }
+    selected_sum = max(warp_sum(selected_sum), 6.103515625e-5f);
+    const float inverse_selected_sum = 1.0f / selected_sum;
+    if (lane < 10) weights[lane] = selected * inverse_selected_sum;
+}
 bool valid(const void* p, size_t bytes) {
     const auto address = reinterpret_cast<uintptr_t>(p);
     return p && address % 4 == 0 && bytes <= UINTPTR_MAX - address;
@@ -133,7 +196,9 @@ void native_router_top10(const float* logits, int32_t* ids, float* weights, void
         || overlap(logits, 512 * 4, ids, 10 * 4) || overlap(logits, 512 * 4, weights, 10 * 4)
         || overlap(ids, 10 * 4, weights, 10 * 4))
         throw std::invalid_argument("native router requires a stream, aligned spans, and disjoint outputs");
-    route<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, 1);
+    static const bool router_old = [] { const char* v = std::getenv("MAYA_ROUTER_OLD"); return v != nullptr && std::atoi(v) != 0; }();
+    if (router_old) route_old<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, 1);
+    else route<<<1, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, 1);
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
@@ -141,8 +206,13 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
     if (!stream || n_tok < 1 || !valid(logits, (size_t) n_tok * 512 * 4) || !valid(ids, (size_t) n_tok * 10 * 4) ||
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
-    if (n_tok <= 8) route<<<1, (unsigned) (32 * n_tok), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
-    else route<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    static const bool router_old = [] { const char* v = std::getenv("MAYA_ROUTER_OLD"); return v != nullptr && std::atoi(v) != 0; }();
+    if (n_tok <= 8) {
+        if (router_old) route_old<<<1, (unsigned) (32 * n_tok), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+        else route<<<1, (unsigned) (32 * n_tok), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    } else {
+        route_old<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+    }
     const auto error = cudaGetLastError();
     if (error != cudaSuccess) throw std::runtime_error(cudaGetErrorString(error));
 }
