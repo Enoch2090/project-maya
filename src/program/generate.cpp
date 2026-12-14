@@ -8504,6 +8504,41 @@ int main(int argc, char** argv) {
             for (int64_t i = 0; i < n - 1; ++i) consumed.push_back((int32_t) ids[(size_t) i]);
             const char* finish = "length";
             const Clock::time_point d0 = Clock::now();
+            // MAYA_WIN_BREAKDOWN=1: this request's decode windows on the host's steady_clock (ms, accumulated);
+            // >=2 also the cudaEvent segment spans of each card's verify window.  Measurement only.
+            static const bool wb_on = std::getenv("MAYA_WIN_BREAKDOWN") != nullptr;
+            static FILE* const wb_log = [] {
+                const char* f = std::getenv("MAYA_WIN_BREAKDOWN_LOG");
+                return f != nullptr && f[0] ? std::fopen(f, "a") : nullptr;
+            }();
+            double wb_c[3][9] = {};   // [all / T=1 / T>1][prep sfx run accept commit emit draft tail total]
+            int64_t wb_cnt[3] = {};
+            const auto wbms = [](Clock::time_point a, Clock::time_point b) {
+                return std::chrono::duration<double, std::milli>(b - a).count();
+            };
+            const int wb_nst = n_stages > 2 ? 2 : n_stages;
+            // per-window snapshots of each card's verifier counters: [own pre hostprep launch0 wait query pool launch
+            // loop sync tail gpu seg0 seg1 seg2]
+            auto wb_snap = [&](double out[2][16]) {
+                for (int q = 0; q < 2; ++q) for (int k = 0; k < 16; ++k) out[q][k] = 0.0;
+                for (int st = 0; st < wb_nst; ++st) {
+                    strata::core::Verifier& v = stage_ver(st);
+                    out[st][0] = v.wb_total - v.wb_next; out[st][1] = v.wb_pre; out[st][2] = v.ms_host;
+                    out[st][3] = v.wb_launch0; out[st][4] = v.ms_wait; out[st][5] = v.wb_query;
+                    out[st][6] = v.ms_pool; out[st][7] = v.wb_launch; out[st][8] = v.wb_loop;
+                    out[st][9] = v.wb_sync; out[st][10] = v.wb_tail; out[st][11] = v.wb_gpu;
+                    out[st][12] = v.wb_seg[0]; out[st][13] = v.wb_seg[1]; out[st][14] = v.wb_seg[2];
+                }
+            };
+            auto wb_csnap = [&](double out[2][3]) {
+                for (int q = 0; q < 2; ++q) for (int k = 0; k < 3; ++k) out[q][k] = 0.0;
+                for (int st = 0; st < wb_nst; ++st) {
+                    strata::core::Verifier& v = stage_ver(st);
+                    out[st][0] = v.ms_commit; out[st][1] = v.wb_commit_host; out[st][2] = v.wb_commit_sync;
+                }
+            };
+            double wb_sg[3][2][16] = {};
+            double wb_cg[3][2][3] = {};
             // MAYA_DECODE_TIMING=1: where a request's decode time goes (one line per request)
             static const bool dec_timing = std::getenv("MAYA_DECODE_TIMING") != nullptr;
             struct DecSnap {
@@ -8535,6 +8570,8 @@ int main(int argc, char** argv) {
             ++dc_request;
             if (cancelled) finish = "cancel";
             while (!cancelled && produced_n < max_new) {
+                const Clock::time_point wb_r0 = Clock::now();
+                double wb_sfx_cur = 0.0;
                 // A window of 2 positions only pays off when there IS a draft to verify: with no drafter
                 // position 1 reads a draft nobody wrote, is never accepted, and its expert pass is wasted.
                 int T = o.mtp.empty() ? 1 : S_mtp;
@@ -8548,7 +8585,9 @@ int main(int argc, char** argv) {
                 bool from_sfx = false;
                 int sfx_match = 0;
                 if (o.suffix_draft > 0 && !first_window && !force_end) {
+                    const Clock::time_point wb_s0 = Clock::now();
                     const int k = sfx.propose(o.mtp.empty() ? std::max(1, S - 1) : S - 1, sbuf.data());
+                    if (wb_on) wb_sfx_cur = wbms(wb_s0, Clock::now());
                     sfx_match = sfx.last_match();
                     // No drafter at all: `drafts` holds nothing, so requiring agreement with it rejected
                     // every proposal.  The agreement check is only meaningful beside a real MTP draft.
@@ -8592,9 +8631,14 @@ int main(int argc, char** argv) {
                 }
                 tr("window", p, T);
                 const Clock::time_point tw0 = Clock::now();
+                double wb_s0[2][16] = {};
+                if (wb_on) wb_snap(wb_s0);
                 // A failure in the window (the graph's first use allocates, and the memory may be gone) ends this
                 // request, not the engine: the next request reads its prompt again and runs.
                 const bool win_ok = guarded([&] { return ver.run(T, window.data(), p, win_pool_fn, win_pool_user, outv.data(), err); }, err);
+                const Clock::time_point wb_a0 = Clock::now();
+                double wb_s1[2][16] = {};
+                if (wb_on) wb_snap(wb_s1);
                 if (!win_ok || drive.d.failed) {
                     const std::string why = drive.d.failed && drive.d.fail ? drive.d.fail : err;
                     std::printf("ERR %s\n", why.c_str());
@@ -8633,6 +8677,9 @@ int main(int argc, char** argv) {
                 bool adapt_ok = true;
                 if (!drive.d.usage.empty() && ((rounds + 1) % o.adapt_every) == 0)
                     adapt_thr = std::thread([&] { adapt_ok = adapt(); });
+                const Clock::time_point wb_c0 = Clock::now();
+                double wb_cc0[2][3] = {};
+                if (wb_on) wb_csnap(wb_cc0);
                 if (!ver.commit(a + 1, err)) {
                     if (adapt_thr.joinable()) adapt_thr.join();
                     std::printf("ERR %s\n", err.c_str());
@@ -8642,6 +8689,9 @@ int main(int argc, char** argv) {
                     cancelled = true;   // the session is between two windows: the next request reads it again
                     break;
                 }
+                const Clock::time_point wb_c1 = Clock::now();
+                double wb_cc1[2][3] = {};
+                if (wb_on) wb_csnap(wb_cc1);
                 // the window's first a + 1 tokens are in the session now (the last output is not: it is next x)
                 for (int i = 0; i <= a; ++i) consumed.push_back(window[(size_t) i]);
                 draft_offered += T - 1;
@@ -8746,6 +8796,36 @@ int main(int argc, char** argv) {
                 if (stop_req.load()) { finish = "cancel"; break; }
                 x = outv[(size_t) a];
                 p += a + 1;
+                const Clock::time_point wb_e = Clock::now();
+                if (wb_on) {
+                    const double d_prep = wbms(wb_r0, tw0), d_run = wbms(tw0, wb_a0), d_acc = wbms(wb_a0, tw1);
+                    const double d_com = wbms(wb_c0, wb_c1), d_emi = wbms(wb_c1, tw2), d_tail = wbms(tw2, wb_e);
+                    const double d_tot = wbms(wb_r0, wb_e);
+                    const double vals[9] = {d_prep, wb_sfx_cur, d_run, d_acc, d_com, d_emi, 0.0, d_tail, d_tot};
+                    const int g = (T == 1) ? 1 : 2;
+                    for (int k = 0; k < 9; ++k) { wb_c[0][k] += vals[k]; wb_c[g][k] += vals[k]; }
+                    ++wb_cnt[0]; ++wb_cnt[g];
+                    for (int st = 0; st < wb_nst; ++st) {
+                        for (int k = 0; k < 16; ++k) {
+                            const double d = wb_s1[st][k] - wb_s0[st][k];
+                            wb_sg[0][st][k] += d; wb_sg[g][st][k] += d;
+                        }
+                        for (int k = 0; k < 3; ++k) {
+                            const double d = wb_cc1[st][k] - wb_cc0[st][k];
+                            wb_cg[0][st][k] += d; wb_cg[g][st][k] += d;
+                        }
+                    }
+                    if (wb_log != nullptr) {
+                        std::fprintf(wb_log, "%lld %d %d %.3f %.3f %.3f %.3f %.3f %.3f %.3f %.3f", (long long) wb_cnt[0], T,
+                                     a, d_prep, wb_sfx_cur, d_run, d_acc, d_com, d_emi, d_tail, d_tot);
+                        for (int st = 0; st < 2; ++st)
+                            for (int k = 0; k < 16; ++k) std::fprintf(wb_log, " %.3f", wb_s1[st][k] - wb_s0[st][k]);
+                        for (int st = 0; st < 2; ++st)
+                            for (int k = 0; k < 3; ++k) std::fprintf(wb_log, " %.3f", wb_cc1[st][k] - wb_cc0[st][k]);
+                        std::fprintf(wb_log, "\n");
+                        std::fflush(wb_log);
+                    }
+                }
             }
             const double decode_ms = std::chrono::duration<double, std::milli>(Clock::now() - d0).count();
             if (std::getenv("MAYA_DECODE_TIMING") != nullptr && dec_windows > 0) {
@@ -8762,6 +8842,84 @@ int main(int argc, char** argv) {
                              (d1.entries - ds0.entries) / (w * L), (d1.hits - ds0.hits) / (w * L), (d1.pcie - ds0.pcie) / (w * L));
                 const std::string pr = ver.profile_report();
                 if (!pr.empty()) std::fprintf(stderr, "maya decode GPU stages (ms/window):%s\n", pr.c_str());
+            }
+            if (wb_on && wb_cnt[0] > 0) {
+                auto wb_line = [&](const char* tag, int g) {
+                    const double n = (double) wb_cnt[g];
+                    if (n <= 0) return;
+                    const double* v = wb_c[g];
+                    std::fprintf(stderr, "maya win breakdown %-4s (%lld windows, %.2f ms/window, sum %.2f ms): "
+                                         "prep %.2f (of which sfx.propose %.2f) | verify run %.2f | accept %.2f | "
+                                         "commit %.2f | emit %.2f | tail %.2f (of which draft %.2f) | window total %.2f\n",
+                                 tag, (long long) wb_cnt[g], v[8] / n, v[8], v[0] / n, v[1] / n, v[2] / n, v[3] / n,
+                                 v[4] / n, v[5] / n, v[7] / n, v[6] / n, v[8] / n);
+                };
+                wb_line("all", 0);
+                wb_line("T=1", 1);
+                wb_line("T>1", 2);
+                std::fprintf(stderr, "maya win breakdown: decode_ms %.2f, window sum %.2f (gap %.2f), windows %lld\n",
+                             decode_ms, wb_c[0][8], decode_ms - wb_c[0][8], (long long) wb_cnt[0]);
+                static const char* wb_tags[3] = {"all", "T=1", "T>1"};
+                for (int g = 1; g < 3; ++g) {
+                    const double gn = (double) wb_cnt[g];
+                    if (gn <= 0) continue;
+                    for (int st = 0; st < wb_nst; ++st) {
+                        const double* s = wb_sg[g][st];
+                        const double* c = wb_cg[g][st];
+                        const double lo = s[8] - s[4] - s[6];
+                        std::fprintf(stderr, "maya win breakdown %-4s stage %d, ms/window: own %.2f = pre %.2f + prep %.2f + "
+                                             "launch0 %.2f + loop %.2f [wait %.2f (query %.2f) + pool %.2f + loop-other %.2f "
+                                             "(launch %.2f)] + sync %.2f + tail %.2f | GPU span %.2f (seg %.2f %.2f %.2f) | "
+                                             "commit %.2f (host %.2f + sync %.2f)\n",
+                                     wb_tags[g], st, s[0] / gn, s[1] / gn, s[2] / gn, s[3] / gn, s[8] / gn, s[4] / gn,
+                                     s[5] / gn, s[6] / gn, lo / gn, s[7] / gn, s[9] / gn, s[10] / gn, s[11] / gn,
+                                     s[12] / gn, s[13] / gn, s[14] / gn, c[0] / gn, c[1] / gn, c[2] / gn);
+                    }
+                }
+                const int stale_n_layers = (int) std::min<int64_t>(64, g.n_layers);
+                for (int st = 0; st < n_stages; ++st) {
+                    strata::core::Verifier& v = stage_ver(st);
+                    const double n = v.windows > 0 ? (double) v.windows : 1.0;
+                    const double own = v.wb_total - v.wb_next;
+                    const double hostprep = v.ms_host;
+                    const double loop_other = v.wb_loop - v.ms_wait - v.ms_pool;
+                    const double sum = v.wb_pre + hostprep + v.wb_launch0 + v.wb_loop + v.wb_sync + v.wb_tail + v.wb_next;
+                    const int dev = st == 0 ? 0 : stages[(size_t) st - 1]->dev;
+                    std::string lw, lp;
+                    for (int l = 0; l < stale_n_layers; ++l) {
+                        char b[32];
+                        if (v.wb_l_n[l] == 0) continue;
+                        std::snprintf(b, sizeof b, " l%d:%.2f", l, v.wb_wait_l[l] / (double) v.wb_l_n[l]);
+                        lw += b;
+                        std::snprintf(b, sizeof b, " %.2f", v.wb_pool_l[l] / (double) v.wb_l_n[l]);
+                        lp += b;
+                    }
+                    if (!lw.empty())
+                        std::fprintf(stderr, "maya win breakdown stage %d per-layer ms: wait%s | pool%s\n", st, lw.c_str(),
+                                     lp.c_str());
+                    std::fprintf(stderr, "maya win breakdown stage %d totals (ms, %lld windows): capture %.1f | launch0 %.1f "
+                                         "| launch-in-loop %.1f (over %lld) | wait %.1f | query %.1f (%lld) | pool %.1f | "
+                                         "loop %.1f | sync %.1f | tail %.1f | next %.1f | commit-host %.1f | commit-sync %.1f | "
+                                         "GPU span %.1f (seg %.1f %.1f %.1f, %lld windows)\n",
+                                 st, (long long) v.windows, v.wb_pre, v.wb_launch0, v.wb_launch,
+                                 (long long) (v.wb_launch_n - v.windows), v.ms_wait, v.wb_query, (long long) v.wb_query_n,
+                                 v.ms_pool, v.wb_loop, v.wb_sync, v.wb_tail, v.wb_next, v.wb_commit_host, v.wb_commit_sync,
+                                 v.wb_gpu, v.wb_seg[0], v.wb_seg[1], v.wb_seg[2], (long long) v.wb_ev_windows);
+                    std::fprintf(stderr, "maya win breakdown stage %d (CUDA%d, %lld windows), ms/window: run %.2f = "
+                                         "pre %.2f + host-prep %.2f (staging %.2f, PLE %.2f, other %.2f) + launch0 %.2f + "
+                                         "loop %.2f [GPU-reach wait %.2f (cudaStreamQuery %.2f over %lld calls + spin %.2f) + "
+                                         "pool %.2f + loop-other %.2f (graph launches %.2f over %lld)] + sync %.2f + tail %.2f + "
+                                         "next-stage %.2f | residual %.2f | commit %.2f = host %.2f + sync %.2f | GPU span %.2f "
+                                         "(seg %.2f %.2f %.2f) over %lld windows\n",
+                                 st, dev, (long long) v.windows, own / n, v.wb_pre / n, hostprep / n, v.wb_stage / n,
+                                 v.wb_ple / n, (hostprep - v.wb_stage - v.wb_ple) / n, v.wb_launch0 / n, v.wb_loop / n,
+                                 v.ms_wait / n, v.wb_query / n, (long long) v.wb_query_n, (v.ms_wait - v.wb_query) / n,
+                                 v.ms_pool / n, loop_other / n, v.wb_launch / n, (long long) v.wb_launch_n,
+                                 v.wb_sync / n, v.wb_tail / n, v.wb_next / n, (v.wb_total - sum) / n,
+                                 v.ms_commit / n, v.wb_commit_host / n, v.wb_commit_sync / n, v.wb_gpu / n,
+                                 v.wb_seg[0] / n, v.wb_seg[1] / n, v.wb_seg[2] / n, (long long) v.wb_ev_windows);
+                }
+                if (wb_log != nullptr) std::fflush(wb_log);
             }
             if (!cancelled) {
                 // a prompt stopped halfway leaves the session somewhere between two chunks: nothing to continue from

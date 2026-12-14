@@ -55,6 +55,21 @@ constexpr float EPS = 1e-6f;
 using Clock = std::chrono::steady_clock;
 double ms_since(Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); }
 const bool g_dbg = std::getenv("MAYA_VERIFY_DEBUG") != nullptr;
+// MAYA_WIN_BREAKDOWN=1: host steady_clock accounting of the verify windows (this file) and of the decode windows
+// (generate.cpp).  >=2: also cudaEvent spans of the window's graph segments on each card's GPU timeline.
+const int g_wb_level = [] { const char* v = std::getenv("MAYA_WIN_BREAKDOWN"); return v != nullptr ? std::atoi(v) : 0; }();
+const bool g_wb_on = g_wb_level != 0;
+// MAYA_WIN_SEGPROF=<file>: one line a window-graph segment - device, T, pos0, segment, its first layer, its last
+// layer, GPU ms (the cudaEvent span of the segment's nodes).  MAYA_VERIFY_PROF_DUMP=<file>: the raw GPU stage
+// stamps in cycles (MAYA_VERIFY_PROFILE=1), for offline analysis of the clock domain.
+static FILE* const g_segprof = [] {
+    const char* f = std::getenv("MAYA_WIN_SEGPROF");
+    return f != nullptr && f[0] ? std::fopen(f, "a") : nullptr;
+}();
+static FILE* const g_profdump = [] {
+    const char* f = std::getenv("MAYA_VERIFY_PROF_DUMP");
+    return f != nullptr && f[0] ? std::fopen(f, "a") : nullptr;
+}();
 #define VDBG(...) do { if (g_dbg) { std::fprintf(stderr, "verify dbg: " __VA_ARGS__); std::fflush(stderr); } } while (0)
 
 struct Bump {
@@ -177,6 +192,7 @@ Verifier::~Verifier() {
     for (auto& e : exec_)
         if (e) cudaGraphExecDestroy(e);
     if (commit_exec_) cudaGraphExecDestroy(commit_exec_);
+    for (auto& e : wb_ev_) if (e) cudaEventDestroy(e);
     if (cs_) cudaStreamDestroy(cs_);
     if (copy_) { cudaStreamSynchronize(copy_); cudaStreamDestroy(copy_); }
     if (arena_) cudaFree(arena_);
@@ -378,6 +394,11 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
     if (cudaStreamCreateWithFlags(&cs_, cudaStreamNonBlocking) != cudaSuccess) {
         err = "verify: stream create failed";
         return false;
+    }
+    if (g_wb_level >= 2 || g_segprof != nullptr) {
+        wb_ev_on_ = true;
+        for (int i = 0; i < 66; ++i)
+            if (cudaEventCreate(&wb_ev_[i]) != cudaSuccess) { wb_ev_on_ = false; (void) cudaGetLastError(); break; }
     }
     // E-6: a layer whose routed experts are all resident is planned on the device.  This was opt-in and off by
     // default ("exact, but neutral on RIBPC 1-2 GPUs"); it is not neutral here: the host publishing a plan a
@@ -1040,7 +1061,15 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
 static double prof_ns_per_cycle() {
     static const double v = [] {
         const char* e = std::getenv("MAYA_PROF_CYCLE_NS");
-        return e != nullptr ? std::atof(e) : 0.5612;
+        if (e != nullptr) return std::atof(e);
+#if defined(STRATA_USE_MUSA)
+        // MUSA's wall_clock64 is a ~21.9 MHz tick (45.72 ns a tick), measured: a 20M-iteration busy kernel is
+        // 44.55M ticks against 2036.7 ms host wall, and the output head's 268,346 ticks against the cudaEvent
+        // segment span's 12.26 ms; the 0.5612 ns/cycle of the AMD path made every stage read 81x too small.
+        return 45.72;
+#else
+        return 0.5612;
+#endif
     }();
     return v;
 }
@@ -1052,7 +1081,7 @@ std::string Verifier::profile_report() {
                                           "k/v+norm-rope", "kv+idx append", "q+q-idx", "scores+topk", "kv-resolve",
                                           "attention", "gate", "", "out-proj", "hc-read1+router", "shared+quant",
                                           "waitA", "VRAM hits", "waitB", "PCIe grp", "waitCPU", "copy+combine",
-                                          "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "", ""};
+                                          "(gap)", "head", "  hc0 norm", "  hc0 down", "  hc0 up", "  hc1 norm", "  hc1 down"};
     std::string out;
     char b[80];
     double total = 0;
@@ -1260,6 +1289,11 @@ bool Verifier::capture_commit(std::string& err) {
 bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool, void* user, int32_t* out,
                    std::string& err) {
     using namespace strata::kernels;
+    struct WbTotal {
+        double* acc;
+        Clock::time_point t0;
+        ~WbTotal() { if (g_wb_on && acc != nullptr) *acc += std::chrono::duration<double, std::milli>(Clock::now() - t0).count(); }
+    } wb_total_guard{g_wb_on ? &wb_total : nullptr, Clock::now()};
     const OnDevice on_device(device_);
     cuda_error_probe("Verifier::run entry");
     if (T < 1 || T > max_t_) { err = "verify: window size out of range"; return false; }
@@ -1282,10 +1316,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         const cudaError_t se = cudaDeviceSynchronize();
         if (se != cudaSuccess) { err = std::string("verify: device sync: ") + cudaGetErrorString(se); return false; }
     }
+    const Clock::time_point wb_cap0 = Clock::now();
     if (!capture(T, err) || !capture_commit(err)) return false;
+    if (g_wb_on) wb_pre += ms_since(wb_cap0);
     VDBG("captured; staging\n");
     const Clock::time_point t0 = Clock::now();
     const QsaShapes s = shapes_of(g);
+    const Clock::time_point wb_st0 = Clock::now();
     for (int t = 0; t < T; ++t) {
         h_tok_[t] = tokens[t];
         qsa_step_fill(h_step_ + t * kStepCount, pos0 + t, s);
@@ -1295,6 +1332,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
         for (int64_t h = 0; h < g.n_head_kv; ++h) pk[t * g.n_head_kv + h] = (int32_t) (pos0 + t);
         for (int64_t h = 0; h < g.idx_q_heads; ++h) pi[t * g.idx_q_heads + h] = (int32_t) (pos0 + t);
     }
+    if (g_wb_on) wb_stage += ms_since(wb_st0);
     if (ss.ple.ready() && ple_stage()) {
         uint32_t rows[kVerifyMaxT * PLE_N_HEADS];
         int32_t prev[2] = {ss.ple_prev[0], ss.ple_prev[1]};
@@ -1303,7 +1341,9 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             prev[0] = prev[1];
             prev[1] = tokens[t];
         }
+        const Clock::time_point wb_pl0 = Clock::now();
         if (!ss.ple.table->gather_batch(rows, (size_t) T, h_ple_, err)) return false;
+        if (g_wb_on) wb_ple += ms_since(wb_pl0);
     }
     *(volatile uint32_t*) h_seq_ = 0;
     *(volatile uint32_t*) h_flag_ = 0;
@@ -1347,6 +1387,7 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     const double _win_ms0 = ms_since(t0);
     auto _lt = Clock::now();
     cudaError_t le = cudaSuccess;
+    if (wb_ev_on_) (void) cudaEventRecord(wb_ev_[0], cs_);
     if (!nograph_) {
         if (seg_n_[T] == 0) {
             le = cudaGraphLaunch(exec_[T], cs_);
@@ -1359,6 +1400,8 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (!nograph_) {
         const double _m = ms_since(_lt); g_launch_ms += _m; if (_m > g_launch_max) g_launch_max = _m; ++g_launch_n;
         if (g_ev != nullptr) cudaEventRecord(g_ev[0], cs_);
+        if (g_wb_on) { wb_launch0 += _m; ++wb_launch_n; }
+        if (wb_ev_on_ && seg_n_[T] >= 1 && seg_n_[T] < 65) (void) cudaEventRecord(wb_ev_[1], cs_);
     }
     (void) cudaStreamQuery(cs_);
     VDBG("launched\n");
@@ -1366,10 +1409,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     volatile uint32_t* const flag = h_flag_;
     const int G = groups_[T] > 0 ? groups_[T] : 1;
     const int gtb[2] = {0, (T + 1) / 2}, gte[2] = {G == 2 ? (T + 1) / 2 : T, T};
+    const Clock::time_point wb_loop0 = Clock::now();
     if (no_doorbell_) {   // nothing in the window waits on the host: launch the segments, wait once
         while (seg_next < seg_n_[T]) {
+            const Clock::time_point wb_l0 = Clock::now();
             le = cudaGraphLaunch(seg_exec_[T][seg_next], cs_);
             if (le != cudaSuccess) { err = "verify: segment launch: " + std::string(cudaGetErrorString(le)); return false; }
+            if (g_wb_on) { wb_launch += ms_since(wb_l0); ++wb_launch_n; }
+            if (wb_ev_on_ && seg_next < 65) (void) cudaEventRecord(wb_ev_[1 + seg_next], cs_);
             ++seg_next;
         }
         const cudaError_t se0 = cudaStreamSynchronize(cs_);
@@ -1388,9 +1435,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             strata_cpu_pause();
             if ((++spins & 1023u) != 0) continue;
             const auto now = Clock::now();
-            if (now - last_flush > std::chrono::microseconds(2000)) {
+            static const std::chrono::microseconds wb_query_us(
+                (long long) (std::getenv("MAYA_VERIFY_QUERY_MS") ? std::atoll(std::getenv("MAYA_VERIFY_QUERY_MS")) * 1000 : 2000));
+            if (now - last_flush > wb_query_us) {
                 last_flush = now;
+                const Clock::time_point wb_q0 = Clock::now();
                 const cudaError_t q = cudaStreamQuery(cs_);
+                if (g_wb_on) { wb_query += ms_since(wb_q0); ++wb_query_n; }
                 if (q != cudaErrorNotReady && *seq < want) {
                     err = "verify: layer " + std::to_string(l) + " never rang (" +
                           (q == cudaSuccess ? std::string("graph finished") : std::string(cudaGetErrorString(q))) + ")";
@@ -1437,8 +1488,13 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
             raise_flag(h_flagB_, want);
         }
         *flag = want;
-        ms_wait += std::chrono::duration<double, std::milli>(b - a).count();
-        ms_pool += ms_since(b);
+        const double wb_d_wait = std::chrono::duration<double, std::milli>(b - a).count();
+        const double wb_d_pool = ms_since(b);
+        ms_wait += wb_d_wait;
+        ms_pool += wb_d_pool;
+        if (g_wb_on && l >= 0 && l < 64) {
+            wb_wait_l[l] += wb_d_wait; wb_pool_l[l] += wb_d_pool; ++wb_l_n[l];
+        }
         if (seg_next < seg_n_[T] && grp == G - 1 && l == seg_last_of_[T][seg_next - 1]) {
             // this layer ends segment seg_next - 1 and its flag is up: the next one can go in
             std::atomic_thread_fence(std::memory_order_seq_cst);
@@ -1448,14 +1504,40 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 err = std::string("verify: segment launch: ") + cudaGetErrorString(le);
                 return false;
             }
-            { const double _m = ms_since(_lt); g_launch_ms += _m; if (_m > g_launch_max) g_launch_max = _m; ++g_launch_n; }
+            { const double _m = ms_since(_lt); g_launch_ms += _m; if (_m > g_launch_max) g_launch_max = _m; ++g_launch_n;
+              if (g_wb_on) { wb_launch += _m; ++wb_launch_n; } }
             if (g_ev != nullptr && seg_next < kMaxSegs) cudaEventRecord(g_ev[seg_next], cs_);
+            if (wb_ev_on_ && seg_next < 65) (void) cudaEventRecord(wb_ev_[1 + seg_next], cs_);
             ++seg_next;
         }
     }
+    if (g_wb_on) wb_loop += ms_since(wb_loop0);
     progress_at("verify window: waiting for the GPU to finish the window (flags A/B/M raised)", (int64_t) T);
+    const Clock::time_point wb_sy0 = Clock::now();
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (g_wb_on) wb_sync += ms_since(wb_sy0);
     if (se != cudaSuccess) { err = std::string("verify: ") + cudaGetErrorString(se); return false; }
+    const Clock::time_point wb_tail0 = Clock::now();
+    if (wb_ev_on_ && !nograph_) {
+        const int ns = seg_n_[T];
+        if (ns > 0 && ns < 65) {
+            float tot = 0.f;
+            for (int i = 0; i < ns; ++i) {
+                float msv = 0.f;
+                if (cudaEventElapsedTime(&msv, wb_ev_[i], wb_ev_[i + 1]) == cudaSuccess) {
+                    if (ns <= 3 && i < 3) wb_seg[i] += (double) msv;
+                    tot += msv;
+                    if (g_segprof != nullptr)
+                        std::fprintf(g_segprof, "%d %d %lld %d %d %d %.3f\n", (int) device_, T, (long long) pos0, i,
+                                     (int) (lb_ + i * (seg_layers_ > 0 ? seg_layers_ : 0)), seg_last_of_[T][i], msv);
+                }
+            }
+            if (g_segprof != nullptr) std::fflush(g_segprof);
+            wb_seg[3] += (double) tot; wb_gpu += (double) tot;
+            ++wb_ev_windows;
+            (void) cudaGetLastError();
+        }
+    }
     if (std::getenv("MAYA_LAUNCH_TIMING") != nullptr) {   // (diagnostic) the launches against the window's wall time
         ++g_win; g_wall += ms_since(t0);
         if (g_ev != nullptr && g_win % 4 == 0 && !nograph_) {
@@ -1597,6 +1679,14 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
     if (prof_on_ && G == 1) {       // the window's GPU stage stamps
         cudaMemcpy(prof_h_.data(), prof_, prof_h_.size() * 8, cudaMemcpyDeviceToHost);
         const int64_t L = g.n_layers;
+        if (g_profdump != nullptr) {   // raw stamps: header "W dev T pos0 window", then "layer stamp cycles"
+            std::fprintf(g_profdump, "W %d %d %lld %lld\n", (int) device_, T, (long long) pos0, (long long) windows);
+            for (int64_t l = 0; l <= L; ++l)
+                for (int i = 0; i < kProfPer; ++i)
+                    std::fprintf(g_profdump, "%lld %d %llu\n", (long long) l, i,
+                                 (unsigned long long) prof_h_[(size_t) (l * kProfPer + i)]);
+            std::fflush(g_profdump);
+        }
         auto at = [&](int64_t l, int i) { return prof_h_[(size_t) (l * kProfPer + i)]; };
         for (int64_t l = 0; l < L; ++l) {
             const int kind = is_qsa_layer(g, l) ? 1 : 0;
@@ -1607,22 +1697,33 @@ bool Verifier::run(int T, const int32_t* tokens, int64_t pos0, PoolMultiFn pool,
                 prof_sum_[kind][i] += (double) (x - prev);
                 prev = x;
             }
-            if (l + 1 < L) prof_sum_[kind][25] += (double) (at(l + 1, 0) - at(l, 24));
-            prof_sum_[kind][27] += (double) (at(l, 27) - at(l, 0));    // hc-read0: norm
-            prof_sum_[kind][28] += (double) (at(l, 28) - at(l, 27));   //           down
-            prof_sum_[kind][29] += (double) (at(l, 1) - at(l, 28));    //           up
-            prof_sum_[kind][1] -= (double) (at(l, 1) - at(l, 0));      // (hc-read0 shown split)
+            // (every delta guarded against a non-monotonic read: a slot a layer did not write is 0, and a raw
+            //  unsigned subtraction then wraps to ~2^64 cycles and swamps the table with ~1e13 ms.  A layer's
+            //  first/last stamps are skipped when a later layer did not write its start (stage 0 has no layer 24).)
+            if (l + 1 < L && at(l + 1, 0) > at(l, 24))
+                prof_sum_[kind][25] += (double) (at(l + 1, 0) - at(l, 24));
+            if (at(l, 27) > at(l, 0)) prof_sum_[kind][27] += (double) (at(l, 27) - at(l, 0));    // hc0: norm
+            if (at(l, 28) > at(l, 27)) prof_sum_[kind][28] += (double) (at(l, 28) - at(l, 27)); //      down
+            if (at(l, 1) > at(l, 28)) prof_sum_[kind][29] += (double) (at(l, 1) - at(l, 28));   //      up
+            if (at(l, 1) > at(l, 0)) prof_sum_[kind][1] -= (double) (at(l, 1) - at(l, 0));      // (shown split)
+            if (at(l, 30) > at(l, 16)) prof_sum_[kind][30] += (double) (at(l, 30) - at(l, 16)); // hc1: norm
+            if (at(l, 31) > at(l, 30)) prof_sum_[kind][31] += (double) (at(l, 31) - at(l, 30)); //      down
         }
-        prof_sum_[0][26] += (double) (at(L, 1) - at(L, 0));
+        if (at(L, 1) > at(L, 0)) prof_sum_[0][26] += (double) (at(L, 1) - at(L, 0));
         ++prof_windows_;
     }
     // ---- a sampled or penalized request: the head's sampling again, host-side so its parameters are this call's
     // own (a captured kernel would replay the same draws forever).  Row t's draw is Philox(seed, pos0 + t): tied to
     // the POSITION it samples, not to how the text was cut into windows, so a seed replays the same text whatever
     // the drafts were. Exact: a rejected row's draw is discarded, and no kept decision depends on a reused draw.
+    if (g_wb_on) wb_tail += ms_since(wb_tail0);
     if (le_ < g.n_layers) {   // a layer split's earlier stage: the hand-off is written (synced above)
         ++windows;
-        return next_ == nullptr || next_->run(T, tokens, pos0, pool, next_user_, out, err);
+        if (next_ == nullptr) return true;
+        const Clock::time_point wb_n0 = Clock::now();
+        const bool nok = next_->run(T, tokens, pos0, pool, next_user_, out, err);
+        if (g_wb_on) wb_next += ms_since(wb_n0);
+        return nok;
     }
     const bool sampled = !sampling_.greedy && sampling_.temperature > 0.0f;
     if (head_sampling_ && (sampled || hist_d_ != nullptr)) {
@@ -1725,7 +1826,10 @@ bool Verifier::commit(int n_keep, std::string& err) {
     if (nograph_ && !record_commit(err)) return false;
     const cudaError_t le = nograph_ ? cudaSuccess : cudaGraphLaunch(commit_exec_, cs_);
     if (le != cudaSuccess) { err = std::string("verify: commit launch: ") + cudaGetErrorString(le); return false; }
+    if (g_wb_on) wb_commit_host += ms_since(t0);
+    const Clock::time_point wb_cm0 = Clock::now();
     const cudaError_t se = cudaStreamSynchronize(cs_);
+    if (g_wb_on) wb_commit_sync += ms_since(wb_cm0);
     if (se != cudaSuccess) { err = std::string("verify: commit: ") + cudaGetErrorString(se); return false; }
     next_pos_ = last_pos0_ + n_keep;
     if (ple_stage())   // stages that share one session must advance it once
