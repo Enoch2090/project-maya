@@ -80,34 +80,40 @@ __device__ __forceinline__ void load8(const QsaAttnPools& p, bool value, long lo
     } else load8_q4(p, value, row, d0, out);
 }
 
-template <int KV_MODE>
+template <int KV_MODE, int HSPLIT>
 __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __restrict__ q, QsaAttnPools p,
                                                              const int32_t* __restrict__ ids,
                                                              const int32_t* __restrict__ step, int n_kv_heads,
                                                              int page_size, float scale, float* __restrict__ part_acc,
                                                              float* __restrict__ part_m, float* __restrict__ part_l,
                                                              int n_chunks, int cap = 0, long long scratch_stride = 0) {
-    // batched form: query blockIdx.z, with its own q row, selection, step and scratch
+    // batched form: query blockIdx.z, with its own q row, selection, step and scratch.
+    // HSPLIT: the G query heads of a KV head are split over HSPLIT blocks (blockIdx.y = kvh*HSPLIT + part), which
+    // halves (or thirds) the query shared memory and multiplies the block count while the partial buffers keep
+    // the merge kernel's (slot, G) layout.  Each head's score/value reductions are independent of the other heads,
+    // so the result is bitwise the unsplit kernel (bench: 671 -> 493 us for HSPLIT=2 at 32K).
+    constexpr int GH = G / HSPLIT;
     q += (size_t) blockIdx.z * (size_t) (n_kv_heads * G) * HD;
     ids += (size_t) blockIdx.z * (size_t) cap;
     step += (size_t) blockIdx.z * kStepCount;
     part_acc += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_m += (size_t) blockIdx.z * (size_t) scratch_stride;
     part_l += (size_t) blockIdx.z * (size_t) scratch_stride;
-    __shared__ __align__(16) float sq[G][HD];     // 12 KB: this KV head's query heads
-    __shared__ float sp[G][CHUNK];                // scores, then probabilities
+    __shared__ __align__(16) float sq[GH][HD];    // this block's query heads of this KV head
+    __shared__ float sp[GH][CHUNK];               // scores, then probabilities
     __shared__ long long srow[CHUNK];             // pool row of each cell (page, kv head, slot)
     const int n_ids = __ldg(step + kStepWidth);
-    const int chunk = blockIdx.x, kvh = blockIdx.y;
+    const int chunk = blockIdx.x, kvh = blockIdx.y / HSPLIT, hbase = (blockIdx.y % HSPLIT) * GH;
     const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
     const int c0 = chunk * CHUNK;
     const int n_here = min(CHUNK, n_ids - c0);
     const int slot = kvh * n_chunks + chunk;
     if (n_here <= 0) {
-        if (t < G) { part_m[slot * G + t] = -FLT_MAX; part_l[slot * G + t] = 0.0f; }
+        if (t < GH) { part_m[slot * G + hbase + t] = -FLT_MAX; part_l[slot * G + hbase + t] = 0.0f; }
         return;
     }
-    for (int i = t; i < G * HD; i += THREADS) sq[i / HD][i % HD] = q[(size_t) (kvh * G) * HD + i];
+    for (int i = t; i < GH * HD; i += THREADS)
+        sq[i / HD][i % HD] = q[(size_t) (kvh * G + hbase + i / HD) * HD + i % HD];
     if (t < CHUNK) {
         long long r = -1;
         if (t < n_here) {
@@ -121,13 +127,13 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
     // scores: each warp takes cells warp, warp+8, ...; each lane holds 8 of the 256 dimensions.
     for (int c = warp; c < CHUNK; c += WARPS) {
         if (c >= n_here) {
-            if (lane < G) sp[lane][c] = -FLT_MAX;
+            if (lane < GH) sp[lane][c] = -FLT_MAX;
             continue;
         }
         float k8[8];
         load8<KV_MODE>(p, false, srow[c], lane * 8, k8);
 #pragma unroll
-        for (int h = 0; h < G; ++h) {
+        for (int h = 0; h < GH; ++h) {
             const float4 qa = *reinterpret_cast<const float4*>(&sq[h][lane * 8]);
             const float4 qb = *reinterpret_cast<const float4*>(&sq[h][lane * 8 + 4]);
             float s = k8[0] * qa.x + k8[1] * qa.y + k8[2] * qa.z + k8[3] * qa.w +
@@ -137,8 +143,8 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         }
     }
     __syncthreads();
-    // per-head chunk max and exp-sum: warp w handles heads w and w+8.
-    for (int h = warp; h < G; h += WARPS) {
+    // per-head chunk max and exp-sum: warp w handles heads w, w+8, ...
+    for (int h = warp; h < GH; h += WARPS) {
         const float a = sp[h][lane], b = sp[h][lane + 32];
         const float m = warp_max(fmaxf(a, b));
         const float ea = (lane < n_here) ? __expf(a - m) : 0.0f;
@@ -146,13 +152,13 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
         sp[h][lane] = ea;
         sp[h][lane + 32] = eb;
         const float l = warp_sum(ea + eb);
-        if (lane == 0) { part_m[slot * G + h] = m; part_l[slot * G + h] = l; }
+        if (lane == 0) { part_m[slot * G + hbase + h] = m; part_l[slot * G + hbase + h] = l; }
     }
     __syncthreads();
-    // values: thread t owns dimension t for all 12 heads.
-    float acc[G];
+    // values: thread t owns dimension t for this block's heads.
+    float acc[GH];
 #pragma unroll
-    for (int h = 0; h < G; ++h) acc[h] = 0.0f;
+    for (int h = 0; h < GH; ++h) acc[h] = 0.0f;
     for (int c = 0; c < n_here; ++c) {
         float v;
         if constexpr (KV_MODE == 0) {
@@ -172,10 +178,10 @@ __global__ void __launch_bounds__(THREADS) attn_chunk_kernel(const float* __rest
             v = (float) nibble * d;
         }
 #pragma unroll
-        for (int h = 0; h < G; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
+        for (int h = 0; h < GH; ++h) acc[h] = fmaf(sp[h][c], v, acc[h]);
     }
 #pragma unroll
-    for (int h = 0; h < G; ++h) part_acc[((size_t) slot * G + h) * HD + t] = acc[h];
+    for (int h = 0; h < GH; ++h) part_acc[((size_t) slot * G + hbase + h) * HD + t] = acc[h];
 }
 
 __global__ void __launch_bounds__(HD) attn_merge_kernel(const float* __restrict__ part_acc,
@@ -230,19 +236,21 @@ void qsa_decode_attn_batch(const float* q, const QsaAttnPools& pools, const int3
     float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
-    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv, (unsigned) n_q);
+    // two blocks per KV head: 6 query heads each, half the query shared memory, twice the blocks
+    constexpr int HSPLIT = 2;
+    const dim3 grid((unsigned) n_chunks, (unsigned) (s.n_head_kv * HSPLIT), (unsigned) n_q);
     cudaStream_t st = (cudaStream_t) stream;
     if (kv_mode == 3)
-        attn_chunk_kernel<3><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<3, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 2)
-        attn_chunk_kernel<2><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<2, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else if (kv_mode == 1)
-        attn_chunk_kernel<1><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<1, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     else
-        attn_chunk_kernel<0><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<0, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, steps, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks, (int) cap, stride);
     attn_merge_kernel<<<dim3((unsigned) s.n_head, (unsigned) n_q), HD, 0, st>>>(part_acc, part_m, part_l, n_chunks,
                                                                                   attn, stride);
@@ -278,19 +286,20 @@ void qsa_decode_attn_step(const float* q, const QsaAttnPools& pools, const int32
     float* part_m = scratch + (size_t) n_chunks * s.n_head * HD;
     float* part_l = part_m + (size_t) n_chunks * s.n_head;
     const float scale = 1.0f / sqrtf((float) HD);
-    const dim3 grid((unsigned) n_chunks, (unsigned) s.n_head_kv);
+    constexpr int HSPLIT = 2;
+    const dim3 grid((unsigned) n_chunks, (unsigned) (s.n_head_kv * HSPLIT));
     cudaStream_t st = (cudaStream_t) stream;
     if (kv_mode == 3)
-        attn_chunk_kernel<3><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<3, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks);
     else if (kv_mode == 2)
-        attn_chunk_kernel<2><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<2, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks);
     else if (kv_mode == 1)
-        attn_chunk_kernel<1><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<1, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks);
     else
-        attn_chunk_kernel<0><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
+        attn_chunk_kernel<0, HSPLIT><<<grid, THREADS, 0, st>>>(q, pools, ids, step, (int) s.n_head_kv, (int) s.page_size,
                                                         scale, part_acc, part_m, part_l, n_chunks);
     attn_merge_kernel<<<(unsigned) s.n_head, HD, 0, st>>>(part_acc, part_m, part_l, n_chunks, attn);
     const cudaError_t e = cudaGetLastError();

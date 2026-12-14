@@ -256,7 +256,12 @@ int main() {
     const long long stride = (long long) qsa_decode_attn_scratch_floats(CAP, s);
     const float scale = 1.0f / sqrtf((float) HD);
     auto run = [&](const char* nm, auto launch) {
-        launch(); musaStreamSynchronize(st);
+        printf("  [%s] launch...\n", nm);
+        launch();
+        musaError_t e = musaGetLastError();
+        printf("  [%s] last err %d (%s)\n", nm, (int) e, musaGetErrorString(e));
+        e = musaStreamSynchronize(st);
+        printf("  [%s] sync err %d (%s)\n", nm, (int) e, musaGetErrorString(e));
         std::vector<float> h((size_t) TQ * 24 * HD);
         musaMemcpy(h.data(), dattn2, h.size() * 4, musaMemcpyDeviceToHost);
         int bad = 0; double mx = 0;
@@ -272,16 +277,18 @@ int main() {
     printf("== attention 32K fp16: engine vs variants (chunk+merge, cold 64MB flush) ==\n");
     auto launch_eng = [&] { qsa_decode_attn_batch(dq, pools, dids, dsteps, CAP, s, dscr2, dattn2, TQ, st); };
     run("engine batch (CHUNK=64)", launch_eng);
-    auto mk = [&](auto kern, int hsplit) { return [&, hsplit] {
-        float* pa = dscr2; float* pm = pa + (size_t) n_chunks * 24 * HD; float* pl = pm + (size_t) n_chunks * 24;
-        kern<<<dim3(n_chunks, NKV * hsplit, TQ), THREADS, 0, st>>>(dq, pools, dids, dsteps, NKV, PS, scale, pa, pm, pl, n_chunks, CAP, stride);
-        merge_kernel<<<dim3(24, TQ), HD, 0, st>>>(pa, pm, pl, n_chunks, dattn2, stride);
-    }; };
-    run("HS1 PRE0", mk(attn_var_kernel<1, 0>, 1));
-    run("HS1 PRE1", mk(attn_var_kernel<1, 1>, 1));
-    run("HS2 PRE0", mk(attn_var_kernel<2, 0>, 2));
-    run("HS2 PRE1", mk(attn_var_kernel<2, 1>, 2));
-    run("HS3 PRE0", mk(attn_var_kernel<3, 0>, 3));
-    run("HS3 PRE1", mk(attn_var_kernel<3, 1>, 3));
+    float* pa0 = dscr2;
+    float* pm0 = pa0 + (size_t) n_chunks * 24 * HD;
+    float* pl0 = pm0 + (size_t) n_chunks * 24;
+#define RUNV(nm, HS, PRE) run(nm, [&] { \
+        attn_var_kernel<HS, PRE><<<dim3(n_chunks, NKV * HS, TQ), THREADS, 0, st>>>(dq, pools, dids, dsteps, NKV, PS, scale, pa0, pm0, pl0, n_chunks, CAP, stride); \
+        merge_kernel<<<dim3(24, TQ), HD, 0, st>>>(pa0, pm0, pl0, n_chunks, dattn2, stride); })
+    RUNV("HS1 PRE0", 1, 0);
+    RUNV("HS1 PRE1", 1, 1);
+    RUNV("HS2 PRE0", 2, 0);
+    RUNV("HS2 PRE1", 2, 1);
+    RUNV("HS3 PRE0", 3, 0);
+    RUNV("HS3 PRE1", 3, 1);
+#undef RUNV
     return 0;
 }
