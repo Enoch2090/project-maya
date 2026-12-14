@@ -31,7 +31,7 @@ static inline size_t align16(size_t x) { return (x + 15) & ~(size_t) 15; }
 
 // ALLSMEM: stage every activation block for every k up front (one sync).  PLANE: weight split-plane layout with
 // aligned 4-byte loads.  Both keep the arithmetic bitwise equal to the engine.
-template<int NCOLS, int NW, int ROWS, bool ALLSMEM, bool PLANE, int STAGE4 = 0>
+template<int NCOLS, int NW, int ROWS, bool ALLSMEM, bool PLANE, int STAGE4 = 0, int HOIST = 0>
 __launch_bounds__(NW * WARP, 1)
 __global__ void dot8_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
                             int n_in, int n_out, size_t row_stride) {
@@ -56,6 +56,32 @@ __global__ void dot8_kernel(const uint8_t* __restrict__ w, const Q81Block* __res
         for (int j = 0; j < NCOLS; ++j) s[r][j] = 0.0f;
     for (int k = lane; k < nblk * 32; k += WARP) {
         const int kbx = k / 32, kqs = k % 32;
+        const int bq8 = 4 * (kqs / 16) + (kqs % 16) / 8;
+        const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
+        const int vh_shift = 2 * ((kqs % 16) / 8);
+        const int qh_idx = 8 * (kqs / 16) + kqs % 8;
+        // HOIST: load this k-block's weight fragments for every row before staging + the barrier, so their memory
+        // latency overlaps the activation copies / barrier / activation prep (same arithmetic, bitwise).
+        int hvl[ROWS], hvh[ROWS]; const int8_t* hsc[ROWS]; float hd[ROWS];
+        if (HOIST) {
+#pragma unroll
+            for (int r = 0; r < ROWS; ++r) {
+                const int row = row0 + r;
+                if (PLANE) {
+                    const uint8_t* rw = w + (size_t) row * row_stride;
+                    hvl[r] = (int) reinterpret_cast<const uint32_t*>(rw)[kbx * 32 + lane];
+                    hvh[r] = (int) reinterpret_cast<const uint32_t*>(rw + ql_sz)[kbx * 16 + qh_idx] >> vh_shift;
+                    hsc[r] = reinterpret_cast<const int8_t*>(rw + ql_sz + qh_sz) + kbx * 16 + scale_offset;
+                    hd[r] = __half2float(*reinterpret_cast<const half*>(rw + ql_sz + qh_sz + sc_sz + kbx * 2));
+                } else {
+                    const Q6KBlock* B = reinterpret_cast<const Q6KBlock*>(w) + (size_t) row * nblk + kbx;
+                    hvl[r] = load_int_b2(B->ql, kqs);
+                    hvh[r] = load_int_b2(B->qh, qh_idx) >> vh_shift;
+                    hsc[r] = B->scales + scale_offset;
+                    hd[r] = __half2float(B->d);
+                }
+            }
+        }
         if (!ALLSMEM) {
             if (STAGE4) {
                 // 16-byte copies: each column's 8 Q8_1 blocks (288 B, 16-aligned) as 18 uint4.
@@ -73,10 +99,6 @@ __global__ void dot8_kernel(const uint8_t* __restrict__ w, const Q81Block* __res
             }
             __syncthreads();
         }
-        const int bq8 = 4 * (kqs / 16) + (kqs % 16) / 8;
-        const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
-        const int vh_shift = 2 * ((kqs % 16) / 8);
-        const int qh_idx = 8 * (kqs / 16) + kqs % 8;
         int u[NCOLS][2];
         float d8[NCOLS][2];
         unsigned ub[NCOLS][2];
@@ -98,7 +120,9 @@ __global__ void dot8_kernel(const uint8_t* __restrict__ w, const Q81Block* __res
             int vl, vh;
             const int8_t* sc;
             float d;
-            if (PLANE) {
+            if (HOIST) {
+                vl = hvl[r]; vh = hvh[r]; sc = hsc[r]; d = hd[r];
+            } else if (PLANE) {
                 const uint8_t* rw = w + (size_t) row * row_stride;
                 vl = (int) reinterpret_cast<const uint32_t*>(rw)[kbx * 32 + lane];
                 vh = (int) reinterpret_cast<const uint32_t*>(rw + ql_sz)[kbx * 16 + qh_idx] >> vh_shift;
@@ -265,6 +289,12 @@ int main(int argc, char** argv) {
         run("dot8 R2 STAGE4", itersm, [&] { dot8_kernel<8, 4, 2, false, false, 1><<<n_out / 8, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
         run("dot8 R1 STAGE4", itersm, [&] { dot8_kernel<8, 4, 1, false, false, 1><<<n_out / 4, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     }
+    if (n_out % 8 == 0)
+        run("dot8 R2 HOIST", itersm, [&] { dot8_kernel<8, 4, 2, false, false, 0, 1><<<n_out / 8, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
+    if (n_out % 4 == 0)
+        run("dot8 R1 HOIST", itersm, [&] { dot8_kernel<8, 4, 1, false, false, 0, 1><<<n_out / 4, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
+    if (n_out % 8 == 0)
+        run("dot8 R2 ALLSMEM+HOIST", allsm, [&] { dot8_kernel<8, 4, 2, true, false, 0, 1><<<n_out / 8, 128, allsm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     if (n_out % 16 == 0)
         run("dot8 NW8 R2 (256th)", itersm, [&] { dot8_kernel<8, 8, 2, false, false><<<n_out / 16, 256, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     if (n_out % 8 == 0)

@@ -1306,15 +1306,30 @@ __global__ void native_q6k_fast_kernel(const Q6KBlock* __restrict__ w, const Q81
         for (int j = 0; j < NCOLS; ++j) s[r][j] = 0.0f;
     for (int k = lane; k < nblk * 32; k += WARP) {
         const int kbx = k / 32, kqs = k % 32;
+        const int bq8 = 4 * (kqs / 16) + (kqs % 16) / 8;
+        const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
+        const int vh_shift = 2 * ((kqs % 16) / 8);
+        const int qh_idx = 8 * (kqs / 16) + kqs % 8;
+        // Load this k-block's weight fragments for every row BEFORE staging the activations and the barrier, so
+        // their latency overlaps the activation copies, the barrier and the activation prep.  The arithmetic is
+        // untouched (research/mp22/q6k_v2_bench.mu HOIST: bitwise the same values; q -6%, qkv -6%, gate -6%,
+        // out -10% cold-L2 net).
+        int hvl[ROWS], hvh[ROWS];
+        const int8_t* hsc[ROWS];
+        float hd[ROWS];
+#pragma unroll
+        for (int r = 0; r < ROWS; ++r) {
+            const Q6KBlock* B = w + (size_t) (row0 + r) * nblk + kbx;
+            hvl[r] = load_int_b2(B->ql, kqs);
+            hvh[r] = load_int_b2(B->qh, qh_idx) >> vh_shift;
+            hsc[r] = B->scales + scale_offset;
+            hd[r] = __half2float(B->d);
+        }
         for (int i = (int) threadIdx.x; i < NCOLS * 8; i += NW * WARP) {
             const int col = i / 8, blk = i % 8;
             sh[i] = x[(size_t) col * x_stride + (size_t) kbx * 8 + blk];
         }
         __syncthreads();
-        const int bq8 = 4 * (kqs / 16) + (kqs % 16) / 8;
-        const int scale_offset = 8 * (kqs / 16) + (kqs % 16) / 4;
-        const int vh_shift = 2 * ((kqs % 16) / 8);
-        const int qh_idx = 8 * (kqs / 16) + kqs % 8;
         // activation once per column (reused by every row), with its biased form
         int u[NCOLS][2];
         float d8[NCOLS][2];
@@ -1345,12 +1360,10 @@ __global__ void native_q6k_fast_kernel(const Q6KBlock* __restrict__ w, const Q81
         }
 #pragma unroll
         for (int r = 0; r < ROWS; ++r) {
-            const int row = row0 + r;
-            const Q6KBlock* B = w + (size_t) row * nblk + kbx;
-            const int vl = load_int_b2(B->ql, kqs);
-            const int vh = load_int_b2(B->qh, qh_idx) >> vh_shift;
-            const int8_t* sc = B->scales + scale_offset;
-            const float d = __half2float(B->d);
+            const int vl = hvl[r];
+            const int vh = hvh[r];
+            const int8_t* sc = hsc[r];
+            const float d = hd[r];
             if (MODE == 0) {
                 const int code0 = ((vl >> 0) & 0x0f0f0f0f) | ((vh << 4) & 0x30303030);
                 const int code1 = ((vl >> 4) & 0x0f0f0f0f) | (((vh >> 4) << 4) & 0x30303030);
