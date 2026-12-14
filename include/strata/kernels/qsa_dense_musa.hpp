@@ -25,8 +25,6 @@ void dense_gather_vt(const uint16_t* vpool, const int32_t* pt, int nkv, int ps, 
                      uint16_t* vt2, cudaStream_t st);
 void dense_softmax_full(const float* S, int rows, const int32_t* info, uint16_t* Pcat, float* mbuf, float* lbuf,
                         cudaStream_t st);
-void dense_softmax_full2(const float* S, int rows, const int32_t* info, uint16_t* Pcat, float* mbuf, float* lbuf,
-                         cudaStream_t st);
 void dense_softmax(const float* S, int rows, int base_cells, int sp, const int32_t* info, uint16_t* Pcat,
                    float* mbuf, float* lbuf, cudaStream_t st);
 void dense_tail(const float* q, int64_t q0, int nq, int kvh, const uint16_t* kpool, const uint16_t* vpool,

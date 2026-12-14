@@ -113,12 +113,14 @@ int main(int argc, char** argv) {
             int pat = (int)(i % 4);
             int64_t np = 2048;
             for (int64_t c = 0; c < np; ++c) sel[c] = (int32_t)c;
-            // 3 cells in {2048,2049,2050} u {pos-2,pos-1,pos}: pattern 0: all three fillers, no tail;
-            // 1: 2048,2049 + pos-1; 2: 2048,2050 + pos-2; 3: 2049,2050 + pos
-            if (pat == 0) sel[np++] = 2048, sel[np++] = 2049, sel[np++] = 2050;
-            else if (pat == 1) sel[np++] = 2048, sel[np++] = 2049, sel[np++] = (int32_t)(pos - 1);
-            else if (pat == 2) sel[np++] = 2048, sel[np++] = 2050, sel[np++] = (int32_t)(pos - 2);
-            else sel[np++] = 2049, sel[np++] = 2050, sel[np++] = (int32_t)pos;
+            // the 3 cells beyond the base: from {2048,2049,2050} u {pos-2,pos-1,pos}, ascending
+            int32_t tail[3];
+            if (pat == 0) tail[0] = 2048, tail[1] = 2049, tail[2] = 2050;
+            else if (pat == 1) tail[0] = 2048, tail[1] = 2049, tail[2] = (int32_t)(pos - 1);
+            else if (pat == 2) tail[0] = 2048, tail[1] = (int32_t)(pos - 2), tail[2] = 2050;
+            else tail[0] = 2049, tail[1] = 2050, tail[2] = (int32_t)pos;
+            std::sort(tail, tail + 3);
+            for (int t = 0; t < 3; ++t) sel[np++] = tail[t];
             steps[i * k::kStepCount + k::kStepWidth] = (int32_t)np;
         }
     }

@@ -17,10 +17,10 @@ namespace {
 
 constexpr int DQ_HD = 256;
 constexpr int DQ_G = 12;
-constexpr int DQ_MAXB = 2051;   // 2048 shared prefix cells + the 3 tie-fill cells 2048..2050
-constexpr int DQ_SP = 2064;     // DQ_MAXB rounded up to a multiple of 16
-constexpr int DQ_BLOCKQ = 512;  // queries per GEMM block (M = 6144 rows fills two 48-tile waves)
-constexpr int DQ_R = DQ_BLOCKQ * DQ_G;
+constexpr int DQ_FULL_BASE = 2048;   // the shared prefix is cells 0..2047; the <=3 remaining cells are the tail
+constexpr int DQ_SP = 2048;
+constexpr int DQ_SMALL_Q = 256;      // queries per GEMM block for short chunks (keeps the ppl workspace small)
+constexpr int DQ_BIG_Q = 1024;       // queries per GEMM block for long chunks: PV stays at ~0.38 ms for M=12288
 constexpr int DQ_INFO = 6;
 constexpr size_t DQ_ALIGN = 256;
 
@@ -39,32 +39,38 @@ struct DenseWs {
 
 size_t align_up(size_t x) { return (x + DQ_ALIGN - 1) & ~(DQ_ALIGN - 1); }
 
-// The workspace sizes, in the order carve() hands them out.  qcat/kbase2/vt2/S/Pcat/O/m/l depend only on the
-// fixed block geometry; `info` is per chunk query.
+// Workspace sizes in carve() order.  Short chunks (n_q <= 1024) use 256-query blocks and a ~61 MB workspace, so
+// the prefill arena's max(gdn, qsa, moe) region does not grow for the perplexity chunk (1024 tokens); long chunks
+// use 1024-query blocks (~231 MB), which still stays below the MoE region of a 5120-token chunk.
 struct WsLayout {
+    bool big;
+    int blockq, R;
     size_t off_qcat, off_kbase2, off_vt2, off_S, off_Pcat, off_O, off_mbuf, off_lbuf, off_info, off_flag, total;
 };
 WsLayout layout(int64_t n_q) {
     WsLayout l{};
+    l.big = n_q > 1024;
+    l.blockq = l.big ? DQ_BIG_Q : DQ_SMALL_Q;
+    l.R = l.blockq * DQ_G;
     size_t o = 0;
     auto put = [&](size_t bytes) { const size_t at = o; o += align_up(bytes); return at; };
-    l.off_qcat = put((size_t)DQ_R * 512 * 2);
+    l.off_qcat = put((size_t)l.R * 512 * 2);
     l.off_kbase2 = put((size_t)DQ_SP * 512 * 2);
     l.off_vt2 = put((size_t)DQ_HD * 2 * DQ_SP * 2);
-    l.off_S = put((size_t)DQ_R * DQ_SP * 4);
-    l.off_Pcat = put((size_t)DQ_R * 2 * DQ_SP * 2);
-    l.off_O = put((size_t)DQ_R * DQ_HD * 4);
-    l.off_mbuf = put((size_t)DQ_R * 4);
-    l.off_lbuf = put((size_t)DQ_R * 4);
+    l.off_S = put((size_t)l.R * DQ_SP * 4);
+    l.off_Pcat = put((size_t)l.R * 2 * DQ_SP * 2);
+    l.off_O = put((size_t)l.R * DQ_HD * 4);
+    l.off_mbuf = put((size_t)l.R * 4);
+    l.off_lbuf = put((size_t)l.R * 4);
     l.off_info = put((size_t)n_q * DQ_INFO * 4);
     l.off_flag = put(4);
     l.total = o;
     return l;
 }
 
-bool carve(uint8_t* base, size_t bytes, int64_t n_q, DenseWs& w) {
+bool carve(uint8_t* base, size_t bytes, int64_t n_q, DenseWs& w, WsLayout& l) {
     if (base == nullptr) return false;
-    const WsLayout l = layout(n_q);
+    l = layout(n_q);
     if (bytes < l.total) return false;
     w.qcat = reinterpret_cast<uint16_t*>(base + l.off_qcat);
     w.kbase2 = reinterpret_cast<uint16_t*>(base + l.off_kbase2);
@@ -87,8 +93,9 @@ bool qsa_prompt_attn_dense(const float* q, const strata::kernels::QsaAttnPools& 
                            const int32_t* steps, int64_t cap, const strata::kernels::QsaShapes& s, float* attn,
                            int64_t n_q, int64_t pos0, Gemm& gemm, void* stream, void* ws, size_t ws_bytes) {
     using namespace strata::kernels;
-    static const bool dbg = std::getenv("MAYA_PROMPT_ATTN_DENSE_DEBUG") != nullptr;
-    static const bool sm2 = std::getenv("MAYA_DENSE_SOFTMAX_V1") == nullptr;   // pair-vectorized softmax by default
+    static const char* dbgv = std::getenv("MAYA_PROMPT_ATTN_DENSE_DEBUG");
+    static const bool dbg = dbgv != nullptr;
+    static const bool dbg_all = dbgv != nullptr && dbgv[0] == (char)50;   // =2: phase breakdown of every call
     auto refuse = [&](const char* why) {
         if (dbg) std::fprintf(stderr, "qsa_prompt_attn_dense: refused (%s) pos0=%lld n=%lld\n", why, (long long)pos0, (long long)n_q);
         return false;
@@ -98,14 +105,18 @@ bool qsa_prompt_attn_dense(const float* q, const strata::kernels::QsaAttnPools& 
     if (pools.k_pool == nullptr || pools.v_pool == nullptr || pools.k_q != nullptr) return refuse("pools not fp16");
     if (pools.page_table == nullptr || ids == nullptr || steps == nullptr || cap <= 0 || cap > 4096) return refuse("args");
     DenseWs w{};
-    if (!carve(reinterpret_cast<uint8_t*>(ws), ws_bytes, n_q, w)) return refuse("workspace");
+    WsLayout l{};
+    if (!carve(reinterpret_cast<uint8_t*>(ws), ws_bytes, n_q, w, l)) return refuse("workspace");
     cudaStream_t st = (cudaStream_t) stream;
     const int64_t pos_last = pos0 + n_q - 1;
-    const int base_cells = (int)std::min<int64_t>(DQ_MAXB, pos_last + 1);
+    const int base_cells = (int)std::min<int64_t>(DQ_FULL_BASE, pos_last + 1);
     const int sp = (base_cells + 15) & ~15;   // GEMM N (QK) and K (PV, 2*sp) must be multiples of 16
+    const int nkv = (int)s.n_head_kv, ps = (int)s.page_size;
+    const int blockq = l.blockq;
+    const int nblk = (int)((n_q + blockq - 1) / blockq);
 
-    // 1. structure check: every id is in base cells or in this query's {pos-2,pos-1,pos}; the shared prefix
-    //    ids[0..min(w,2048)-1] is 0,1,2,....  Any violation falls back to the tile / decode kernels.
+    // 1. structure check: ids[0..min(w,2048)-1] == 0.., every id beyond the prefix is among {2048,2049,2050} or
+    //    {pos-2,pos-1,pos}, at most 3.  Any violation falls back to the tile / decode kernels.
     if (cudaMemsetAsync(w.flag, 0, 4, st) != cudaSuccess) {
         cudaGetLastError();
         return refuse("memset flag");
@@ -116,13 +127,16 @@ bool qsa_prompt_attn_dense(const float* q, const strata::kernels::QsaAttnPools& 
         cudaGetLastError();
         return refuse("check copy");
     }
-    if (flag != 0) return refuse("selection shape");   // caller falls back to the tile / decode kernels
+    if (flag != 0) return refuse("selection shape");
     const float g = 1.4426950408889634f / 16.0f;
-    const int nkv = (int)s.n_head_kv, ps = (int)s.page_size;
-    const int nblk = (int)((n_q + DQ_BLOCKQ - 1) / DQ_BLOCKQ);
-    // (debug) phase markers for the first call per device: gather, qsplit, qk, softmax, pv, tail
+
+    // ---- debug: phase markers for the first call (or every call with DEBUG=2)
     static bool done[64] = {};
-    const bool ev_on = dbg && !done[0] && nblk <= 20;
+    static int ncall[64] = {};
+    int dev = 0;
+    cudaGetDevice(&dev);
+    if (dev < 0 || dev >= 64) dev = 0;
+    const bool ev_on = dbg && (dbg_all || !done[0]);
     enum { EV_MAX = 1 + 2 * (1 + 20 * 5) + 1 };
     cudaEvent_t ev[EV_MAX];
     int gs[2], ge[2], bs[2][20][5];
@@ -132,32 +146,30 @@ bool qsa_prompt_attn_dense(const float* q, const strata::kernels::QsaAttnPools& 
         cudaEventRecord(ev[idx++], st);
     }
     for (int kvh = 0; kvh < nkv; ++kvh) {
-        gs[kvh] = (kvh == 0) ? 0 : idx - 1;
+        if (ev_on) gs[kvh] = (kvh == 0) ? 0 : idx - 1;
         // base cells: K rows duplicated ([sp][512]) and V transposed twice ([256][2*sp]); padding zero
-        const int kp_rows = sp;
-        if (cudaMemsetAsync(w.kbase2, 0, (size_t)kp_rows * 512 * 2, st) != cudaSuccess ||
-            cudaMemsetAsync(w.vt2, 0, (size_t)DQ_HD * 2 * sp * 2, st) != cudaSuccess) {
-            cudaGetLastError();
-            return refuse("memset base");
+        if (sp > base_cells) {
+            if (cudaMemsetAsync(w.kbase2, 0, (size_t)sp * 512 * 2, st) != cudaSuccess ||
+                cudaMemsetAsync(w.vt2, 0, (size_t)DQ_HD * 2 * sp * 2, st) != cudaSuccess) {
+                cudaGetLastError();
+                return refuse("memset base");
+            }
         }
-        if (ev_on) cudaEventRecord(ev[idx++], st);
         dense_gather_k((const uint16_t*)pools.k_pool, pools.page_table, nkv, ps, kvh, base_cells, w.kbase2, st);
         dense_gather_vt((const uint16_t*)pools.v_pool, pools.page_table, nkv, ps, kvh, base_cells, sp, w.vt2, st);
-        ge[kvh] = idx;
-        if (ev_on) cudaEventRecord(ev[idx++], st);
-        for (int64_t b0 = 0; b0 < n_q; b0 += DQ_BLOCKQ) {
-            const int bi = (int)(b0 / DQ_BLOCKQ);
-            const int nq = (int)std::min<int64_t>(DQ_BLOCKQ, n_q - b0);
+        if (ev_on) ge[kvh] = idx, cudaEventRecord(ev[idx++], st);
+        for (int bi = 0; bi < nblk; ++bi) {
+            const int64_t b0 = (int64_t)bi * blockq;
+            const int nq = (int)std::min<int64_t>(blockq, n_q - b0);
             const int rows = nq * DQ_G;
             if (ev_on) bs[kvh][bi][0] = idx, cudaEventRecord(ev[idx++], st);
             dense_qsplit(q, b0, nq, kvh, g, w.qcat, st);
             // S = [Qhi | Qlo] . [K | K]^T: one GEMM, K = 512, log2 scores in [rows][sp]
             gemm.f16(w.qcat, w.kbase2, w.S, rows, sp, 512, sp, 0.0f);
             if (ev_on) bs[kvh][bi][1] = idx, cudaEventRecord(ev[idx++], st);
-            if (base_cells == DQ_MAXB) {
-                if (sm2) dense_softmax_full2(w.S, rows, w.info + b0 * DQ_INFO, w.Pcat, w.mbuf, w.lbuf, st);
-                else dense_softmax_full(w.S, rows, w.info + b0 * DQ_INFO, w.Pcat, w.mbuf, w.lbuf, st);
-            } else
+            if (base_cells == DQ_FULL_BASE)
+                dense_softmax_full(w.S, rows, w.info + b0 * DQ_INFO, w.Pcat, w.mbuf, w.lbuf, st);
+            else
                 dense_softmax(w.S, rows, base_cells, sp, w.info + b0 * DQ_INFO, w.Pcat, w.mbuf, w.lbuf, st);
             if (ev_on) bs[kvh][bi][2] = idx, cudaEventRecord(ev[idx++], st);
             // O = [Phi | Plo] . [V^T | V^T]^T: one GEMM, K = 2*sp
@@ -173,8 +185,9 @@ bool qsa_prompt_attn_dense(const float* q, const strata::kernels::QsaAttnPools& 
         cudaEventRecord(ev[idx++], st);
         cudaStreamSynchronize(st);
         done[0] = true;
-        std::fprintf(stderr, "qsa_prompt_attn_dense: used pos0=%lld n=%lld base=%d sp=%d blocks=%d\n",
-                     (long long)pos0, (long long)n_q, base_cells, sp, nblk);
+        const int call = ncall[0]++;
+        std::fprintf(stderr, "qsa_prompt_attn_dense: call %d pos0=%lld n=%lld base=%d sp=%d blocks=%d x%d\n",
+                     call, (long long)pos0, (long long)n_q, base_cells, sp, nblk, nkv);
         double g_ms = 0, qk_ms = 0, sm_ms = 0, pv_ms = 0, tl_ms = 0;
         for (int kvh = 0; kvh < nkv; ++kvh) {
             float t = 0;

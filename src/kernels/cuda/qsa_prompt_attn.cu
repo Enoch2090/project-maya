@@ -1196,28 +1196,27 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
 //
 // Why a second MUSA path: the tile kernel above is limited by shared-memory bandwidth, not tensor-core
 // throughput (load_matrix_sync reads 4 KB of shared memory per 16x16 fragment for 512 B of data, and MUSA's
-// shared memory moves ~27 B/cycle/SM).  The selection dump shows a better shape for this prompt: every full-width
-// query selects the same 2048-cell prefix (cells 0..2047) plus 3 cells, so the union of a whole chunk of queries
-// is just cells 0..2050 plus each query's own <=3 recent tail cells.  Attention over the shared prefix is then
-// dense GEMMs through muBLAS, with a per-query mask for the <=3 prefix cells a query did not select and a small
-// FP32 tail kernel for the recent cells.  These kernels do the pieces the GEMMs cannot:
-//   dense_check_kernel  verify the structure (ids[0..min(w,2048)-1] == 0.., every id in base or in {pos-2,pos-1,pos})
-//                       and build per-query masks/tails; any violation makes the caller fall back to the tile kernel
+// shared memory moves ~27 B/cycle/SM).  The selection dump shows a better shape for this prompt: every
+// full-width query selects the same 2048-cell prefix (cells 0..2047) plus 3 cells from {2048,2049,2050} and
+// {pos-2,pos-1,pos}.  Attention over the shared prefix is then dense GEMMs through muBLAS with no mask at all
+// for full-width queries, and a small FP32 tail kernel for the <=3 remaining cells (which includes the tie-fill
+// cells 2048..2050, so the base is exactly 2048 and every GEMM dimension is a multiple of 128).
+//   dense_check_kernel  verify the structure (ids[0..min(w,2048)-1] == 0.., the rest among {2048,2049,2050} and
+//                       {pos-2,pos-1,pos}, at most 3) and build per-query tail lists; violation -> fall back
 //   dense_qsplit_kernel Q [nq][24][256] fp32 -> qcat [nq][12][512] fp16: per row [qhi | qlo] of q * scale_log2,
 //                       so one GEMM over K=512 computes the log2 scores (QK hi+lo in a single product)
 //   dense_gather_k_kernel / dense_gather_vt_kernel  base cells -> kbase2 [sp][512] ([K | K]) and
 //                       vt2 [256][2*sp] ([V^T | V^T]) so one GEMM over K=2*sp computes (Phi + Plo) V^T
-//   dense_softmax_full_kernel  masked log2-softmax for the full-width shape (base 2051, sp 2064): one pass over S
-//                       with the 65 per-lane scores in registers, P hi/lo written into Pcat [rows][2*sp]
-//   dense_softmax_kernel  the same for short contexts (base_cells < 2051), two passes over S
-//   dense_tail_kernel     merge the <=3 selected tail cells (FP32 q.k, FP16 K/V rows) into the GEMM result
+//   dense_softmax_full_kernel  base 2048, sp 2048: one pass over S, each lane owns two adjacent cells (float2
+//                       loads, packed __half2 stores), P hi/lo written into Pcat [rows][2*sp]
+//   dense_softmax_kernel  the same for a general base (< 2048, short contexts), two passes over S
+//   dense_tail_kernel     merge the <=3 selected cells beyond the base (FP32 q.k, FP16 K/V rows)
 constexpr int DQ_HD = 256;
 constexpr int DQ_G = 12;
-constexpr int DQ_INFO = 6;      // per query: width, base mask bits (cells 2048..2050), 3 tail cells, tail count
+constexpr int DQ_INFO = 6;      // per query: width, (unused), 3 tail cells, tail count
 constexpr int DQ_QKDIM = 2 * DQ_HD;            // 512: [qhi | qlo] and [K | K]
-constexpr int DQ_FULL_CELLS = 2048;            // the shared prefix
-constexpr int DQ_FULL_BASE = 2051;             // 2048 + the 3 tie-fill cells
-constexpr int DQ_FULL_SP = 2064;               // 2051 rounded up to a multiple of 16
+constexpr int DQ_FULL_BASE = 2048;             // the shared prefix
+constexpr int DQ_FULL_SP = 2048;               // base 2048: GEMM N and K are multiples of 128
 
 __device__ __forceinline__ int dq_find(const int32_t* __restrict__ sel, int w, int c) {
     int lo = 0, hi = w - 1;
@@ -1244,7 +1243,7 @@ __global__ void __launch_bounds__(32) dense_check_kernel(const int32_t* __restri
     const int64_t pos = pos0 + i;
     const int w = (int)__ldg(steps + (int64_t)i * kStepCount + kStepWidth);
     const int32_t* sel = ids + (int64_t)i * cap;
-    const int np = w < 2048 ? w : 2048;
+    const int np = w < base_cells ? w : base_cells;
     for (int j = t; j < np; j += 32)
         if (__ldg(sel + j) != j) bad = 1;
     __syncthreads();
@@ -1255,30 +1254,28 @@ __global__ void __launch_bounds__(32) dense_check_kernel(const int32_t* __restri
             const int c = __ldg(sel + j);
             if (c < base_cells) continue;
             if (c == pos - 2 || c == pos - 1 || c == pos) continue;
+            if (base_cells == DQ_FULL_BASE && c >= 2048 && c <= 2050) continue;
             ok = 0;
             break;
         }
     }
-    int bm = 0;
-    if (ok && base_cells > 2048)
-        for (int c = 2048; c < base_cells; ++c)
-            if (dq_find(sel, w, c)) bm |= 1 << (c - 2048);
     int nt = 0;
     int32_t* out = info + (int64_t)i * DQ_INFO;
     if (ok) {
-        for (int k = 1; k <= 3; ++k) {   // pos-2, pos-1, pos ascending
-            const int c = (int)pos - (3 - k);
-            if (c >= base_cells && dq_find(sel, w, c)) out[2 + nt++] = c;
+        // everything beyond the prefix is the tail: <= 3 cells (the tie-fill cells 2048..2050 and/or the recents)
+        for (int j = np; j < w; ++j) {
+            if (nt >= 3) { ok = 0; break; }
+            out[2 + nt++] = __ldg(sel + j);
         }
     }
     out[0] = w;
-    out[1] = bm;
-    out[5] = nt;
-    for (int k = 2 + nt; k < 5; ++k) out[k] = -1;
+    out[1] = 0;
+    out[5] = ok ? nt : 0;
+    for (int k = 2 + (ok ? nt : 0); k < 5; ++k) out[k] = -1;
     if (!ok) flag[0] = 1;
 }
 
-// Q rows -> qcat [nq][12][512] fp16: [qhi | qlo] of q * scale_log2 (or of q * 1; g passed in).
+// Q rows -> qcat [nq][12][512] fp16: [qhi | qlo] of q * g (g = log2(e)/16).
 __global__ void __launch_bounds__(256) dense_qsplit_kernel(const float* __restrict__ q, int64_t q0, int nq, int kvh,
                                                             float g, uint16_t* __restrict__ qcat) {
     const int i = blockIdx.x;
@@ -1351,8 +1348,10 @@ __global__ void __launch_bounds__(256) dense_gather_vt_kernel(const uint16_t* __
     }
 }
 
-// Full-width masked log2-softmax (base 2051, sp 2064): one pass over S, all 65 per-lane scores in registers;
-// writes P hi and lo into Pcat [rows][2*sp] (Pcat[c] = hi, Pcat[sp + c] = lo), and m/l per row.
+// Full-width softmax (base 2048, sp 2048): one pass over S, two adjacent cells per lane (float2 loads, packed
+// __half2 stores), 32 steps cover the 2048 base cells; P hi/lo go into Pcat [rows][2*sp] (hi at c, lo at sp+c).
+// Full-width queries select all 2048 base cells, so there is no mask; the chunk's early identity queries
+// (w < 2048) are masked by c < w.
 __global__ void __launch_bounds__(256) dense_softmax_full_kernel(const float* __restrict__ S, int rows,
                                                                  const int32_t* __restrict__ info,
                                                                  uint16_t* __restrict__ Pcat,
@@ -1361,112 +1360,11 @@ __global__ void __launch_bounds__(256) dense_softmax_full_kernel(const float* __
     const int r = blockIdx.x * 8 + warp;
     if (r >= rows) return;
     const int qi = r / DQ_G;
-    const int w = info[qi * DQ_INFO + 0], bm = info[qi * DQ_INFO + 1];
+    const int w = info[qi * DQ_INFO + 0];
     const float* srow = S + (size_t)r * DQ_FULL_SP;
     __half* prow = reinterpret_cast<__half*>(Pcat + (size_t)r * 2 * DQ_FULL_SP);
-    constexpr int JN = (DQ_FULL_SP + 31) / 32;   // 65: cells 0..2079; 2048..2050 may be selected, the rest is padding
-    float x[JN];
-    if (w >= DQ_FULL_CELLS) {
-#pragma unroll
-        for (int j = 0; j < 64; ++j) x[j] = __ldg(srow + j * 32 + lane);
-    } else {
-#pragma unroll
-        for (int j = 0; j < 64; ++j) {
-            const int c = j * 32 + lane;
-            x[j] = (c < w) ? __ldg(srow + c) : -INFINITY;
-        }
-    }
-    x[64] = (lane < 3 && (2048 + lane) < w && ((bm >> lane) & 1)) ? __ldg(srow + 2048 + lane) : -INFINITY;
-    float mx = x[0];
-#pragma unroll
-    for (int j = 1; j < JN; ++j) mx = fmaxf(mx, x[j]);
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    float sum = 0.0f;
-#pragma unroll
-    for (int j = 0; j < JN; ++j) {
-        const int c = j * 32 + lane;
-        const float p = (x[j] == -INFINITY) ? 0.0f : exp2f(x[j] - mx);
-        if (j < 64 || c < DQ_FULL_SP) {
-            const float ps = p * 16384.0f;
-            const __half hi = __float2half_rn(ps);
-            prow[c] = hi;
-            prow[c + DQ_FULL_SP] = __float2half_rn(ps - __half2float(hi));
-        }
-        sum += p;
-    }
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    if (lane == 0) {
-        mbuf[r] = mx;
-        lbuf[r] = sum;
-    }
-}
-
-// The same for a general base (< 2051, short contexts): two passes over S, P hi/lo into Pcat [rows][2*sp].
-__global__ void __launch_bounds__(256) dense_softmax_kernel(const float* __restrict__ S, int rows, int base_cells,
-                                                             int sp, const int32_t* __restrict__ info,
-                                                             uint16_t* __restrict__ Pcat, float* __restrict__ mbuf,
-                                                             float* __restrict__ lbuf) {
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + warp;
-    if (r >= rows) return;
-    const int qi = r / DQ_G;
-    const int w = info[qi * DQ_INFO + 0], bm = info[qi * DQ_INFO + 1];
-    const float* srow = S + (size_t)r * sp;
-    __half* prow = reinterpret_cast<__half*>(Pcat + (size_t)r * 2 * sp);
-    const int maxj = (sp + 31) >> 5;
-    auto score = [&](int c, bool& valid) -> float {
-        valid = false;
-        if (c < base_cells) {
-            if (c < 2048) valid = c < w;
-            else valid = c < w && ((bm >> (c - 2048)) & 1) != 0;
-        }
-        return valid ? __ldg(srow + c) : -INFINITY;
-    };
-    float mx = -INFINITY;
-    for (int j = 0; j < maxj; ++j) {
-        bool valid;
-        const float sc = score(j * 32 + lane, valid);
-        mx = fmaxf(mx, sc);
-    }
-    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
-    float sum = 0.0f;
-    for (int j = 0; j < maxj; ++j) {
-        const int c = j * 32 + lane;
-        if (c >= sp) continue;
-        bool valid;
-        const float sc = score(c, valid);
-        const float p = (valid && mx != -INFINITY) ? exp2f(sc - mx) : 0.0f;
-        const float ps = p * 16384.0f;
-        const __half hi = __float2half_rn(ps);
-        prow[c] = hi;
-        prow[c + sp] = __float2half_rn(ps - __half2float(hi));
-        sum += p;
-    }
-    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
-    if (lane == 0) {
-        mbuf[r] = mx;
-        lbuf[r] = sum;
-    }
-}
-
-
-// Pair-vectorized full-width softmax (base 2051, sp 2176): each lane owns two adjacent cells per step
-// (c = 64*j + 2*lane), so loads are float2 and P hi/lo are packed __half2 stores; 34 steps cover 2176 cells.
-// Cells 2048..2050 may be selected (mask bits), everything above 2050 is padding written as zero.
-__global__ void __launch_bounds__(256) dense_softmax_full2_kernel(const float* __restrict__ S, int rows,
-                                                                  const int32_t* __restrict__ info,
-                                                                  uint16_t* __restrict__ Pcat,
-                                                                  float* __restrict__ mbuf, float* __restrict__ lbuf) {
-    constexpr int J = (DQ_FULL_SP + 63) / 64;   // 33: 32 full pairs + cells 2048..2063 in the last step
-    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
-    const int r = blockIdx.x * 8 + warp;
-    if (r >= rows) return;
-    const int qi = r / DQ_G;
-    const int w = info[qi * DQ_INFO + 0], bm = info[qi * DQ_INFO + 1];
-    const float* srow = S + (size_t)r * DQ_FULL_SP;
-    __half* prow = reinterpret_cast<__half*>(Pcat + (size_t)r * 2 * DQ_FULL_SP);
-    float2 x[J];
-    if (w >= DQ_FULL_CELLS) {
+    float2 x[32];
+    if (w >= DQ_FULL_BASE) {
 #pragma unroll
         for (int j = 0; j < 32; ++j) x[j] = *reinterpret_cast<const float2*>(srow + j * 64 + 2 * lane);
     } else {
@@ -1480,22 +1378,13 @@ __global__ void __launch_bounds__(256) dense_softmax_full2_kernel(const float* _
             x[j] = v;
         }
     }
-    {
-        const int c = 2048 + 2 * lane;
-        float2 v = {-INFINITY, -INFINITY};
-        if (lane < 2) {
-            if (c < w && c < DQ_FULL_BASE && ((bm >> (c - 2048)) & 1)) v.x = __ldg(srow + c);
-            if (c + 1 < w && c + 1 < DQ_FULL_BASE && ((bm >> (c + 1 - 2048)) & 1)) v.y = __ldg(srow + c + 1);
-        }
-        x[32] = v;
-    }
     float mx = fmaxf(x[0].x, x[0].y);
 #pragma unroll
-    for (int j = 1; j < J; ++j) mx = fmaxf(mx, fmaxf(x[j].x, x[j].y));
+    for (int j = 1; j < 32; ++j) mx = fmaxf(mx, fmaxf(x[j].x, x[j].y));
     for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
     float sum = 0.0f;
 #pragma unroll
-    for (int j = 0; j < J; ++j) {
+    for (int j = 0; j < 32; ++j) {
         const int c = j * 64 + 2 * lane;
         const float p0 = (x[j].x == -INFINITY) ? 0.0f : exp2f(x[j].x - mx);
         const float p1 = (x[j].y == -INFINITY) ? 0.0f : exp2f(x[j].y - mx);
@@ -1503,10 +1392,8 @@ __global__ void __launch_bounds__(256) dense_softmax_full2_kernel(const float* _
         const __half2 hi = __floats2half2_rn(ps0, ps1);
         const float2 f = __half22float2(hi);
         const __half2 lo = __floats2half2_rn(ps0 - f.x, ps1 - f.y);
-        if (j < 32 || c < DQ_FULL_SP) {   // the last step's lanes >= 8 are past sp
-            *reinterpret_cast<__half2*>(prow + c) = hi;
-            *reinterpret_cast<__half2*>(prow + DQ_FULL_SP + c) = lo;
-        }
+        *reinterpret_cast<__half2*>(prow + c) = hi;
+        *reinterpret_cast<__half2*>(prow + DQ_FULL_SP + c) = lo;
         sum += p0 + p1;
     }
     for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
@@ -1516,7 +1403,46 @@ __global__ void __launch_bounds__(256) dense_softmax_full2_kernel(const float* _
     }
 }
 
-// merge the query's <=3 selected tail cells (beyond the base) into the GEMM output and normalise.
+// The same for a general base (< 2048, short contexts): two passes over S, P hi/lo into Pcat [rows][2*sp].
+__global__ void __launch_bounds__(256) dense_softmax_kernel(const float* __restrict__ S, int rows, int base_cells,
+                                                             int sp, const int32_t* __restrict__ info,
+                                                             uint16_t* __restrict__ Pcat, float* __restrict__ mbuf,
+                                                             float* __restrict__ lbuf) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int r = blockIdx.x * 8 + warp;
+    if (r >= rows) return;
+    const int qi = r / DQ_G;
+    const int w = info[qi * DQ_INFO + 0];
+    const float* srow = S + (size_t)r * sp;
+    __half* prow = reinterpret_cast<__half*>(Pcat + (size_t)r * 2 * sp);
+    const int maxj = (sp + 31) >> 5;
+    float mx = -INFINITY;
+    for (int j = 0; j < maxj; ++j) {
+        const int c = j * 32 + lane;
+        const float sc = c < w ? __ldg(srow + c) : -INFINITY;
+        mx = fmaxf(mx, sc);
+    }
+    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+    float sum = 0.0f;
+    for (int j = 0; j < maxj; ++j) {
+        const int c = j * 32 + lane;
+        if (c >= sp) continue;
+        const float p = (c < w && mx != -INFINITY) ? exp2f(__ldg(srow + c) - mx) : 0.0f;
+        const float ps = p * 16384.0f;
+        const __half hi = __float2half_rn(ps);
+        prow[c] = hi;
+        prow[c + sp] = __float2half_rn(ps - __half2float(hi));
+        sum += p;
+    }
+    for (int o = 16; o > 0; o >>= 1) sum += __shfl_xor_sync(0xffffffffu, sum, o);
+    if (lane == 0) {
+        mbuf[r] = mx;
+        lbuf[r] = sum;
+    }
+}
+
+// merge the query's <=3 selected cells beyond the base (tie-fill cells 2048..2050 and/or recent cells) into the
+// GEMM output and normalise.
 __global__ void __launch_bounds__(384) dense_tail_kernel(const float* __restrict__ q, int64_t q0, int nq, int kvh,
                                                           const uint16_t* __restrict__ kpool,
                                                           const uint16_t* __restrict__ vpool,
@@ -1531,6 +1457,18 @@ __global__ void __launch_bounds__(384) dense_tail_kernel(const float* __restrict
     if (h >= DQ_G) return;
     const int r = i * DQ_G + h;
     const int nt = info[i * DQ_INFO + 5];
+    if (nt == 0) {   // identity query: O is already the exact answer
+        const float l = lbuf[r];
+        const float* orow = O + (size_t)r * DQ_HD;
+        float* arow = attn + ((q0 + i) * 24 + kvh * DQ_G + h) * DQ_HD;
+        const float inv = (l > 0.0f) ? (1.0f / (16384.0f * l)) : 0.0f;
+#pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            const int d = lane + 32 * k;
+            arow[d] = __ldg(orow + d) * inv;
+        }
+        return;
+    }
     const int64_t qi = q0 + i;
     const float* qrow = q + (qi * 24 + kvh * DQ_G + h) * DQ_HD;
     float qv[8];
@@ -1595,10 +1533,6 @@ void dense_gather_vt(const uint16_t* vpool, const int32_t* pt, int nkv, int ps, 
 void dense_softmax_full(const float* S, int rows, const int32_t* info, uint16_t* Pcat, float* mbuf, float* lbuf,
                         cudaStream_t st) {
     dense_softmax_full_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, st>>>(S, rows, info, Pcat, mbuf, lbuf);
-}
-void dense_softmax_full2(const float* S, int rows, const int32_t* info, uint16_t* Pcat, float* mbuf, float* lbuf,
-                         cudaStream_t st) {
-    dense_softmax_full2_kernel<<<(unsigned)((rows + 7) / 8), 256, 0, st>>>(S, rows, info, Pcat, mbuf, lbuf);
 }
 void dense_softmax(const float* S, int rows, int base_cells, int sp, const int32_t* info, uint16_t* Pcat,
                    float* mbuf, float* lbuf, cudaStream_t st) {
