@@ -508,34 +508,29 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                     const QsaShapes& s, int32_t* ids, void* stream, int32_t* scratch) {
-    // MAYA_TOPK_OLD=1: the original one-block kernel (same ids).  Otherwise MAYA_TOPK_SPLIT (default on, needs
-    // scratch) runs the four-blocks-a-query radix select; MAYA_TOPK_SPLIT=0 falls back to the register kernel.
+    // Default: the original one-block kernel (block_topk_kernel).  MAYA_TOPK_SPLIT=1 (with scratch) selects the
+    // four-blocks-a-query form: bitwise ids and graph-safe for decode, but only ~7% faster (321 -> 299 us at 32K)
+    // and NOT for the prompt path, whose qsa_block_topk calls pass no scratch: there the register kernel is a
+    // trap (see the note below).  MAYA_TOPK_OLD=1 is kept as an alias for the default.
     static const bool old = std::getenv("MAYA_TOPK_OLD") != nullptr;
-    static const bool split = [] { const char* v = std::getenv("MAYA_TOPK_SPLIT"); return v == nullptr || std::atoi(v) != 0; }();
+    static const bool split = [] {
+        const char* v = std::getenv("MAYA_TOPK_SPLIT");
+        return v != nullptr && std::atoi(v) != 0;
+    }();
     if (nq <= 0) return;
-    if (old) {
-        qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
-        return;
-    }
-    if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
-        std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
-        std::exit(1);
-    }
-    if (split && scratch != nullptr) {
+    if (!old && split && scratch != nullptr) {
+        if (s.idx_block != R || cap < qsa_selection_width(kTopkMaxCells, s)) {
+            std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
+            std::exit(1);
+        }
         qsa_block_topk_split(scores, steps, nq, max_blocks, cap, s, ids, scratch, stream);
         return;
     }
-    if (max_blocks > (int64_t) TK_T * TK_PER) {
-        qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
-        return;
-    }
-    block_topk_reg_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
-    const cudaError_t e = cudaGetLastError();
-    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
+    qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
 }
 
 
-// ---- parallel radix select: the same ids as block_topk_kernel, with the work split over TKS blocks a query -----
+// ---- parallel radix select (MAYA_TOPK_SPLIT=1): the same ids as block_topk_kernel, TKS blocks a query -----------
 // The old kernel is one block per query (8 blocks for a window: 8 of 48 SMs) and re-reads every score four times.
 // Here TKS=4 blocks a query scan contiguous quarters of the block range: four histogram passes (each split writes
 // its own 256-entry histogram, a pick kernel sums the four - integer counts, so the order is irrelevant - and
