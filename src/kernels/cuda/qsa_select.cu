@@ -303,6 +303,43 @@ __global__ void __launch_bounds__(32) block_scores_tail_kernel(const float* __re
     }
 }
 
+// ---- the dense-GEMM scores' passes: out[qi, b] = sum_h relu(tmp_h[qi, b]) (h = 0 sets, h > 0 adds), and the
+// tail block n_bid from `dead` (the warp kernel's code and arithmetic, so the tail's score is the same bits).
+__global__ void block_scores_gemm_post_kernel(const float* __restrict__ tmp, float* __restrict__ out, int64_t reach,
+                                              int64_t max_blocks, int add) {
+    const int64_t qi = blockIdx.y;
+    const int64_t b = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (b >= reach) return;
+    const float d = tmp[qi * reach + b];
+    const float r = d > 0.0f ? d : 0.0f;
+    if (add) out[qi * max_blocks + b] += r;
+    else out[qi * max_blocks + b] = r;
+}
+__global__ void __launch_bounds__(32) block_scores_gemm_tail_kernel(const float* __restrict__ dead,
+                                                                    const float* __restrict__ q_idx,
+                                                                    const int32_t* __restrict__ steps,
+                                                                    int64_t max_blocks, float* __restrict__ out) {
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+    const int lane = threadIdx.x;
+    const float4 k4 = *reinterpret_cast<const float4*>(dead + lane * 4);
+    const float* q = q_idx + qi * IDX_HEADS * IDX_DIM + lane * 4;
+    float score = 0.0f;
+#pragma unroll
+    for (int h = 0; h < IDX_HEADS; ++h) {
+        const float4 q4 = *reinterpret_cast<const float4*>(q + h * IDX_DIM);
+        float d = k4.x * q4.x + k4.y * q4.y + k4.z * q4.z + k4.w * q4.w;
+#pragma unroll
+        for (int o = 16; o > 0; o >>= 1) d += __shfl_xor_sync(0xffffffffu, d, o);
+        score += d > 0.0f ? d : 0.0f;
+    }
+    if (lane == 0) {
+        if (n_kv % R != 0) score += 1e9f;
+        out[qi * max_blocks + n_bid] = score;
+    }
+}
+
 // ---- the same top-k with each query's keys read once: 1,024 threads hold up to TK_PER consecutive blocks' keys in
 // registers (contexts up to 4 * 1024 * TK_PER cells), per-warp histograms, block-wide scans. The selection rule is
 // block_topk_kernel's (radix threshold, ties to the lowest index, cells ascending): identical ids.
@@ -489,6 +526,24 @@ bool qsa_block_scores_tc(const float* pooled, const float* dead, const float* q_
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_tc: %s\n", cudaGetErrorString(e)); std::exit(1); }
     return true;
+}
+
+void qsa_block_scores_gemm_post(const float* tmp, float* scores, int64_t nq, int64_t reach, int64_t max_blocks,
+                                bool add, void* stream) {
+    if (nq <= 0 || reach <= 0) return;
+    const dim3 grid((unsigned) ((reach + 255) / 256), (unsigned) nq);
+    block_scores_gemm_post_kernel<<<grid, 256, 0, (cudaStream_t) stream>>>(tmp, scores, reach, max_blocks, add ? 1 : 0);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_gemm_post: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+
+void qsa_block_scores_gemm_tail(const float* dead, const float* q_idx, const int32_t* steps, int64_t nq,
+                                int64_t max_blocks, float* scores, void* stream) {
+    if (nq <= 0) return;
+    block_scores_gemm_tail_kernel<<<(unsigned) nq, 32, 0, (cudaStream_t) stream>>>(dead, q_idx, steps, max_blocks,
+                                                                                   scores);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_gemm_tail: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
