@@ -1396,7 +1396,10 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
             }();
             const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
             const auto* wq = reinterpret_cast<const Q6KBlock*>(w);
-            if (n_out >= r2_min) {
+            // also the small shared-expert matrices (n_out 512..1023, e.g. 640): R4 gives only 40 blocks there,
+            // R2 doubles them to 80 and measured 0.156 -> 0.095 ms net on [2560,640] (bitwise equal).
+            const bool use_r2 = n_out >= r2_min || (n_out >= 512 && n_out < 1024);
+            if (use_r2) {
                 constexpr int R = 2;
                 const unsigned blocks = unsigned(n_out / (WARPS * R));
                 if (fast_mode == 2)

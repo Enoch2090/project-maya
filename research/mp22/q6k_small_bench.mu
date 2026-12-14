@@ -215,10 +215,10 @@ int main(int argc, char** argv) {
     pr("R4 C4", (const void*) q6k_kernel<8, 4, 4, 4>);
     const int red_n = (ncols * n_out + 255) / 256;
 #define ARM(NAME, RR, CC) run(NAME, [&] { \
-        if ((CC) == 1) q6k_kernel<8, 4, RR, 1><<<n_out / (16 / RR), 128, shb, st>>>((const Q6KBlock*) dw, (const Q81Block*) xq, dy, dpart, n_in, n_out); \
-        else { q6k_kernel<8, 4, RR, CC><<<dim3(n_out / (16 / RR), CC), 128, shb, st>>>((const Q6KBlock*) dw, (const Q81Block*) xq, dy, dpart, n_in, n_out); \
+        if ((CC) == 1) q6k_kernel<8, 4, RR, 1><<<n_out / (4 * RR), 128, shb, st>>>((const Q6KBlock*) dw, (const Q81Block*) xq, dy, dpart, n_in, n_out); \
+        else { q6k_kernel<8, 4, RR, CC><<<dim3(n_out / (4 * RR), CC), 128, shb, st>>>((const Q6KBlock*) dw, (const Q81Block*) xq, dy, dpart, n_in, n_out); \
                reduce_kernel<8, CC><<<red_n, 256, 0, st>>>(dpart, dy, n_out); } })
-    ARM("dot8 R4 C1 (40 blk)", 4, 1);
+    ARM("dot8 R4 C1 (R4)", 4, 1);
     ARM("dot8 R2 C1 (80 blk)", 2, 1);
     ARM("dot8 R1 C1 (160 blk)", 1, 1);
     ARM("dot8 R4 C2 (80+red)", 4, 2);
