@@ -240,5 +240,57 @@ int main() {
     runone("v1024p20", t1024);
     runone("v512p37", t512);
     runone("v256p73", t256);
+    auto gmulti = [&](const char* nm, int reps, auto launch) {
+        musaStream_t cs; musaStreamCreateWithFlags(&cs, musaStreamNonBlocking);
+        musaGraph_t g = nullptr; musaGraphExec_t ex = nullptr;
+        musaError_t r = musaStreamBeginCapture(cs, musaStreamCaptureModeThreadLocal);
+        if (r == musaSuccess) { for (int i = 0; i < reps; ++i) launch(cs); r = musaStreamEndCapture(cs, &g); }
+        if (r == musaSuccess) r = musaGraphInstantiate(&ex, g, 0);
+        printf("  graph %-12s x%2d -> %d (%s)\n", nm, reps, (int) r, musaGetErrorString(r));
+        if (r == musaSuccess) musaGraphExecDestroy(ex);
+        if (g) musaGraphDestroy(g);
+        musaStreamDestroy(cs);
+    };
+    for (int reps : {1, 4, 8, 12, 24}) {
+        gmulti("eng_reg", reps, [&](musaStream_t cs) { qsa_block_topk(dsc, dsteps, TQ, MAXB, CAP, s, dids, cs); });
+        gmulti("v1024p20", reps, [&](musaStream_t cs) { topk_reg_kernel<1024, 20><<<TQ, 1024, 0, cs>>>(dsc, dsteps, MAXB, CAP, dids); });
+    }
+    // ---- four-blocks-a-query split radix select (bitwise the original) ----
+    int32_t* dscr = nullptr; int32_t* dref = nullptr;
+    const int64_t scr = TQ * (4 * 256 + 4 * 2 + 2);
+    musaMalloc((void**) &dscr, (size_t) scr * 4); musaMemset(dscr, 0, (size_t) scr * 4);
+    musaMalloc((void**) &dref, (size_t) TQ * CAP * 4); musaMemset(dref, 0, (size_t) TQ * CAP * 4);
+    auto tsplit = [&] { qsa_block_topk_split(dsc, dsteps, TQ, MAXB, CAP, s, dids, dscr, 0); };
+    tsplit(); musaStreamSynchronize(0);
+    qsa_block_topk_ref(dsc, dsteps, TQ, MAXB, CAP, s, dref, 0); musaStreamSynchronize(0);
+    {
+        std::vector<int32_t> a(TQ * CAP), b(TQ * CAP);
+        musaMemcpy(a.data(), dids, a.size() * 4, musaMemcpyDeviceToHost);
+        musaMemcpy(b.data(), dref, b.size() * 4, musaMemcpyDeviceToHost);
+        int bad = 0;
+        for (size_t i = 0; i < a.size(); ++i) if (a[i] != b[i]) ++bad;
+        printf("  split ids diff vs old: %d/%zu\n", bad, a.size());
+    }
+    {
+        double sum = 0; const int iters = 100;
+        for (int i = 0; i < 10; ++i) { tsplit(); } musaStreamSynchronize(0);
+        for (int i = 0; i < iters; ++i) {
+            flush_kernel<<<64, 256, 0, 0>>>(fbuf, fl / 16, sink);
+            musaEventRecord(e0, 0); tsplit(); musaEventRecord(e1, 0); musaEventSynchronize(e1);
+            float ms; musaEventElapsedTime(&ms, e0, e1); sum += ms;
+        }
+        printf("  split            %8.2f us\n", sum / iters * 1000);
+    }
+    {
+        musaStream_t cs; musaStreamCreateWithFlags(&cs, musaStreamNonBlocking);
+        musaGraph_t g = nullptr; musaGraphExec_t ex = nullptr;
+        musaError_t r = musaStreamBeginCapture(cs, musaStreamCaptureModeThreadLocal);
+        if (r == musaSuccess) { qsa_block_topk_split(dsc, dsteps, TQ, MAXB, CAP, s, dids, dscr, cs); r = musaStreamEndCapture(cs, &g); }
+        if (r == musaSuccess) r = musaGraphInstantiate(&ex, g, 0);
+        printf("  graph split -> %d (%s)\n", (int) r, musaGetErrorString(r));
+        if (r == musaSuccess) musaGraphExecDestroy(ex);
+        if (g) musaGraphDestroy(g);
+        musaStreamDestroy(cs);
+    }
     return 0;
 }

@@ -26,6 +26,8 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/native_flash_attn.hpp"
 #include "strata/kernels/fused_gr.hpp"
+#include "strata/kernels/native_gr_norm.hpp"
+#include "strata/kernels/native_gr_postops.hpp"
 #include "strata/kernels/cvec.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/fused_gdn.hpp"
@@ -1066,6 +1068,35 @@ bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockB
     strata::kernels::gr_read(bb.R, (const float*) wn->data, (const uint16_t*) wd->data,
                             (const uint16_t*) wu->data, nullptr, RMS_EPS, gs, bb.gr,
                             bb.mixed, bb.inject, stream);
+    return true;
+}
+bool lm_head_mix_multi(const WeightTable& tables, const ModelGeometry& g, const float* R_base, float* mixed_base,
+                       int n_tok, float* xn, float* lo, float* gated, void* stream, std::string& err) {
+    if (n_tok < 1 || n_tok > 8) {
+        err = "lm_head_mix_multi: n_tok " + std::to_string(n_tok) + " is outside 1..8";
+        return false;
+    }
+    const WeightRef* wn = tables.find("output_hc_norm.weight");
+    const WeightRef* wd = tables.find("output_hc_down.weight");
+    const WeightRef* wu = tables.find("output_hc_up.weight");
+    if (!wn || !wd || !wu) { err = "lm_head: an output_hc_* weight is missing"; return false; }
+    if (wn->kind != WeightKind::F32 || wd->kind != WeightKind::Bf16InF32 || wu->kind != WeightKind::Bf16InF32) {
+        err = "lm_head: the output_hc_* weights have the wrong engine forms";
+        return false;
+    }
+    if (!xn || !lo || !gated || !stream) { err = "lm_head_mix_multi: null scratch or stream"; return false; }
+    using namespace strata::kernels;
+    const int n_embd = (int) g.n_embd, hc = (int) g.hc, hc_lr = (int) g.hc_lr;
+    const int64_t hc_dim = g.hc * g.n_embd;
+    for (int t = 0; t < n_tok; ++t)
+        native_gr_rms_norm_weighted(R_base + (size_t) t * hc_dim, (const float*) wn->data,
+                                    xn + (size_t) t * hc_dim, n_embd, hc, RMS_EPS, stream);
+    bf16_gemv_fp32_mmvf_multi(xn, hc_dim, (const uint16_t*) wd->data, lo, hc_lr, hc_dim, hc_lr, n_tok, stream);
+    native_gr_down_silu(lo, hc_lr * n_tok, hc, stream);
+    bf16_gemv_fp32_mmvf_multi(lo, hc_lr, (const uint16_t*) wu->data, gated, hc_dim, hc_lr, hc_dim, n_tok, stream);
+    for (int t = 0; t < n_tok; ++t)
+        native_gr_pre_gated(xn + (size_t) t * hc_dim, gated + (size_t) t * hc_dim,
+                            mixed_base + (size_t) t * n_embd, n_embd, hc, false, stream);
     return true;
 }
 

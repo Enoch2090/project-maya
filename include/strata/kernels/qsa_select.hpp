@@ -43,7 +43,12 @@ void qsa_block_scores_gemm_tail(const float* dead, const float* q_idx, const int
 
 /// ids [nq, cap] (cells, ascending); `cap` >= the largest selection width.
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream);
+                    const QsaShapes& s, int32_t* ids, void* stream, int32_t* scratch = nullptr);
+/// The same selection with four blocks a query (bitwise the original's ids; scratch is
+/// qsa_block_topk_split_scratch_ints(nq) ints of device memory).
+inline int64_t qsa_block_topk_split_scratch_ints(int64_t nq) { return nq * (4 * 256 + 4 * 2 + 2); }
+void qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, int32_t* scratch, void* stream);
 /// The original kernel (keys read from memory on every radix pass), for tests: the same ids.
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream);

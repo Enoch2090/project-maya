@@ -546,6 +546,9 @@ void qsa_block_scores_gemm_tail(const float* dead, const float* q_idx, const int
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_scores_gemm_tail: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
+void qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, int32_t* scratch, void* stream);
+
 void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
                         const QsaShapes& s, int32_t* ids, void* stream) {
     if (nq <= 0) return;
@@ -559,12 +562,13 @@ void qsa_block_topk_ref(const float* scores, const int32_t* steps, int64_t nq, i
 }
 
 void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
-                    const QsaShapes& s, int32_t* ids, void* stream) {
-    // keys in registers when every query's blocks fit (contexts up to ~135K cells); the same ids. MAYA_TOPK_OLD=1:
-    // the kernel that reads them from memory on every pass
+                    const QsaShapes& s, int32_t* ids, void* stream, int32_t* scratch) {
+    // MAYA_TOPK_OLD=1: the original one-block kernel (same ids).  Otherwise MAYA_TOPK_SPLIT (default on, needs
+    // scratch) runs the four-blocks-a-query radix select; MAYA_TOPK_SPLIT=0 falls back to the register kernel.
     static const bool old = std::getenv("MAYA_TOPK_OLD") != nullptr;
+    static const bool split = [] { const char* v = std::getenv("MAYA_TOPK_SPLIT"); return v == nullptr || std::atoi(v) != 0; }();
     if (nq <= 0) return;
-    if (old || max_blocks > (int64_t) TK_T * TK_PER) {
+    if (old) {
         qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
         return;
     }
@@ -572,9 +576,224 @@ void qsa_block_topk(const float* scores, const int32_t* steps, int64_t nq, int64
         std::fprintf(stderr, "qsa_block_topk: unsupported geometry or cap\n");
         std::exit(1);
     }
+    if (split && scratch != nullptr) {
+        qsa_block_topk_split(scores, steps, nq, max_blocks, cap, s, ids, scratch, stream);
+        return;
+    }
+    if (max_blocks > (int64_t) TK_T * TK_PER) {
+        qsa_block_topk_ref(scores, steps, nq, max_blocks, cap, s, ids, stream);
+        return;
+    }
     block_topk_reg_kernel<<<(unsigned) nq, TK_T, 0, (cudaStream_t) stream>>>(scores, steps, max_blocks, cap, ids);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk: %s\n", cudaGetErrorString(e)); std::exit(1); }
+}
+
+
+// ---- parallel radix select: the same ids as block_topk_kernel, with the work split over TKS blocks a query -----
+// The old kernel is one block per query (8 blocks for a window: 8 of 48 SMs) and re-reads every score four times.
+// Here TKS=4 blocks a query scan contiguous quarters of the block range: four histogram passes (each split writes
+// its own 256-entry histogram, a pick kernel sums the four - integer counts, so the order is irrelevant - and
+// advances the digit/above state), one count kernel, one emit kernel.  The selection rule and the emission order
+// are block_topk_kernel's exactly (radix threshold, ties to the lowest index, cells ascending), so the ids are
+// bitwise the old kernel's; the per-query scratch is TKS*256 + TKS*2 + 2 ints.
+constexpr int TKS = 4;
+constexpr int TKT = 256;
+
+template <int IDX>
+__global__ void __launch_bounds__(TKT) topk_split_hist_kernel(const float* __restrict__ scores,
+                                                              const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                              int32_t* __restrict__ H, const int32_t* __restrict__ S) {
+    __shared__ int hist[256];
+    const int64_t qi = blockIdx.y;
+    const int split = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const int t = threadIdx.x;
+    const int shift = 24 - 8 * IDX;
+    uint32_t prefix = 0;
+    int above = 0;
+    if (IDX > 0) { prefix = (uint32_t) S[qi * 2 + 0]; above = S[qi * 2 + 1]; }
+    (void) width;
+    const float* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    const int64_t b0 = (nb * split) / TKS, b1 = (nb * (split + 1)) / TKS;
+    const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
+    hist[t] = 0;
+    __syncthreads();
+    for (int64_t b = b0 + t; b < b1; b += TKT) {
+        const int w = (b < n_bid) ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], w);
+    }
+    __syncthreads();
+    H[(qi * TKS + split) * 256 + t] = hist[t];
+    (void) above;
+}
+
+template <int IDX>
+__global__ void __launch_bounds__(TKT) topk_split_pick_kernel(const int32_t* __restrict__ steps,
+                                                              const int32_t* __restrict__ H, int32_t* __restrict__ S) {
+    __shared__ int sh[256];
+    const int64_t qi = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int width = st[kStepWidth];
+    const int t = threadIdx.x;
+    const int shift = 24 - 8 * IDX;
+    int sum = 0;
+    for (int s = 0; s < TKS; ++s) sum += H[(qi * TKS + s) * 256 + t];
+    sh[t] = sum;
+    __syncthreads();
+    if (t == 0) {
+        uint32_t prefix = IDX > 0 ? (uint32_t) S[qi * 2 + 0] : 0u;
+        int cum = IDX > 0 ? S[qi * 2 + 1] : 0;
+        int d = 255;
+        for (; d > 0; --d) {
+            if (cum + sh[d] >= width) break;
+            cum += sh[d];
+        }
+        prefix |= (uint32_t) d << shift;
+        S[qi * 2 + 0] = (int32_t) prefix;
+        S[qi * 2 + 1] = cum;
+    }
+}
+
+__global__ void __launch_bounds__(TKT) topk_split_count_kernel(const float* __restrict__ scores,
+                                                               const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                               const int32_t* __restrict__ S, int32_t* __restrict__ C) {
+    const int64_t qi = blockIdx.y;
+    const int split = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid];
+    const int t = threadIdx.x;
+    const uint32_t thr = (uint32_t) S[qi * 2 + 0];
+    const float* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    const int64_t b0 = (nb * split) / TKS, b1 = (nb * (split + 1)) / TKS;
+    const int64_t len = b1 - b0, per = (len + TKT - 1) / TKT;
+    const int64_t tb0 = b0 + t * per, tb1 = (tb0 + per < b1) ? tb0 + per : b1;
+    int gt = 0, eq = 0;
+    for (int64_t b = tb0; b < tb1; ++b) {
+        const int w = (b < n_bid) ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+    __shared__ int sa[8], sb[8];
+    const int lane = t & 31, warp = t >> 5;
+    for (int o = 16; o > 0; o >>= 1) {
+        gt += __shfl_xor_sync(0xffffffffu, gt, o);
+        eq += __shfl_xor_sync(0xffffffffu, eq, o);
+    }
+    if (lane == 0) { sa[warp] = gt; sb[warp] = eq; }
+    __syncthreads();
+    if (t == 0) {
+        int g = 0, e = 0;
+        for (int w2 = 0; w2 < TKT / 32; ++w2) { g += sa[w2]; e += sb[w2]; }
+        C[(qi * TKS + split) * 2 + 0] = g;
+        C[(qi * TKS + split) * 2 + 1] = e;
+    }
+}
+
+__global__ void __launch_bounds__(TKT) topk_split_emit_kernel(const float* __restrict__ scores,
+                                                              const int32_t* __restrict__ steps, int64_t max_blocks,
+                                                              int64_t cap, const int32_t* __restrict__ S,
+                                                              const int32_t* __restrict__ C, int32_t* __restrict__ ids) {
+    __shared__ int s_a[TKT], s_b[TKT];
+    const int64_t qi = blockIdx.y;
+    const int split = blockIdx.x;
+    const int32_t* st = steps + qi * kStepCount;
+    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    int32_t* out = ids + qi * cap;
+    const int t = threadIdx.x;
+    const uint32_t thr = (uint32_t) S[qi * 2 + 0];
+    const int above = S[qi * 2 + 1];
+    const int64_t eq_budget = width - above;
+    int64_t eq_before_split = 0, start_split = 0;
+    for (int s = 0; s < TKS; ++s) {
+        if (s == split) break;
+        const int g = C[(qi * TKS + s) * 2 + 0], e = C[(qi * TKS + s) * 2 + 1];
+        int64_t my = eq_budget - eq_before_split;
+        if (my < 0) my = 0;
+        if (my > e) my = e;
+        start_split += g + my;
+        eq_before_split += e;
+    }
+    const float* sc = scores + qi * max_blocks;
+    const int64_t nb = n_bid + 1;
+    const int64_t b0 = (nb * split) / TKS, b1 = (nb * (split + 1)) / TKS;
+    const int64_t len = b1 - b0, per = (len + TKT - 1) / TKT;
+    const int64_t tb0 = b0 + t * per, tb1 = (tb0 + per < b1) ? tb0 + per : b1;
+    int gt = 0, eq = 0;
+    for (int64_t b = tb0; b < tb1; ++b) {
+        const int w = (b < n_bid) ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) gt += w;
+        else if (k == thr) eq += w;
+    }
+    s_a[t] = gt;
+    s_b[t] = eq;
+    __syncthreads();
+    if (t == 0) {
+        int ag = 0, ae = 0;
+        for (int i = 0; i < TKT; ++i) {
+            const int g = s_a[i], e = s_b[i];
+            s_a[i] = ag; s_b[i] = ae;
+            ag += g; ae += e;
+        }
+    }
+    __syncthreads();
+    const int64_t eq_before = eq_before_split + s_b[t];
+    int64_t my_eq = eq_budget - eq_before;
+    if (my_eq < 0) my_eq = 0;
+    if (my_eq > eq) my_eq = eq;
+    const int sel = gt + (int) my_eq;
+    __syncthreads();
+    s_a[t] = sel;
+    __syncthreads();
+    if (t == 0) {
+        int a = 0;
+        for (int i = 0; i < TKT; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
+    }
+    __syncthreads();
+    int64_t wpos = start_split + s_a[t];
+    int64_t eq_left = my_eq;
+    for (int64_t b = tb0; b < tb1; ++b) {
+        const int w = (b < n_bid) ? R : (int) (n_kv - n_bid * R);
+        if (w == 0) continue;
+        const uint32_t k = order_key(sc[b]);
+        if (k > thr) {
+            for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
+        } else if (k == thr) {
+            for (int c = 0; c < w && eq_left > 0; ++c, --eq_left) out[wpos++] = (int32_t) (b * R + c);
+        }
+    }
+}
+
+void qsa_block_topk_split(const float* scores, const int32_t* steps, int64_t nq, int64_t max_blocks, int64_t cap,
+                          const QsaShapes& s, int32_t* ids, int32_t* scratch, void* stream) {
+    if (nq <= 0) return;
+    if (scratch == nullptr) { std::fprintf(stderr, "qsa_block_topk_split: null scratch\n"); std::exit(1); }
+    int32_t* H = scratch;
+    int32_t* C = H + nq * TKS * 256;
+    int32_t* S = C + nq * TKS * 2;
+    cudaStream_t st = (cudaStream_t) stream;
+    const dim3 gs((unsigned) TKS, (unsigned) nq);
+    topk_split_hist_kernel<0><<<gs, TKT, 0, st>>>(scores, steps, max_blocks, H, S);
+    topk_split_pick_kernel<0><<<(unsigned) nq, TKT, 0, st>>>(steps, H, S);
+    topk_split_hist_kernel<1><<<gs, TKT, 0, st>>>(scores, steps, max_blocks, H, S);
+    topk_split_pick_kernel<1><<<(unsigned) nq, TKT, 0, st>>>(steps, H, S);
+    topk_split_hist_kernel<2><<<gs, TKT, 0, st>>>(scores, steps, max_blocks, H, S);
+    topk_split_pick_kernel<2><<<(unsigned) nq, TKT, 0, st>>>(steps, H, S);
+    topk_split_hist_kernel<3><<<gs, TKT, 0, st>>>(scores, steps, max_blocks, H, S);
+    topk_split_pick_kernel<3><<<(unsigned) nq, TKT, 0, st>>>(steps, H, S);
+    topk_split_count_kernel<<<gs, TKT, 0, st>>>(scores, steps, max_blocks, S, C);
+    topk_split_emit_kernel<<<gs, TKT, 0, st>>>(scores, steps, max_blocks, cap, S, C, ids);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) { std::fprintf(stderr, "qsa_block_topk_split: %s\n", cudaGetErrorString(e)); std::exit(1); }
 }
 
 }  // namespace strata::kernels

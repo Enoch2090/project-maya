@@ -38,6 +38,9 @@ void gr_set_fp32_activations(bool enabled);
 /// Subsequent gr_write calls select pinned sigmoid/scatter arithmetic under the same setting.
 void gr_set_native_mmvf(bool enabled);
 
+/// The current setting of gr_set_native_mmvf (multi-token gr_read callers need the native projection path).
+bool gr_native_mmvf();
+
 /// Geometry of the hyper-connection.  The real model: n_embd = 2560, hc = 4, hc_lr = 320.
 struct GrShapes {
     int64_t n_embd = 0;   ///< width of one residual stream
