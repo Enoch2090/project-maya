@@ -113,3 +113,60 @@ Switches: `MAYA_MMVQ_FAST=0`, `MAYA_EXP_FAST=0`, `MAYA_MMVQ_R2_MIN`, `MAYA_MMVQ_
 Reports from the four subagents (workspace root): `DECODE_OPS_REPORT.md`, `DECODE_BREAKDOWN_REPORT.md`,
 `SHARED_EXPERT_FIX_REPORT.md`, `HC_ROUTER_FIX_REPORT.md`; the prefill pipeline report is in
 `docs/musa/QWEN4EXP_PREFILL_PIPELINE_2026-12-14.md`.
+
+---
+
+# Round 2 (02:00-02:50): decode 40 tok/s, prefill 2091 tok/s
+
+Final tree (main `79192815` + doc). Standard 32K command, `--experts-from-gguf on`, no topk env needed
+(`MAYA_TOPK_OLD` is now just an alias; the default is the original kernel again).
+
+| | Round 1 (`fa960ad3`) | Round 2 (final) |
+|---|---|---|
+| decode | 35.09 tok/s (28.49 ms/token) | **39.99-40.04 tok/s (25.01 ms/token)** |
+| prefill | 1703.2 tok/s (19.24 s) | **2091.2 tok/s (15.67 s)** |
+| qsa attention (card 0) | 2034 ms | 781 ms |
+| output stream | 128 tokens (identical) | 128 tokens (identical) |
+| perplexity | 7.061 | **7.066** (mean -1.9552; the one-pass HC inject kernel) |
+
+## Decode (28.49 -> 25.01 ms/token)
+
+- **Q6_K shape dispatch** (`40e2f43f`): out-proj and other small `n_out` use R1 (-18% on out).
+- **Q6_K HOIST** (`ee819856`): load each k-block's weight slice into registers before the activation staging
+  and `__syncthreads()`, so the load latency overlaps the barrier; arithmetic unchanged, bit-identical.
+  q -6.2%, qkv -5.8%, gate -5.6%, out -10.3%; 4K 24.78 -> 23.72 ms/token, 32K -1.24 ms/token.
+- **QSA decode attention head split** (`a91e5541`): each KV head's 12 query heads over two blocks (671 -> 493 us,
+  bitwise 0/49152).
+- **Batched KV / indexer append** (`40e2f43f`), **head hc-mix shared read** (`729fad3d`), **token-parallel GDN
+  conv/alpha-beta** (`647e4879`, bench 268.6 -> 191.9 us, 0 diff).
+- **HC/router/plan/PLE** (`19096790`, `3d50f26a`, `606e079c`): parallel `resident_plan` build (4.94 -> 2.71 ms/win);
+  batched PLE per window (key+value read once, history restored at commit; hc0 norm 5.68 -> 3.65); down k-outer loop
+  order (6.70 -> 4.52 ms/win, bitwise); top-10 cached local best; HC norm 640 threads (33.8 -> 22.3 us; token stream
+  identical, rs bitwise, xn <= 1 ulp 3.6e-7). HC+router+plan+PLE 42.56 -> 35.57 ms/win.
+- Verified: tiny-prompt real decode logits bitwise 0/1738240; 128-token stream identical; `MAYA_MIX_RG8`,
+  `MAYA_TOPK_SPLIT` are opt-in only (RG8 changes short-prompt tokens, topk split hangs prefill if it gets no
+  scratch, both default off).
+
+## Prefill (19.24 -> 15.67 s)
+
+- **Dense QSA attention** (`c0d14baa`, `0223fc2f`): base 2048 with the tie-fill cells moved into the tail,
+  1024/2048-query blocks, vectorized tail; qsa attn 2034 -> 781 ms.
+- **QSA indexer scores on dense FP32 GEMM** (`4ebb5e47`): the tensor-core path is compiled out under
+  `__HIPCC__`, so the warp kernel re-read q+key per (query, block) (~3 GB L2 per layer-chunk); four FP32 muBLAS
+  GEMMs + relu-sum + tail: select scores 1043 -> 337 ms (-844 ms total). Do not add `MAYA_TOPK_SPLIT`.
+- **HC read** (`fc9b41e0`): vectorized `gr_mix_r` (bit-exact, 2.12 -> 1.31 ms), skip the unused 52 MB FP32 mixed
+  write when MMQ is off, one-pass `gr_inject_bf16` (0.87 -> 0.36 ms; ppl 7.061 -> 7.066); hc read 1513 -> 1052 ms.
+- **Flat-grid int64 division** (`6d540d98`): `split_q_kernel` and `gate_attn_kernel` were 1D grids doing three
+  int64 divides per element over 31.5M threads (8.9 ms each); 2D `(token, head)` grid -> qsa split q 341 -> 26 ms,
+  qsa proj k 534 -> 217 ms (gate_attn ~374 -> ~70), and `rope_kernel` from 122 880 32-thread blocks to 8 rows per
+  256-thread block: rope q 144 -> 47 ms. -1.2 s on the prompt. All three are bit-identical.
+- Negative results (measured, kept off): dequant/GEMM double buffering (+1.96 s), tail chunk split (crashes decode
+  at ~18 tokens), gdn recurrence rewrite (bit-exact variants 2.4-4.9x slower; sync/prefetch not the bottleneck),
+  6144-8192 chunks (fewer cache slots hurt decode).
+
+## Where the rest is
+
+decode per window: up 11.2 ms (8 designs tried, existing warp kernel is best; needs a matrix/WMMA path or fusion),
+norm 6.2, down 4.5, top-10 4.4, router gemv 3.8, plan 2.7, doorbell 2.2, PLE 0.8.
+prefill: gemm gate/up 2.5 s, gdn recurrence 2.0 s, qsa attn 0.78 s, qsa select 0.77 s, dequant 1.0 s, combine 0.74 s,
+qsa proj 0.46 s, gdn 1.0 s, hc read 1.05 s, handoff+drain ~2.4 s.
