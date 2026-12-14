@@ -1442,7 +1442,17 @@ __global__ void __launch_bounds__(256) dense_softmax_kernel(const float* __restr
 }
 
 // merge the query's <=3 selected cells beyond the base (tie-fill cells 2048..2050 and/or recent cells) into the
-// GEMM output and normalise.
+// GEMM output and normalise.  Vectorised: each lane owns 8 consecutive dims (two float4 for q / O / attn, one
+// uint4 for a K or V row's 8 halves), instead of eight strided scalar loads.
+__device__ __forceinline__ void dq_unpack_u4(const uint4 u, float* f) {
+    const unsigned short h[8] = {(unsigned short)(u.x & 0xffffu), (unsigned short)(u.x >> 16),
+                                 (unsigned short)(u.y & 0xffffu), (unsigned short)(u.y >> 16),
+                                 (unsigned short)(u.z & 0xffffu), (unsigned short)(u.z >> 16),
+                                 (unsigned short)(u.w & 0xffffu), (unsigned short)(u.w >> 16)};
+#pragma unroll
+    for (int k = 0; k < 8; ++k) f[k] = __half2float(__ushort_as_half(h[k]));
+}
+
 __global__ void __launch_bounds__(384) dense_tail_kernel(const float* __restrict__ q, int64_t q0, int nq, int kvh,
                                                           const uint16_t* __restrict__ kpool,
                                                           const uint16_t* __restrict__ vpool,
@@ -1457,23 +1467,21 @@ __global__ void __launch_bounds__(384) dense_tail_kernel(const float* __restrict
     if (h >= DQ_G) return;
     const int r = i * DQ_G + h;
     const int nt = info[i * DQ_INFO + 5];
-    if (nt == 0) {   // identity query: O is already the exact answer
+    const int64_t qi = q0 + i;
+    const int d0 = lane * 8;
+    const float* orow = O + (size_t)r * DQ_HD + d0;
+    float* arow = attn + (qi * 24 + kvh * DQ_G + h) * DQ_HD + d0;
+    if (nt == 0) {   // identity query: O / l is already the exact answer
         const float l = lbuf[r];
-        const float* orow = O + (size_t)r * DQ_HD;
-        float* arow = attn + ((q0 + i) * 24 + kvh * DQ_G + h) * DQ_HD;
         const float inv = (l > 0.0f) ? (1.0f / (16384.0f * l)) : 0.0f;
-#pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            const int d = lane + 32 * k;
-            arow[d] = __ldg(orow + d) * inv;
-        }
+        const float4 oa = *reinterpret_cast<const float4*>(orow), ob = *reinterpret_cast<const float4*>(orow + 4);
+        *reinterpret_cast<float4*>(arow) = make_float4(oa.x * inv, oa.y * inv, oa.z * inv, oa.w * inv);
+        *reinterpret_cast<float4*>(arow + 4) = make_float4(ob.x * inv, ob.y * inv, ob.z * inv, ob.w * inv);
         return;
     }
-    const int64_t qi = q0 + i;
-    const float* qrow = q + (qi * 24 + kvh * DQ_G + h) * DQ_HD;
-    float qv[8];
-#pragma unroll
-    for (int k = 0; k < 8; ++k) qv[k] = __ldg(qrow + lane + 32 * k);
+    const float* qrow = q + (qi * 24 + kvh * DQ_G + h) * DQ_HD + d0;
+    const float4 qa = *reinterpret_cast<const float4*>(qrow), qb = *reinterpret_cast<const float4*>(qrow + 4);
+    const float qv[8] = {qa.x, qa.y, qa.z, qa.w, qb.x, qb.y, qb.z, qb.w};
     float st[3];
     long long trow[3];
     for (int t = 0; t < nt; ++t) {
@@ -1481,10 +1489,12 @@ __global__ void __launch_bounds__(384) dense_tail_kernel(const float* __restrict
         const int32_t page = __ldg(pt + cell / ps);
         const long long row = ((long long)page * nkv + kvh) * ps + (cell % ps);
         trow[t] = row;
-        const __half* kh = reinterpret_cast<const __half*>(kpool + (size_t)row * DQ_HD);
+        const uint4 kr = __ldg(reinterpret_cast<const uint4*>(kpool + (size_t)row * DQ_HD + d0));
+        float kv[8];
+        dq_unpack_u4(kr, kv);
         float dot = 0.0f;
 #pragma unroll
-        for (int k = 0; k < 8; ++k) dot += qv[k] * __half2float(__ldg(kh + lane + 32 * k));
+        for (int k = 0; k < 8; ++k) dot += qv[k] * kv[k];
         for (int o = 16; o > 0; o >>= 1) dot += __shfl_xor_sync(0xffffffffu, dot, o);
         st[t] = dot * g;
     }
@@ -1500,18 +1510,22 @@ __global__ void __launch_bounds__(384) dense_tail_kernel(const float* __restrict
     }
     const float denom = lb * scale + sumt;
     const float inv = denom > 0.0f ? 1.0f / denom : 0.0f;
-    const float* orow = O + (size_t)r * DQ_HD;
-    float* arow = attn + (qi * 24 + kvh * DQ_G + h) * DQ_HD;
+    const float4 oa = *reinterpret_cast<const float4*>(orow), ob = *reinterpret_cast<const float4*>(orow + 4);
+    float acc[8];
+    const float o[8] = {oa.x, oa.y, oa.z, oa.w, ob.x, ob.y, ob.z, ob.w};
 #pragma unroll
-    for (int k = 0; k < 8; ++k) {
-        const int d = lane + 32 * k;
-        float acc = __ldg(orow + d) * (1.0f / 16384.0f) * scale;
-        for (int t = 0; t < nt; ++t) {
-            const __half vh = *reinterpret_cast<const __half*>(vpool + (size_t)trow[t] * DQ_HD + d);
-            acc += ptl[t] * __half2float(vh);
-        }
-        arow[d] = acc * inv;
+    for (int k = 0; k < 8; ++k) acc[k] = o[k] * (1.0f / 16384.0f) * scale;
+    for (int t = 0; t < nt; ++t) {
+        const uint4 vr = __ldg(reinterpret_cast<const uint4*>(vpool + (size_t)trow[t] * DQ_HD + d0));
+        float vv[8];
+        dq_unpack_u4(vr, vv);
+#pragma unroll
+        for (int k = 0; k < 8; ++k) acc[k] += ptl[t] * vv[k];
     }
+#pragma unroll
+    for (int k = 0; k < 8; ++k) acc[k] *= inv;
+    *reinterpret_cast<float4*>(arow) = make_float4(acc[0], acc[1], acc[2], acc[3]);
+    *reinterpret_cast<float4*>(arow + 4) = make_float4(acc[4], acc[5], acc[6], acc[7]);
 }
 
 void dense_check(const int32_t* ids, const int32_t* steps, int cap, int64_t n_q, int64_t pos0, int base_cells,

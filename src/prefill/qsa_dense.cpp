@@ -20,7 +20,7 @@ constexpr int DQ_G = 12;
 constexpr int DQ_FULL_BASE = 2048;   // the shared prefix is cells 0..2047; the <=3 remaining cells are the tail
 constexpr int DQ_SP = 2048;
 constexpr int DQ_SMALL_Q = 256;      // queries per GEMM block for short chunks (keeps the ppl workspace small)
-constexpr int DQ_BIG_Q = 1024;       // queries per GEMM block for long chunks: PV stays at ~0.38 ms for M=12288
+constexpr int DQ_BIG_Q = 2048;       // queries per GEMM block for long chunks: PV stays at ~0.38 ms through M=24576
 constexpr int DQ_INFO = 6;
 constexpr size_t DQ_ALIGN = 256;
 

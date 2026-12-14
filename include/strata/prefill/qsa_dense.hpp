@@ -12,8 +12,8 @@
 //
 // The workspace is caller-owned (the prefill arena): qsa_dense_workspace_bytes(n_q) gives the bytes needed for
 // a chunk of n_q queries, and qsa_prompt_attn_dense carves its buffers out of `ws`.  Short chunks (n_q <= 1024)
-// use 256-query blocks and a ~61 MB workspace; long chunks use 1024-query blocks (~231 MB) so the PV GEMM runs at
-// ~69 TF (M = 12288) and costs ~0.38 ms per block.
+// use 256-query blocks and a ~61 MB workspace; long chunks use 2048-query blocks (~458 MB) so the PV GEMM runs at
+// ~69 TF (M = 24576) and costs ~0.4 ms per block, and the QK GEMM at ~42 TF (M = 24576).
 #pragma once
 
 #include "strata/kernels/qsa.hpp"
