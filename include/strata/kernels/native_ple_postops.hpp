@@ -35,4 +35,11 @@ void native_ple_postops(const float* projected_key, const float* hidden,
 void native_ple_postops_batch(float* key, float* hidden, const float* value, float* history, const PleWeights& w,
                               float* query_norm, float* gated, float* gate, int T, void* stream);
 
+/// Decode helper: rebuild the PLE history of the state after `*count` (1..T, T <= 8) tokens of the window from
+/// the history before the window (`hist0`, [D][9]) and the window's T normalized rows (`normalized`, T x D).  The
+/// batched decode path advances the history once for all T tokens, so the per-token snapshot is rebuilt at commit
+/// time with this instead of copying T full histories every window.
+void native_ple_hist_restore(float* history, const float* hist0, const float* normalized, const int32_t* count,
+                             void* stream);
+
 } // namespace strata::kernels

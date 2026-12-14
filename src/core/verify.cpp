@@ -24,6 +24,7 @@
 #include "strata/kernels/native_rope.hpp"
 #include "strata/kernels/ngram.hpp"
 #include "strata/kernels/ple.hpp"
+#include "strata/kernels/native_ple_postops.hpp"
 #include "strata/kernels/qsa.hpp"
 #include "strata/kernels/qsa_decode_attn.hpp"
 #include "strata/kernels/qsa_select.hpp"
@@ -340,6 +341,13 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         sh_up_ = b.take<float>(T * (uint64_t) g.n_ff); sh_g_ = b.take<float>(T + 4);
         head_logits_ = b.take<float>(T * (uint64_t) n_vocab_);
         hist_snap_ = b.take<float>(T * HS);
+        ple_hist0_ = b.take<float>(HS);
+        ple_qn_ = b.take<float>(T * HC * N);
+        ple_key_ = b.take<float>(T * HC * N);
+        ple_val_ = b.take<float>(T * N);
+        ple_gated_ = b.take<float>(T * HC * N);
+        ple_gate_ = b.take<float>(T * 4);
+        ple_q8_ = b.take<uint8_t>(strata::kernels::native_q8_1_bytes((int) N, (int) T));
     };
     Bump count;
     carve(count);
@@ -625,20 +633,53 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         // already applied it)
         bool pending = l > 0 && !cvec().covers(l - 1);
         if (l == 1 && ple_on) {
-            float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
-            for (int t = tb; t < te; ++t) {
-                gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
-                PleOut po;
-                po.normalized = normalized;
-                po.result = Rt(t);
+            const int64_t PD = HC * N;   // the PLE projection width (10240 = 4 streams x 2560)
+            // MAYA_DEC_PLE_BATCH (default on): the window's tokens as one batched PLE block - key and value
+            // projections read their weights once for all n tokens (single-token they re-read 52.4 + 13.1 MB a
+            // token), then the pinned pointwise/norm/convolution batch (element for element T single calls).
+            static const bool ple_batch_dec = [] { const char* v = std::getenv("MAYA_DEC_PLE_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
+            const bool use_batch = ple_batch_dec && n > 1 && strata::kernels::ple_native_postops_enabled() &&
+                                   (ss.ple.w.key_bf16 != nullptr || ss.ple.w.key_native_data != nullptr);
+            if (tb == 0)   // window-start history, for the commit-time snapshot rebuild
+                (void) cudaMemcpyAsync(ple_hist0_, ss.ple.hist, (size_t) HS * 4, cudaMemcpyDeviceToDevice, cs);
+            if (use_batch) {
+                for (int t = tb; t < te; ++t) gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                const strata::kernels::PleWeights& pw = ss.ple.w;
+                float* key = ple_key_ + (size_t) tb * PD;
+                float* val = ple_val_ + (size_t) tb * N;
+                float* qn = ple_qn_ + (size_t) tb * PD;
+                float* gated = ple_gated_ + (size_t) tb * PD;
+                float* gate = ple_gate_ + (size_t) tb * 4;
+                const float* emb = ple_ + (size_t) tb * N;
+                if (pw.key_bf16 != nullptr) {
+                    bf16_gemv_fp32_mmvf_multi(emb, (int) N, pw.key_bf16, key, (int) PD, (int) N, (int) PD, n, cs);
+                } else {
+                    native_quantize_q8_1(emb, ple_q8_, (int) N, n, cs);
+                    native_mmvq(pw.key_native_type, pw.key_native_data, ple_q8_, key, (int) N, (int) PD, n, cs);
+                }
+                bf16_gemv_fp32_mmvf_multi(emb, (int) N, pw.value_bf16, val, (int) N, (int) N, (int) N, n, cs);
                 try {
-                    ple_block(ple_ + t * N, Rt(t), ss.ple.hist, ss.ple.w, po, ss.ple.scratch, cs);
-                    ple_history_advance(ss.ple.hist, normalized, cs);
+                    strata::kernels::native_ple_postops_batch(key, Rt(tb), val, ss.ple.hist, pw, qn, gated, gate, n, cs);
                 } catch (const std::exception& e) {
                     err = std::string("verify PLE: ") + e.what();
                     return false;
                 }
-                copy_from_mapped(hist_snap_ + (size_t) t * HS, ss.ple.hist, HS, cs);
+            } else {
+                float* normalized = (float*) ((uint8_t*) ss.ple.scratch + ple_block_scratch_bytes());
+                for (int t = tb; t < te; ++t) {
+                    gr_write(Rt(t), bo_ + t * N, inj2_ + t * HC, gs, Rt(t), cs);
+                    PleOut po;
+                    po.normalized = normalized;
+                    po.result = Rt(t);
+                    try {
+                        ple_block(ple_ + t * N, Rt(t), ss.ple.hist, ss.ple.w, po, ss.ple.scratch, cs);
+                        ple_history_advance(ss.ple.hist, normalized, cs);
+                    } catch (const std::exception& e) {
+                        err = std::string("verify PLE: ") + e.what();
+                        return false;
+                    }
+                    (void) cudaMemcpyAsync(ple_qn_ + (size_t) t * PD, normalized, (size_t) PD * 4, cudaMemcpyDeviceToDevice, cs);
+                }
             }
             pending = false;
         }
@@ -1342,7 +1383,8 @@ bool Verifier::record_commit(std::string& err) {
                 ++qsa_index;
             }
         }
-        if (ok && ss.ple.ready() && ple_stage()) copy_indexed(ss.ple.hist, hist_snap_, HS, commit_ + 1, HS, cs_);
+        if (ok && ss.ple.ready() && ple_stage())
+            strata::kernels::native_ple_hist_restore(ss.ple.hist, ple_hist0_, ple_qn_, commit_ + 1, cs_);
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
