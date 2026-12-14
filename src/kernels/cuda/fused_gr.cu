@@ -416,11 +416,10 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     }
     const int chunk_tok = (dev >= 0 && dev < 64 && chunk[dev]) ? chunk[dev] : kFusedGrMaxT;
     if (a[0].partial != nullptr) {
+        // the K split: four blocks a row, then the fixed-order reduce
         // (diagnostic) MAYA_HC_DOWN_REPS: the down pass (split + reduce) is a pure function of xn and the
         // weights - lo, partial and inject_out are overwritten, never read back - so re-issuing it prices it.
         static const int down_reps = [] { const char* v = std::getenv("MAYA_HC_DOWN_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
-        // the K split: four blocks a row, then the fixed-order reduce
-        // MAYA_HC_DOWN_REPS: the down pass (split + reduce) is a pure function of xn and the weights
         for (int rep = 0; rep < down_reps; ++rep) {
             gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
             if (rep == down_reps - 1) stamp_at(1);
