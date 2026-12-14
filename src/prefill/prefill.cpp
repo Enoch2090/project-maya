@@ -294,6 +294,8 @@ struct Prefill::Impl {
     int32_t* steps_dev = nullptr;
     std::vector<int32_t> steps_host;
     int32_t* sel_ids = nullptr;
+    uint8_t* dense_ws = nullptr;         // dense-base prompt attention workspace (carved from the region)
+    size_t dense_ws_bytes = 0;
     float* sel_scores = nullptr;          // [sel_batch, max_blocks]
     int64_t sel_batch = 256, max_blocks = 0;
     float* attn_scratch = nullptr;
@@ -433,6 +435,7 @@ uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_ba
     a.take<int32_t>(T * (size_t) cap, ok);
     a.take<float>((size_t) sel_batch * (size_t) max_blocks, ok);
     a.take<float>((size_t) attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(cap, s), ok);
+    a.take<uint8_t>((size_t) strata::prefill::qsa_dense_workspace_bytes((int64_t) T), ok);
     return a.used;
 }
 // Step 2b: which layers' experts go through MMQ (both weight types covered; the Strata Q2_0 pack always - its blob
@@ -680,6 +683,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.sel_ids = b.take<int32_t>(T * (size_t) m.cap, ok);
         m.sel_scores = b.take<float>((size_t) m.sel_batch * (size_t) m.max_blocks, ok);
         m.attn_scratch = b.take<float>((size_t) m.attn_batch * strata::kernels::qsa_decode_attn_scratch_floats(m.cap, s), ok);
+        m.dense_ws = b.take<uint8_t>((size_t) strata::prefill::qsa_dense_workspace_bytes(T), ok);
+        m.dense_ws_bytes = (size_t) strata::prefill::qsa_dense_workspace_bytes(T);
         Alloc c;
         c.base = base; c.cap = region; c.owned = &m.owned;
         m.logits = c.take<float>(T * m.g->n_expert, ok); m.w = c.take<float>(T * K, ok); m.ids = c.take<int32_t>(T * K, ok);
@@ -1713,11 +1718,16 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     // base (all selections identity, positions < 2051) keeps the reference FP32 decode kernel, which
                     // is both exact and cheap for such prompts (this is also what the perplexity check exercises).
                     const bool long_ctx = (p0 + T - 1) >= 2051;
+                    // MAYA_PROMPT_ATTN_DENSE_SHORT=1: also use the dense path for prompts inside the base (all
+                    // identity selections); the workspace now comes from the prefill arena, so it costs no extra
+                    // VRAM.  Default off: short prompts keep the reference FP32 numerics (the perplexity input).
+                    static const bool dense_short = std::getenv("MAYA_PROMPT_ATTN_DENSE_SHORT") != nullptr;
+                    const bool dense_ctx = long_ctx || dense_short;
                     const bool dense_ok =
-                        !old_attn && dense_on && long_ctx &&
+                        !old_attn && dense_on && dense_ctx &&
                         strata::prefill::qsa_prompt_attn_dense(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s, m.attn, T,
-                                                               p0, m.gemm, m.cs);
-                    if (!dense_ok && (old_attn || !long_ctx ||
+                                                               p0, m.gemm, m.cs, m.dense_ws, m.dense_ws_bytes);
+                    if (!dense_ok && (old_attn || !dense_ctx ||
                                       !strata::kernels::qsa_prompt_attn_batch(m.q, pools, m.sel_ids, m.steps_dev, m.cap, s,
                                                                             m.attn, T, m.cs)))
                         for (int64_t t0 = 0; t0 < T; t0 += m.attn_batch) {
