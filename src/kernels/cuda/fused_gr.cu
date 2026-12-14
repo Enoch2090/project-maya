@@ -152,7 +152,12 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
 #pragma unroll
     for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
     float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int i = t * 4; i < D; i += THREADS * 4) {
+    // R'*w_norm stays in registers until rs is known: one pass over the 40 KB stream instead of a write + a read
+    // + a write (the same products, then the same multiply by s_rs, so xn is bitwise the two-pass value).
+    constexpr int QN = D / (THREADS * 4);   // 10 float4 a thread
+    float4 vn[QN];
+    for (int q = 0; q < QN; ++q) {
+        const int i = t * 4 + q * THREADS * 4;
         const int c = i / N, d = i - c * N;
         float4 r = *reinterpret_cast<const float4*>(a.R + i);
         if (a.apply) {
@@ -164,7 +169,7 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
         float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
 #pragma unroll
         for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
-        *reinterpret_cast<float4*>(xn + i) = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+        vn[q] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
     }
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
@@ -179,7 +184,11 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
         a.rs[t] = s_rs[t];
     }
     __syncthreads();
-    for (int i = t; i < D; i += THREADS) xn[i] *= s_rs[i / N];
+    for (int q = 0; q < QN; ++q) {
+        const int i = t * 4 + q * THREADS * 4;
+        const float s = s_rs[i / N];
+        *reinterpret_cast<float4*>(xn + i) = make_float4(vn[q].x * s, vn[q].y * s, vn[q].z * s, vn[q].w * s);
+    }
 }
 
 #if defined(__HIPCC__)

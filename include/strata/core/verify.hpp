@@ -196,6 +196,9 @@ private:
     double prof_sh_sum_[2][8] = {};       // the shared expert block's steps: [GDN/QSA][quant gate up swiglu down gate_dot scale tail]
     unsigned long long* prof_shared_ = nullptr;   // device: n_layers * 8 stamps for the shared block
     std::vector<unsigned long long> prof_sh_h_;
+    double prof_hc_sum_[2][8] = {};       // HC half 1 + router: [GDN/QSA][norm down reduce up router_gemv top10 plan doorbell]
+    unsigned long long* prof_hc_ = nullptr;       // device: n_layers * 8 stamps for HC1/router
+    std::vector<unsigned long long> prof_hc_h_;
     int64_t prof_windows_ = 0;
 
     const WeightTable* wt_ = nullptr;
