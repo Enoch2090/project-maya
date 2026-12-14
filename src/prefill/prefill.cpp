@@ -1484,15 +1484,67 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                       *wu = need(v, su.c_str(), err), *wi = need(v, si.c_str(), err);
                 if (!wn || !wd || !wu || !wi) return false;
                 pt.mark(kPfHc, cs);
+                // MAYA_HC_TIMING: per-op GPU time of one hyper-connection half (norm_rs, down, silu, up, inj, mix_r),
+                // averaged over every 48 halves (one card's 24 layers).
+                static const bool hc_dbg = std::getenv("MAYA_HC_TIMING") != nullptr;
+                static thread_local double hc_acc[8] = {};
+                static thread_local int hc_n = 0;
+                cudaEvent_t hev[8];
+                int hn = 0;
+                if (hc_dbg) {
+                    for (int i = 0; i < 8; ++i) cudaEventCreate(&hev[i]);
+                    cudaEventRecord(hev[hn++], m.cs);
+                }
                 if (gr_unfused()) gr_norm(m.R, (const float*) wn->data, EPS, m.xn, m.xn16, T, m.cs);
                 else if (!normed) gr_norm_rs(m.R, (const float*) wn->data, EPS, m.grs, m.xn16, T, m.cs);
                 normed = false;
+                if (hc_dbg) cudaEventRecord(hev[hn++], m.cs);
                 if (!bf16_proj(m.gemm, wd, m.xn16, m.lo, T, sd, err)) return false;
+                if (hc_dbg) cudaEventRecord(hev[hn++], m.cs);
                 gr_silu(m.lo, m.lo16, T, m.cs);
+                if (hc_dbg) cudaEventRecord(hev[hn++], m.cs);
                 if (!bf16_proj(m.gemm, wu, m.lo16, m.gated, T, su, err)) return false;
-                if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) return false;
+                if (hc_dbg) cudaEventRecord(hev[hn++], m.cs);
+                // Inject: Y[T,4] = bf16(X[T,D]) . bf16(W[4,D])^T.  The one-pass kernel reads X (105 MB) once and
+                // runs in 0.36 ms vs 0.87 ms for the BF16 GEMM (N=4); accumulation order differs, measured on the
+                // 32K prompt (128-token stream identical) and ppl 7.061 -> 7.066 (+0.005, gate +/-0.02).
+                // MAYA_HC_INJECT_GEMM=1: the cublas BF16 GEMM (A/B).
+                static const bool inj_gemm = std::getenv("MAYA_HC_INJECT_GEMM") != nullptr;
+                if (!inj_gemm) {
+                    strata::prefill::gr_inject_bf16(m.xn16, (const uint16_t*) wi->data, m.inj, T, m.cs);
+                } else if (!bf16_proj(m.gemm, wi, m.xn16, m.inj, T, si, err)) {
+                    return false;
+                }
+                if (hc_dbg) cudaEventRecord(hev[hn++], m.cs);
                 if (gr_unfused()) gr_mix(m.xn, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
-                else gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, m.mixed, m.mixed_bf, T, m.cs, m.mixed_h);
+                else {
+                    // m.mixed (FP32) is only read by the MMQ activation quantizer and by the pfchk debug probe;
+                    // with the FP16/MMQ-off path nothing reads it, so skip its 52 MB write (the bf16 and fp16
+                    // images are always written).
+                    static const bool keep_mixed = mmq_plan().any || std::getenv("MAYA_PF_CHECK") != nullptr;
+                    gr_mix_r(m.R, m.grs, (const float*) wn->data, m.gated, keep_mixed ? m.mixed : nullptr, m.mixed_bf, T,
+                             m.cs, m.mixed_h);
+                }
+                if (hc_dbg) {
+                    cudaEventRecord(hev[hn++], m.cs);
+                    cudaEventSynchronize(hev[hn - 1]);
+                    const int nops = hn - 1;
+                    for (int i = 0; i < nops; ++i) {
+                        float t = 0;
+                        cudaEventElapsedTime(&t, hev[i], hev[i + 1]);
+                        hc_acc[i] += t;
+                    }
+                    ++hc_n;
+                    if (hc_n % 48 == 0) {
+                        std::fprintf(stderr, "mayahc: %d halves avg ms: norm %.2f down %.2f silu %.2f up %.2f inj %.2f "
+                                             "mix %.2f total %.2f\n", hc_n, hc_acc[0] / 48, hc_acc[1] / 48, hc_acc[2] / 48,
+                                     hc_acc[3] / 48, hc_acc[4] / 48, hc_acc[5] / 48,
+                                     (hc_acc[0] + hc_acc[1] + hc_acc[2] + hc_acc[3] + hc_acc[4] + hc_acc[5]) / 48);
+                        std::fflush(stderr);
+                        for (int i = 0; i < 8; ++i) hc_acc[i] = 0;
+                    }
+                    for (int i = 0; i < hn; ++i) cudaEventDestroy(hev[i]);
+                }
 
                 if (half == 0 && !core::is_qsa_layer(g, l)) {
                     // ======================= GDN =======================

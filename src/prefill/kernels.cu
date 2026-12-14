@@ -108,23 +108,45 @@ __global__ void gr_norm_rs_kernel(const float* __restrict__ R, const float* __re
     if (threadIdx.x == 0) rs_out[row] = rs;
     for (int d = threadIdx.x; d < N; d += blockDim.x) xn16[row * N + d] = bf(r[d] * rs * w[c * N + d]);
 }
-__global__ void gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs, const float* __restrict__ w,
-                                const float* __restrict__ g, float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
-                                int64_t T, uint16_t* __restrict__ mixed_h) {
-    const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= T * N) return;
-    const int64_t t = i / N, d = i % N;
-    float s = 0.0f;
+__global__ void __launch_bounds__(256) gr_mix_r_kernel(const float* __restrict__ R, const float* __restrict__ rs,
+                                                       const float* __restrict__ w, const float* __restrict__ g,
+                                                       float* __restrict__ mixed, uint16_t* __restrict__ mixed16,
+                                                       int64_t T, uint16_t* __restrict__ mixed_h) {
+    // Vectorized: 4 consecutive d per thread, float4 loads of R / gated / w and packed uint2 stores of the bf16 and
+    // half images.  The arithmetic per element is unchanged ((R * rs) * w, then fmaf(x, sigm(g), s), then / HC and
+    // the same bf / __float2half_rn conversions), so the outputs are bit-identical to the scalar kernel.
+    const int64_t i4 = ((int64_t) blockIdx.x * blockDim.x + threadIdx.x) * 4;
+    if (i4 >= T * N) return;
+    const int64_t t = i4 / N, d = i4 % N;
+    float4 s = make_float4(0.f, 0.f, 0.f, 0.f);
 #pragma unroll
     for (int c = 0; c < HC; ++c) {
         const int64_t j = t * D + c * N + d;
-        const float x = R[j] * rs[t * HC + c] * w[c * N + d];   // gr_norm_kernel's value, bit for bit
-        s = fmaf(x, sigm(g[j]), s);
+        const float rsc = rs[t * HC + c];
+        const float4 rr = *reinterpret_cast<const float4*>(R + j);
+        const float4 gg = *reinterpret_cast<const float4*>(g + j);
+        const float4 ww = *reinterpret_cast<const float4*>(w + c * N + d);
+        s.x = fmaf(rr.x * rsc * ww.x, sigm(gg.x), s.x);
+        s.y = fmaf(rr.y * rsc * ww.y, sigm(gg.y), s.y);
+        s.z = fmaf(rr.z * rsc * ww.z, sigm(gg.z), s.z);
+        s.w = fmaf(rr.w * rsc * ww.w, sigm(gg.w), s.w);
     }
-    s /= (float) HC;
-    mixed[i] = s;
-    if (mixed16) mixed16[i] = bf(s);
-    if (mixed_h) mixed_h[i] = hf(s);
+    s.x /= (float) HC;
+    s.y /= (float) HC;
+    s.z /= (float) HC;
+    s.w /= (float) HC;
+    if (mixed) *reinterpret_cast<float4*>(mixed + i4) = s;
+    if (mixed16) {
+        const uint32_t a = (uint32_t) bf(s.x) | ((uint32_t) bf(s.y) << 16);
+        const uint32_t b = (uint32_t) bf(s.z) | ((uint32_t) bf(s.w) << 16);
+        *reinterpret_cast<uint2*>(mixed16 + i4) = make_uint2(a, b);
+    }
+    if (mixed_h) {
+        const __half2 h0 = __floats2half2_rn(s.x, s.y);
+        const __half2 h1 = __floats2half2_rn(s.z, s.w);
+        *reinterpret_cast<uint2*>(mixed_h + i4) =
+            make_uint2(*reinterpret_cast<const uint32_t*>(&h0), *reinterpret_cast<const uint32_t*>(&h1));
+    }
 }
 // F-2: gr_write_kernel for one row (t, c), then gr_norm_rs_kernel's reduction over it with the next half's norm
 // weights - the same thread-to-element mapping (256 threads, stride 256) and block_sum, so rs and the BF16 image are
@@ -607,6 +629,65 @@ void to_bf16(const float* x, uint16_t* y, int64_t n, void* stream) {
     check("to_bf16");
 }
 
+// Hyper-connection inject: Y[t][c] = sum_d bf16(X[t][d]) * bf16(W[c][d]) for c = 0..3 (D = 10240).
+// The BF16 GEMM (T x 4 x 10240) is memory-bound on X (105 MB) and runs at ~0.5 TF in cublas; this one-pass kernel
+// reads each X row once (each thread 5 x uint4 = 40 bf16 values), keeps W's 80 KB in L2 and reduces 4 dots per
+// token.  The accumulation order differs from cublas, so it is opt-in (MAYA_HC_INJECT_CUSTOM) and needs the token
+// stream / ppl check.
+__global__ void __launch_bounds__(256) gr_inject_bf16_kernel(const uint16_t* __restrict__ X,
+                                                             const uint16_t* __restrict__ W,
+                                                             float* __restrict__ Y, int64_t T) {
+    const int64_t t = blockIdx.x;
+    if (t >= T) return;
+    const int tid = threadIdx.x;
+    const uint16_t* xr = X + t * D;
+    float acc[HC] = {0.f, 0.f, 0.f, 0.f};
+#pragma unroll
+    for (int k = 0; k < D / (256 * 8); ++k) {   // 5 steps of 8 dims per thread
+        const int d = (k * 256 + tid) * 8;
+        const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xr + d));
+        const uint32_t xb[4] = {xv.x, xv.y, xv.z, xv.w};
+        float xf[8];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            xf[2 * i] = __uint_as_float((xb[i] & 0xffffu) << 16);
+            xf[2 * i + 1] = __uint_as_float((xb[i] & 0xffff0000u));
+        }
+#pragma unroll
+        for (int c = 0; c < HC; ++c) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(W + c * D + d));
+            const uint32_t wb[4] = {wv.x, wv.y, wv.z, wv.w};
+            float dot = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dot += xf[2 * i] * __uint_as_float((wb[i] & 0xffffu) << 16);
+                dot += xf[2 * i + 1] * __uint_as_float((wb[i] & 0xffff0000u));
+            }
+            acc[c] += dot;
+        }
+    }
+    __shared__ float sh[8][HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        float v = acc[c];
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o);
+        if ((tid & 31) == 0) sh[tid >> 5][c] = v;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        for (int c = 0; c < HC; ++c) {
+            float v = 0.f;
+            for (int w = 0; w < 8; ++w) v += sh[w][c];
+            Y[t * HC + c] = v;
+        }
+    }
+}
+
+void gr_inject_bf16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, void* stream) {
+    if (T <= 0) return;
+    gr_inject_bf16_kernel<<<(unsigned) T, 256, 0, (cudaStream_t) stream>>>(X, W, Y, T);
+    check("gr_inject_bf16");
+}
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream) {
     gr_norm_kernel<<<(unsigned) (T * HC), 256, 0, (cudaStream_t) stream>>>(R, w_norm, eps, xn, xn16);
     check("gr_norm");
@@ -617,8 +698,8 @@ void gr_norm_rs(const float* R, const float* w_norm, float eps, float* rs, uint1
 }
 void gr_mix_r(const float* R, const float* rs, const float* w_norm, const float* gated, float* mixed, uint16_t* mixed16,
               int64_t T, void* stream, uint16_t* mixed_h) {
-    gr_mix_r_kernel<<<blocks_for(T * N), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed, mixed16, T,
-                                                                          mixed_h);
+    gr_mix_r_kernel<<<blocks_for((T * N + 3) / 4), 256, 0, (cudaStream_t) stream>>>(R, rs, w_norm, gated, mixed,
+                                                                                   mixed16, T, mixed_h);
     check("gr_mix_r");
 }
 void gr_write_norm_rs(float* R, const float* bo, const float* inj, int64_t inj_ld, const float* w_norm_next, float eps,
