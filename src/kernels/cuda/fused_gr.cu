@@ -190,6 +190,60 @@ __global__ void __launch_bounds__(THREADS) gr_norm_multi_kernel(GrMulti m) {
         *reinterpret_cast<float4*>(xn + i) = make_float4(vn[q].x * s, vn[q].y * s, vn[q].z * s, vn[q].w * s);
     }
 }
+// Same arithmetic as gr_norm_multi_kernel with NT threads per token (NT=512 or 640; QN=5 or 4 float4 a
+// thread, so the 40-float vn array is 20 or 16 registers).  The warp/block reduction order changes with NT, so
+// xn may differ from the 256-thread kernel by ~1 ulp; the engine token stream is checked in acceptance.
+// MAYA_HC_NORM_NT=256 selects the original kernel.
+template <int NT>
+__global__ void __launch_bounds__(NT) gr_norm_multi_t(GrMulti m) {
+    constexpr int WARPS_NT = NT / 32;
+    constexpr int QN = D / (NT * 4);
+    static_assert(QN * NT * 4 == D, "norm NT");
+    __shared__ float part[WARPS_NT][HC];
+    __shared__ float s_rs[HC];
+    const FusedGrArgs& a = m.a[blockIdx.x];
+    float* xn = m.xn + (size_t) blockIdx.x * D;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    float gw[HC];
+#pragma unroll
+    for (int c = 0; c < HC; ++c) gw[c] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss[HC] = {0.0f, 0.0f, 0.0f, 0.0f};
+    float4 vn[QN];
+    for (int q = 0; q < QN; ++q) {
+        const int i = t * 4 + q * NT * 4;
+        const int c = i / N, d = i - c * N;
+        float4 r = *reinterpret_cast<const float4*>(a.R + i);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw[c], r.x); r.y = fmaf(b.y, gw[c], r.y);
+            r.z = fmaf(b.z, gw[c], r.z); r.w = fmaf(b.w, gw[c], r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + i);
+        float sq = r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+#pragma unroll
+        for (int cc = 0; cc < HC; ++cc) if (cc == c) ss[cc] += sq;
+        vn[q] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+#pragma unroll
+    for (int c = 0; c < HC; ++c) {
+        const float v = warp_sum(ss[c]);
+        if (lane == 0) part[warp][c] = v;
+    }
+    __syncthreads();
+    if (t < HC) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS_NT; ++w) s += part[w][t];
+        s_rs[t] = rsqrtf(s / (float) N + a.eps);
+        a.rs[t] = s_rs[t];
+    }
+    __syncthreads();
+    for (int q = 0; q < QN; ++q) {
+        const int i = t * 4 + q * NT * 4;
+        const float s = s_rs[i / N];
+        *reinterpret_cast<float4*>(xn + i) = make_float4(vn[q].x * s, vn[q].y * s, vn[q].z * s, vn[q].w * s);
+    }
+}
+
 
 #if defined(__HIPCC__)
 constexpr int TILE = 1280;             // eight-token tile fits gfx1100's 64 KiB LDS limit
@@ -442,7 +496,13 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     auto stamp_at = [&](int off) {
         if (stamp_buf && ((stamp_i0 & 31) + off) < 32) gpu_stamp(stamp_buf, stamp_i0 + off, stream);
     };
-    gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+    // MAYA_HC_NORM_NT: 512 (default) or 640 threads per token; 256 keeps the original kernel.
+    static const int norm_nt = [] { const char* v = std::getenv("MAYA_HC_NORM_NT"); return v ? std::atoi(v) : 512; }();
+    // T=1 keeps the 256-thread kernel: with one block the 640-thread form measured +5..9 ms/window slower on
+    // the single-token windows (only one block; 20-warp reduction), while T>1 gains ~20-24% per layer.
+    if (norm_nt == 256 || n_tok == 1) gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+    else if (norm_nt == 640) gr_norm_multi_t<640><<<n_tok, 640, 0, st>>>(m);
+    else gr_norm_multi_t<512><<<n_tok, 512, 0, st>>>(m);
     stamp_at(0);
     // the shared-memory opt-in is a per-DEVICE setting: once per device, not once per process (a layer split
     // runs this kernel on two cards)
