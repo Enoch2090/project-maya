@@ -54,6 +54,29 @@ __device__ __forceinline__ int2 get_int_from_table_16(const int& q4, const int8_
 }
 #define ggml_cuda_dp4a(a, b, c) __dp4a((a), (b), (c))
 
+// MUSA mp_22: the toolkit's `__dp4a` is a source-level scalar loop (mp_ext_61_intrinsics.hpp, the
+// `__MUSA_ARCH__ > 310` branch), measured at 3.56 lane-dots/cycle/SM; the native `__musa_dot8_u32(a,b,c)` is an
+// unsigned 4-byte dot at 38.1 lane-dots/cycle/SM (10.7x).  Signed dots are rewritten exactly:
+//   v unsigned 0..31 (Q5_K): sum v*u = dot8(v, u+128, 0) - 128*sum(v)         (u signed, biased by ^0x80)
+//   both signed (IQ4_NL):    sum v*u = dot8(v+128, u+128, 0) - 128*(sum v + sum u) - 4*128*128
+// and sum(x+128) = dot8(x+128, 0x01010101) - 512.  The integer result is identical to __dp4a, so the kernels stay
+// bitwise equal.  MAYA_EXP_FAST=0 restores the __dp4a path.
+__device__ __forceinline__ unsigned iq_udot(unsigned a, unsigned b, unsigned c) {
+#if defined(STRATA_USE_MUSA)
+    return __musa_dot8_u32(a, b, c);
+#else
+    unsigned r = c;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) r += (unsigned) ((a >> (8 * i)) & 0xffu) * (unsigned) ((b >> (8 * i)) & 0xffu);
+    return r;
+#endif
+}
+static constexpr unsigned kIqOnes = 0x01010101u;
+inline bool iq_exp_fast() {
+    static const bool v = [] { const char* e = std::getenv("MAYA_EXP_FAST"); return e == nullptr || std::atoi(e) != 0; }();
+    return v;
+}
+
 // ---------------------------------------------------------------- the dot products (vecdotq.cuh)
 __device__ __forceinline__ float vec_dot_q2_0_q8_1(const void* __restrict__ vbq, const block_q8_1* __restrict__ bq8_1,
                                                    const int& kbx, const int& iqs) {
@@ -659,6 +682,7 @@ __global__ void __launch_bounds__(256) native_gu_half_kernel(const unsigned long
 // (block, iqs) and then one accumulation per entry runs on it.  Each entry's accumulation is the same k sequence,
 // lane-strided the same way, so its value is what row_dot<TG> produced - the change is scheduling, and
 // research/mp22/expert_gemv_real_dot_bench.mu measures it at 1.35x an entry.
+template<bool FAST>
 __global__ void __launch_bounds__(256) native_gu_q5k_entries_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
@@ -705,6 +729,19 @@ __global__ void __launch_bounds__(256) native_gu_q5k_entries_kernel(
         const uint8_t* sc = (const uint8_t*) aux;
         const uint8_t* mm = sc + 2;
         const float2 dm5f = __half22float2(b->dm);
+        // weight-side decode hoisted out of the entry loop
+        int v0[QR5_K], v1[QR5_K], sv0[QR5_K], sv1[QR5_K];
+#pragma unroll
+        for (int q = 0; q < QR5_K; ++q) {
+            const int vl0i = (vl[0] >> (4 * q)) & 0x0F0F0F0F, vl1i = (vl[1] >> (4 * q)) & 0x0F0F0F0F;
+            const int vh0i = ((vh[0] >> q) << 4) & 0x10101010, vh1i = ((vh[1] >> q) << 4) & 0x10101010;
+            v0[q] = vl0i | vh0i;
+            v1[q] = vl1i | vh1i;
+            if (FAST) {
+                sv0[q] = (int) iq_udot((unsigned) v0[q], kIqOnes, 0u);
+                sv1[q] = (int) iq_udot((unsigned) v1[q], kIqOnes, 0u);
+            }
+        }
         for (int e = e0; e < e1; ++e) {
             const block_q8_1* x = xq + (size_t) ent_tok[e] * xb;
             int u[2 * QR5_K];
@@ -718,14 +755,31 @@ __global__ void __launch_bounds__(256) native_gu_q5k_entries_kernel(
                 u[2 * q + 1] = q8[4];
             }
             float sumf_d = 0.0f, sumf_m = 0.0f;
+            if (FAST) {
+                unsigned ub[2 * QR5_K];
+                int sb[2 * QR5_K];
 #pragma unroll
-            for (int q = 0; q < QR5_K; ++q) {
-                const int vl0i = (vl[0] >> (4 * q)) & 0x0F0F0F0F, vl1i = (vl[1] >> (4 * q)) & 0x0F0F0F0F;
-                const int vh0i = ((vh[0] >> q) << 4) & 0x10101010, vh1i = ((vh[1] >> q) << 4) & 0x10101010;
-                const int dot1 = ggml_cuda_dp4a(vl0i | vh0i, u[2 * q + 0], ggml_cuda_dp4a(vl1i | vh1i, u[2 * q + 1], 0));
-                const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * q + 0], ggml_cuda_dp4a(0x01010101, u[2 * q + 1], 0));
-                sumf_d += d8[q] * (dot1 * sc[q]);
-                sumf_m += d8[q] * (dot2 * mm[q]);
+                for (int i = 0; i < 2 * QR5_K; ++i) {
+                    ub[i] = (unsigned) u[i] ^ 0x80808080u;
+                    sb[i] = (int) iq_udot(ub[i], kIqOnes, 0u) - 512;
+                }
+#pragma unroll
+                for (int q = 0; q < QR5_K; ++q) {
+                    const int dot1 = (int) iq_udot((unsigned) v0[q], ub[2 * q + 0], 0u)
+                                   + (int) iq_udot((unsigned) v1[q], ub[2 * q + 1], 0u)
+                                   - 128 * (sv0[q] + sv1[q]);
+                    const int dot2 = sb[2 * q + 0] + sb[2 * q + 1];
+                    sumf_d += d8[q] * (dot1 * sc[q]);
+                    sumf_m += d8[q] * (dot2 * mm[q]);
+                }
+            } else {
+#pragma unroll
+                for (int q = 0; q < QR5_K; ++q) {
+                    const int dot1 = ggml_cuda_dp4a(v0[q], u[2 * q + 0], ggml_cuda_dp4a(v1[q], u[2 * q + 1], 0));
+                    const int dot2 = ggml_cuda_dp4a(0x01010101, u[2 * q + 0], ggml_cuda_dp4a(0x01010101, u[2 * q + 1], 0));
+                    sumf_d += d8[q] * (dot1 * sc[q]);
+                    sumf_m += d8[q] * (dot2 * mm[q]);
+                }
             }
             acc[e - e0] += dm5f.x * sumf_d - dm5f.y * sumf_m;
         }
@@ -744,6 +798,7 @@ __global__ void __launch_bounds__(256) native_gu_q5k_entries_kernel(
 // multiply, and the engine calls the whole dot per entry.  This kernel walks each row's blocks once and applies
 // them to every entry of the group.  The activation of an entry is its own quantised swiglu row, so only the
 // weight side is shared; each entry's accumulation order is row_dot's.
+template<bool FAST>
 __global__ void __launch_bounds__(256) native_down_entries_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
@@ -762,8 +817,41 @@ __global__ void __launch_bounds__(256) native_down_entries_kernel(
     for (int i = 0; i < kMaxEnt; ++i) acc[i] = 0.0f;
     for (int k = lane; k < nb * Fmt<20>::ipb; k += 32) {
         const int kbx = k / Fmt<20>::ipb, iqs = Fmt<20>::step * (k % Fmt<20>::ipb);
-        for (int e = e0; e < e1; ++e)
-            acc[e - e0] += vec_dot_iq4_nl_q8_1(wr, hq + (size_t) e * hb, kbx, iqs);
+        if (FAST) {
+            const block_iq4_nl* bq4 = (const block_iq4_nl*) wr + kbx;
+            unsigned vbx[2], vby[2];
+            int svx[2], svy[2];
+#pragma unroll
+            for (int l = 0; l < 2; ++l) {
+                const int aux = get_int_b2(bq4->qs, iqs + l);
+                const int2 v = get_int_from_table_16(aux, kvalues_iq4nl);
+                vbx[l] = (unsigned) v.x ^ 0x80808080u;
+                vby[l] = (unsigned) v.y ^ 0x80808080u;
+                svx[l] = (int) iq_udot(vbx[l], kIqOnes, 0u) - 512;
+                svy[l] = (int) iq_udot(vby[l], kIqOnes, 0u) - 512;
+            }
+            const float dw = __half2float(bq4->d);
+            for (int e = e0; e < e1; ++e) {
+                const block_q8_1* hrow = hq + (size_t) e * hb;
+                const int* q8 = (const int*) hrow[kbx].qs + iqs;
+                int sumi = 0;
+#pragma unroll
+                for (int l = 0; l < 2; ++l) {
+                    const unsigned ub0 = (unsigned) q8[l + 0] ^ 0x80808080u;
+                    const unsigned ub1 = (unsigned) q8[l + 4] ^ 0x80808080u;
+                    const int su0 = (int) iq_udot(ub0, kIqOnes, 0u) - 512;
+                    const int su1 = (int) iq_udot(ub1, kIqOnes, 0u) - 512;
+                    const int U0 = (int) iq_udot(vbx[l], ub0, 0u);
+                    const int U1 = (int) iq_udot(vby[l], ub1, 0u);
+                    sumi += (U0 + U1) - 128 * (svx[l] + svy[l] + su0 + su1) - 131072;
+                }
+                const float d = dw * __low2float(hrow[kbx].ds);
+                acc[e - e0] += d * (float) sumi;
+            }
+        } else {
+            for (int e = e0; e < e1; ++e)
+                acc[e - e0] += vec_dot_iq4_nl_q8_1(wr, hq + (size_t) e * hb, kbx, iqs);
+        }
     }
     for (int i = 0; i < e1 - e0; ++i) {
         float sv = acc[i];
@@ -1404,7 +1492,10 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         // (the down side of the same layer is launched below through the type switch; its shared-fragment kernel
         // is dispatched there)
 
-        native_gu_q5k_entries_kernel<<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        if (iq_exp_fast())
+            native_gu_q5k_entries_kernel<true><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+        else
+            native_gu_q5k_entries_kernel<false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         return true;
     }
     if (L.u_type >= 0 && L.u_type != L.gu_type) {
@@ -1449,7 +1540,10 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                      // (probe) the shared-fragment down kernel against the two paths that were here
                      static const bool dn_share = [] { const char* v = std::getenv("MAYA_DN_SHARE"); return v == nullptr || v[0] != '0'; }();
                      if (dn_share) {
-                         native_down_entries_kernel<<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                         if (iq_exp_fast())
+                             native_down_entries_kernel<true><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
+                         else
+                             native_down_entries_kernel<false><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                      } else if (iq4nl_smem()) {
                          const dim3 gq((unsigned) ((L.n_embd + 3) / 4), (unsigned) cap_groups);
                          native_down_iq4nl_kernel<4><<<gq, 128, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
