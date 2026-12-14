@@ -499,6 +499,13 @@ bool lm_head(const WeightTable& tables, const ModelGeometry& g, const BlockBuffe
 bool lm_head_mix(const WeightTable& tables, const ModelGeometry& g, const BlockBuffers& bb,
                  void* stream, std::string& err);
 
+/// The same residual mix for `n_tok` tokens that share the output_hc_* weights: one weight read for the whole
+/// window (bf16_gemv_fp32_mmvf_multi is bitwise per row).  R_base is [n_tok][hc][n_embd], mixed_base
+/// [n_tok][n_embd]; xn/gated are n_tok*hc*n_embd floats of scratch and lo n_tok*hc_lr floats.  Each token's
+/// output is bitwise lm_head_mix on its own BlockBuffers.
+bool lm_head_mix_multi(const WeightTable& tables, const ModelGeometry& g, const float* R_base, float* mixed_base,
+                       int n_tok, float* xn, float* lo, float* gated, void* stream, std::string& err);
+
 /// THE PER-LAYER OP ORDER of `phases/phase-2-correct-engine.md` P2.S5, architecture Ă„â€šĂ˘â‚¬ĹľÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ‹ÂÄ‚ËĂ˘â‚¬ĹˇĂ‚Â¬Ă„Ä…Ă‹â€ˇÄ‚â€žĂ˘â‚¬ĹˇÄ‚ËĂ˘â€šÂ¬ÄąË‡Ă„â€šĂ˘â‚¬ĹˇÄ‚â€šĂ‚Â§6.1, for ONE layer:
 ///
 ///     gr_read (attn)  ->  mixer  ->  gr_write (attn)

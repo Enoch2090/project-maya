@@ -1069,6 +1069,19 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
         const WeightRef *hn = wt.find("output_hc_norm.weight"), *hd = wt.find("output_hc_down.weight"),
                         *hu = wt.find("output_hc_up.weight");
         if (!hn || !hd || !hu) { err = "verify: an output_hc_* weight is missing"; return false; }
+        // MAYA_HEAD_MULTI=0: one gr_read call per token; default: the output_hc_* weights read once for the
+        // window (bitwise per token; xn_ and parts_ are free after the last layer, gr_partial_ between reads).
+        static const bool head_multi = [] {
+            const char* v = std::getenv("MAYA_HEAD_MULTI");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        const bool multi_ok = head_multi && head_ != nullptr && head_->loaded() && T >= 2 &&
+                              strata::kernels::gr_native_mmvf() &&
+                              (int64_t) HC * N * T <= (int64_t) T * K * N;
+        if (multi_ok) {
+            for (int rep = 0; rep < headmix_reps; ++rep)
+                if (!lm_head_mix_multi(wt, g, R_, head_mixed_, T, xn_, gr_partial_, parts_, cs, err)) return false;
+        } else
         for (int rep = 0; rep < headmix_reps; ++rep)
         for (int t = 0; t < T; ++t) {
             BlockBuffers bb = ss.block;

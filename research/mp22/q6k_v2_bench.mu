@@ -31,7 +31,7 @@ static inline size_t align16(size_t x) { return (x + 15) & ~(size_t) 15; }
 
 // ALLSMEM: stage every activation block for every k up front (one sync).  PLANE: weight split-plane layout with
 // aligned 4-byte loads.  Both keep the arithmetic bitwise equal to the engine.
-template<int NCOLS, int NW, int ROWS, bool ALLSMEM, bool PLANE>
+template<int NCOLS, int NW, int ROWS, bool ALLSMEM, bool PLANE, int STAGE4 = 0>
 __launch_bounds__(NW * WARP, 1)
 __global__ void dot8_kernel(const uint8_t* __restrict__ w, const Q81Block* __restrict__ x, float* __restrict__ y,
                             int n_in, int n_out, size_t row_stride) {
@@ -57,9 +57,19 @@ __global__ void dot8_kernel(const uint8_t* __restrict__ w, const Q81Block* __res
     for (int k = lane; k < nblk * 32; k += WARP) {
         const int kbx = k / 32, kqs = k % 32;
         if (!ALLSMEM) {
-            for (int i = (int) threadIdx.x; i < NCOLS * 8; i += NW * WARP) {
-                const int col = i / 8, blk = i % 8;
-                sh[i] = x[(size_t) col * x_stride + (size_t) kbx * 8 + blk];
+            if (STAGE4) {
+                // 16-byte copies: each column's 8 Q8_1 blocks (288 B, 16-aligned) as 18 uint4.
+                for (int i = (int) threadIdx.x; i < NCOLS * 18; i += NW * WARP) {
+                    const int col = i / 18, j = i % 18;
+                    const uint4* s4 = reinterpret_cast<const uint4*>(
+                        reinterpret_cast<const uint8_t*>(x) + (size_t) col * (size_t) x_stride * 36 + (size_t) kbx * 288);
+                    reinterpret_cast<uint4*>(sh + col * 8)[j] = s4[j];
+                }
+            } else {
+                for (int i = (int) threadIdx.x; i < NCOLS * 8; i += NW * WARP) {
+                    const int col = i / 8, blk = i % 8;
+                    sh[i] = x[(size_t) col * x_stride + (size_t) kbx * 8 + blk];
+                }
             }
             __syncthreads();
         }
@@ -251,6 +261,10 @@ int main(int argc, char** argv) {
     run("dot8 R2", itersm, [&] { dot8_kernel<8, 4, 2, false, false><<<n_out / 8, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     if (n_out % 4 == 0)
         run("dot8 R1", itersm, [&] { dot8_kernel<8, 4, 1, false, false><<<n_out / 4, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
+    if (n_out % 8 == 0) {
+        run("dot8 R2 STAGE4", itersm, [&] { dot8_kernel<8, 4, 2, false, false, 1><<<n_out / 8, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
+        run("dot8 R1 STAGE4", itersm, [&] { dot8_kernel<8, 4, 1, false, false, 1><<<n_out / 4, 128, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
+    }
     if (n_out % 16 == 0)
         run("dot8 NW8 R2 (256th)", itersm, [&] { dot8_kernel<8, 8, 2, false, false><<<n_out / 16, 256, itersm, st>>>(draw, (const Q81Block*) xq, dy, n_in, n_out, row_stride); }, false);
     if (n_out % 8 == 0)

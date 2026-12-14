@@ -240,5 +240,20 @@ int main() {
     runone("v1024p20", t1024);
     runone("v512p37", t512);
     runone("v256p73", t256);
+    auto gmulti = [&](const char* nm, int reps, auto launch) {
+        musaStream_t cs; musaStreamCreateWithFlags(&cs, musaStreamNonBlocking);
+        musaGraph_t g = nullptr; musaGraphExec_t ex = nullptr;
+        musaError_t r = musaStreamBeginCapture(cs, musaStreamCaptureModeThreadLocal);
+        if (r == musaSuccess) { for (int i = 0; i < reps; ++i) launch(cs); r = musaStreamEndCapture(cs, &g); }
+        if (r == musaSuccess) r = musaGraphInstantiate(&ex, g, 0);
+        printf("  graph %-12s x%2d -> %d (%s)\n", nm, reps, (int) r, musaGetErrorString(r));
+        if (r == musaSuccess) musaGraphExecDestroy(ex);
+        if (g) musaGraphDestroy(g);
+        musaStreamDestroy(cs);
+    };
+    for (int reps : {1, 4, 8, 12, 24}) {
+        gmulti("eng_reg", reps, [&](musaStream_t cs) { qsa_block_topk(dsc, dsteps, TQ, MAXB, CAP, s, dids, cs); });
+        gmulti("v1024p20", reps, [&](musaStream_t cs) { topk_reg_kernel<1024, 20><<<TQ, 1024, 0, cs>>>(dsc, dsteps, MAXB, CAP, dids); });
+    }
     return 0;
 }
