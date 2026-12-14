@@ -468,6 +468,58 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     }
 }
 
+template <int TT>
+__global__ void __launch_bounds__(THREADS) gr_up_multi_t(GrMulti m) {
+    __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
+    __shared__ float g[kFusedGrMaxT][HC][UPM_COLS];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    constexpr int T = TT;
+    const int d0 = blockIdx.x * UPM_COLS;
+    for (int i = t; i < TT * LR; i += THREADS) lo[i / LR][i % LR] = m.a[i / LR].lo[i % LR];
+    __syncthreads();
+    for (int r = warp; r < HC * UPM_COLS; r += WARPS) {
+        const int c = r / UPM_COLS, dd = r - c * UPM_COLS, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(m.a[0].w_up + (size_t) i * LR);
+        const uint4 wa = __ldg(w4 + lane);
+        const uint4 wb = lane < LR / 8 - 32 ? __ldg(w4 + 32 + lane) : make_uint4(0, 0, 0, 0);
+        // the epilogue inputs of this lane's token, fetched while the dots run
+        float rv = 0.0f, wn = 0.0f, rsc = 0.0f, bo = 0.0f, ip = 0.0f;
+        bool apply = false;
+        if (lane < T) {
+            const FusedGrArgs& a = m.a[lane];
+            rv = a.R[i];
+            wn = a.w_norm[i];
+            rsc = a.rs[c];
+            apply = a.apply;
+            if (apply) { bo = a.bo_prev[d0 + dd]; ip = a.inj_prev[c]; }
+        }
+        float mine = 0.0f;
+#pragma unroll
+        for (int k = 0; k < TT; ++k) {
+            float acc = dot8(wa, lo[k] + lane * 8);
+            if (lane < LR / 8 - 32) acc += dot8(wb, lo[k] + (32 + lane) * 8);
+            acc = warp_sum(acc);
+            if (lane == k) mine = acc;
+        }
+        if (lane < T) {
+            if (apply) {
+                rv = fmaf(bo, 2.0f * sigmoidf_(ip / (float) HC), rv);
+                m.a[lane].R_out[i] = rv;
+            }
+            const float x = rv * wn * rsc;
+            g[lane][c][dd] = x * sigmoidf_(mine);
+        }
+    }
+    __syncthreads();
+    for (int i = t; i < TT * UPM_COLS; i += THREADS) {
+        const int k = i / UPM_COLS, col = i - k * UPM_COLS;
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += g[k][c][col];
+        m.a[k].mixed[d0 + col] = s / (float) HC;
+    }
+}
+
 }  // namespace
 
 void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, void* stream, unsigned long long* stamp_buf,
@@ -543,7 +595,22 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             gr_down_reduce_kernel<<<(kFusedGrMaxT * LR + 127) / 128, 128, 0, st>>>(m);
             if (rep == down_reps - 1) stamp_at(2);
         }
-        gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        // MAYA_HC_UP_OLD=1: runtime-T kernel (pre-2026-12-15); the compile-time-T twins are bitwise the same.
+        static const bool up_old = [] { const char* v = std::getenv("MAYA_HC_UP_OLD"); return v != nullptr && std::atoi(v) != 0; }();
+        if (up_old) {
+            gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
+        } else {
+            switch (n_tok) {
+                case 1: gr_up_multi_t<1><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 2: gr_up_multi_t<2><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 3: gr_up_multi_t<3><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 4: gr_up_multi_t<4><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 5: gr_up_multi_t<5><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 6: gr_up_multi_t<6><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 7: gr_up_multi_t<7><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                default: gr_up_multi_t<8><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+            }
+        }
         const cudaError_t e2 = cudaGetLastError();
         if (e2 != cudaSuccess) {
             std::fprintf(stderr, "fused_gr_read_multi (split): %s\n", cudaGetErrorString(e2));
