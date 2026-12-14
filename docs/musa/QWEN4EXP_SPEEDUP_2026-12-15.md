@@ -170,3 +170,17 @@ decode per window: up 11.2 ms (8 designs tried, existing warp kernel is best; ne
 norm 6.2, down 4.5, top-10 4.4, router gemv 3.8, plan 2.7, doorbell 2.2, PLE 0.8.
 prefill: gemm gate/up 2.5 s, gdn recurrence 2.0 s, qsa attn 0.78 s, qsa select 0.77 s, dequant 1.0 s, combine 0.74 s,
 qsa proj 0.46 s, gdn 1.0 s, hc read 1.05 s, handoff+drain ~2.4 s.
+
+## Round 3 (03:00-03:25): shared expert and HC up T-specialization
+
+- **Shared expert** (`1f0d9da6`): IQ4_NL down's 4x `__dp4a` (emulated on MUSA) -> exact `__musa_dot8_u32` with the bias
+  identity (bitwise); gate+up Q6_K fused into one launch `native_q6k_fast2_kernel` (one activation staging + barrier,
+  weights hoisted, bitwise); sigmoid folded into `scale_rows`. 4K 23.72 -> 23.33 ms/token (42.28 -> 42.98 tok/s,
+  +1.6%), tiny-prompt logits bitwise 0/1738240.
+- **HC up** (`6f479f5f`): compile-time T specialization of the bf16 up kernel (T=1..8 dispatch; bitwise;
+  bench 85.1 -> 79.1 us; -0.56 ms/window). Q8 HC weight prototypes: down k-outer Q8 -13% (only -0.4..0.6 ms/window
+  net, +0.4 GB VRAM -> not landed), up Q8 slower; up has now had 10 shapes tried and the current warp-collaborative
+  kernel is the best of them. Further HC gains need the MUSA bf16 matrix unit or fusion with mixer/expert GEMM.
+- **Final repeated 32K (default environment, no MAYA_TOPK_OLD)**: decode **39.97 / 40.06 / 40.04 / 39.99 tok/s**
+  (24.96-25.02 ms/token), prefill **2087.2 / 2087.9 / 2086.0 / 2091.2 tok/s** (15.67-15.70 s), 128 tokens
+  identical to `/tmp/det1.out` in every run, ppl 7.066.
