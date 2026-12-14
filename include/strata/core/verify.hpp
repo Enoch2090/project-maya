@@ -134,6 +134,29 @@ public:
 
     double ms_wait = 0, ms_pool = 0, ms_host = 0, ms_commit = 0;
     int64_t windows = 0;
+    // MAYA_WIN_BREAKDOWN: this stage's verify windows on the host's steady_clock (ms, accumulated; divide by
+    // windows).  Measurement only - nothing here changes what the window computes.
+    double wb_total = 0;        // run() wall (the next stage's run() included)
+    double wb_pre = 0;          // capture() + capture_commit()
+    double wb_stage = 0;        // staging of tokens / steps / pos (t0 .. end of that loop)
+    double wb_ple = 0;          // PLE host row gather (PleTable::gather_batch)
+    double wb_launch0 = 0;      // host time of the first window-graph launch
+    double wb_launch = 0;       // ... of the segment launches inside the doorbell loop
+    int64_t wb_launch_n = 0;    // graph launches timed
+    double wb_loop = 0;         // doorbell loop wall
+    double wb_query = 0;        // in the GPU-reach wait: time inside cudaStreamQuery
+    int64_t wb_query_n = 0;     // ... and how many calls
+    double wb_sync = 0;         // cudaStreamSynchronize(cs_) after the loop
+    double wb_tail = 0;         // after that sync to the end of the stage (prof copy, out copy, sampling)
+    double wb_next = 0;         // next_->run() (the other card's stage)
+    double wb_commit_host = 0;  // commit(): host side (record/launch) before the sync
+    double wb_commit_sync = 0;  // commit(): the stream sync
+    double wb_gpu = 0;          // MAYA_WIN_BREAKDOWN>=2: cudaEvent span of the window on this stage's GPU
+    double wb_seg[4] = {};      // ... per segment 0..2 and [3] = sum
+    int64_t wb_ev_windows = 0;  // windows the event spans were read for
+    double wb_wait_l[64] = {};  // per layer (global index): GPU-reach wait sum and count
+    double wb_pool_l[64] = {};  // ... and the host's pool + flags time
+    int64_t wb_l_n[64] = {};
     /// MAYA_VERIFY_PROFILE=1 - GPU stage times of the windows since the last call (ms per
     /// window), as one line; empty when off.
     std::string profile_report();
@@ -187,6 +210,8 @@ private:
     cudaGraphExec_t exec_[9] = {};
     cudaGraphExec_t commit_exec_ = nullptr;
     bool nograph_ = false;   // (MUSA: graphs cannot be instantiated; record_window/record_commit replay instead)
+    cudaEvent_t wb_ev_[66] = {};  // MAYA_WIN_BREAKDOWN>=2: per-segment GPU timeline events
+    bool wb_ev_on_ = false;
     // MUSA refuses to instantiate a window graph of more than ~550 nodes (measured with this engine's own
     // graphs: 546 instantiate, 594 do not, whichever layers they hold), so the window is captured as several
     // graphs of at most seg_layers_ layers and run() launches them one after another.  CUDA: one graph,

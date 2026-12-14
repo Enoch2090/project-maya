@@ -1083,11 +1083,56 @@ struct SmallTraits {
     __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int k) { return small_q8_dot(r.w, x, k); }
 };
 
+// IQ4_NL with the weight block decoded ONCE for all columns (the min-variant of SmallTraits' small_q8_dot).
+// `small_q8_dot` re-reads and re-decodes the 18-byte block for every column: with 8 columns that is 8x the
+// integer work for a shared expert whose down projection is 0.92 MB and should cost tens of microseconds.  The
+// W struct holds exactly the values the single-column kernel loads (the two table entries and the fp16 scale),
+// and apply does the same four dp4a in the same order, so every column is bitwise the single-column result.
+struct IQ4NLFastTraits {
+    using Block = IQ4NLBlock;
+    static constexpr int DIV = 32, T = 2, KBY = 1, BPI = 2 * WARPS * WARP / 4;
+    __device__ static int kqs(int tid) { return 2 * (tid % 2); }
+    struct W { int2 v[2]; float d; };
+    __device__ static W load(const Block* __restrict__ w, int iqs) {
+        W r;
+#pragma unroll
+        for (int i = 0; i < 2; ++i) r.v[i] = iq4_table_lookup(load_int_b2(w->qs, iqs + i));
+        r.d = __half2float(w->d);
+        return r;
+    }
+    __device__ static float apply(const W& r, const Q81Block* __restrict__ x, int iqs) {
+        const int* q8 = reinterpret_cast<const int*>(x->qs) + iqs;
+        int sumi = 0;
+        sumi = __dp4a(r.v[0].x, q8[0], sumi);
+        sumi = __dp4a(r.v[0].y, q8[4], sumi);
+        sumi = __dp4a(r.v[1].x, q8[1], sumi);
+        sumi = __dp4a(r.v[1].y, q8[5], sumi);
+        const float d = r.d * __low2float(x->ds);
+        return d * sumi;
+    }
+};
+
 // NW warps per block and ROWS rows per block. The EXACT layout (NW = 4, ROWS = 1, or 4 for small K) is the
 // ncols = 1 layout and keeps every column bitwise equal to a single-column call. The UPSTREAM layout is
 // llama.cpp's generic multi-column table (ncols 2-4: 4 warps; 5-8: 2 warps; always 2 rows per block): faster,
 // equal to ncols = 1 only to float rounding (the cross-warp reduction groups partial sums differently).
 bool g_multi_exact = true;   // until the upstream layout is timed on an idle GPU (plan rule: default only what is measured)
+// Diagnostic dispatch knobs (perf A/B; bitwise safe - both keep a column's accumulation order):
+//   g_small_r:   small n_out (<=1024) with share_act -> one row a warp (160 blocks for n_out=640) instead of R=4.
+//   g_small_row: small-K formats (IQ4_NL/Q4_0/...) -> one row a warp (640 blocks for n_out=2560) instead of the
+//                exact WARPS-rows-a-block layout.
+// 0 = R4 (rows-a-warp 4, 16 rows a block); 1 = one row a warp (no shared staging); 2 = R2 (8 rows a block);
+// 3 = R1 (4 rows a block, shared staging).  All keep each column's lane accumulation order -> bitwise equal.
+// Default: R4 for large n_out; for a small n_out in [512, 1024) the one-row-a-warp kernel (mode 1): the shared
+// expert's [2560, 640] gate/up is 40 blocks at R4, fewer than the SMs; 160 blocks at R1 measured 0.177 -> 0.081
+// ms a projection (bench /tmp/shared_bench2, T=8), and its per-column lane loop + warp_sum is the single-column
+// layout's, so every column is bitwise the single-column result.  MAYA_MMVQ_SMALL_R forces a mode; -1 = R4.
+int g_small_r_mode = [] { const char* v = std::getenv("MAYA_MMVQ_SMALL_R"); return v != nullptr ? std::atoi(v) : -1; }();
+// Default ON: the shared expert's down projection ([2560, 640] IQ4_NL, 8 columns) reads 0.92 MB; the exact
+// WARPS-rows-a-block layout (160 blocks, 40 of 128 threads active, ROWS=4 x NCOLS=8) measured 0.728 ms, the
+// one-row-a-warp layout 0.108 ms (old per-column decode) and less with IQ4NLFastTraits.  MAYA_MMVQ_SMALL_ROW=0
+// restores the exact layout (the two differ only in float summation order for these 32-element formats).
+bool g_small_row = [] { const char* v = std::getenv("MAYA_MMVQ_SMALL_ROW"); return v == nullptr || std::atoi(v) != 0; }();
 
 template<typename F, int NCOLS, int NW, int ROWS>
 __launch_bounds__(NW * WARP, 1)
@@ -1424,6 +1469,26 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }();
     if (row_shape && n_in / F::DIV >= F::BPI) {
         if constexpr (requires { F::share_act; }) {
+            const int mode = g_small_r_mode >= 0 ? g_small_r_mode : (n_out >= 512 && n_out < 1024 ? 1 : 0);
+            if (mode != 0 && n_out <= 1024) {
+                if (mode == 1) {
+                    const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
+                    native_mmvq_multi_row_kernel<F, NCOLS><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+                    return;
+                }
+                if (mode == 2) {
+                    constexpr int R2 = 2;
+                    const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R2 - 1) / (WARPS * R2));
+                    const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
+                    native_mmvq_multi_rows_kernel<F, NCOLS, R2><<<blocks, WARPS * WARP, shbytes, s>>>(w, x, y, n_in, n_out);
+                    return;
+                }
+                constexpr int R1 = 1;
+                const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R1 - 1) / (WARPS * R1));
+                const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
+                native_mmvq_multi_rows_kernel<F, NCOLS, R1><<<blocks, WARPS * WARP, shbytes, s>>>(w, x, y, n_in, n_out);
+                return;
+            }
             constexpr int R = 4;   // rows a warp (4 warps a block, so 16 rows a block)
             const unsigned blocks = unsigned((std::size_t(n_out) + WARPS * R - 1) / (WARPS * R));
             const size_t shbytes = sizeof(Q81Block) * (size_t) NCOLS * F::KBY;
@@ -1434,7 +1499,10 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
         }
     } else if (n_in / F::DIV < F::BPI) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
-        native_mmvq_multi_kernel<F, NCOLS, WARPS, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
+        if (g_small_row)
+            native_mmvq_multi_row_kernel<F, NCOLS><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
+        else
+            native_mmvq_multi_kernel<F, NCOLS, WARPS, WARPS><<<blocks, threads, 0, s>>>(w, x, y, n_in, n_out);
     } else {
         native_mmvq_multi_kernel<F, NCOLS, WARPS, 1><<<unsigned(n_out), threads, 0, s>>>(w, x, y, n_in, n_out);
     }
@@ -1521,6 +1589,9 @@ void small_f32(const void* weights, const float* x, void* scratch_q8_1,
 } // namespace
 
 void native_mmvq_set_multi_exact(bool exact) { g_multi_exact = exact; }
+void native_mmvq_set_small_r(bool on) { g_small_r_mode = on ? 1 : 0; }
+void native_mmvq_set_small_r_mode(int mode) { g_small_r_mode = mode; }
+void native_mmvq_set_small_row(bool on) { g_small_row = on; }
 bool native_mmvq_multi_exact() { return g_multi_exact; }
 
 std::size_t native_q8_1_bytes(int n_in, int ncols) {
@@ -1827,6 +1898,18 @@ void native_q8_0_f32(const void* weights, const float* x, void* scratch_q8_1,
 
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
+    static const bool iq4_old = [] { const char* v = std::getenv("MAYA_MMVQ_IQ4_OLD"); return v != nullptr && std::atoi(v) != 0; }();
+    if (ncols > 1 && !iq4_old) {   // multi-column: decode each weight block once (bitwise the single-column result)
+        validate_shape(n_in, ncols, 32);
+        if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
+        validate_pointer(weights);
+        validate_pointer(x_q8_1);
+        validate_pointer(y);
+        validate_stream(stream);
+        launch_multi<IQ4NLFastTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        launch_check();
+        return;
+    }
     small_mmvq<IQ4NLBlock, 4>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
 }
 

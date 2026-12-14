@@ -382,8 +382,14 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     m.xn = xn_scratch;
     m.T = n_tok;
     cudaStream_t st = (cudaStream_t) stream;
+    // the stage profiler's stamps: each half owns stamp_i0 .. stamp_i0+2, but the second half is given 30, so its
+    // third stamp (index 32) would land on the NEXT layer's stamp 0 - drop it instead (the host's profile read
+    // ignores it; a stamp past the layer's 32-slot block corrupts the next layer's start).
+    auto stamp_at = [&](int off) {
+        if (stamp_buf && ((stamp_i0 & 31) + off) < 32) gpu_stamp(stamp_buf, stamp_i0 + off, stream);
+    };
     gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
-    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0, stream);
+    stamp_at(0);
     // the shared-memory opt-in is a per-DEVICE setting: once per device, not once per process (a layer split
     // runs this kernel on two cards)
     static bool attr[64] = {};
@@ -414,11 +420,12 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
         // weights - lo, partial and inject_out are overwritten, never read back - so re-issuing it prices it.
         static const int down_reps = [] { const char* v = std::getenv("MAYA_HC_DOWN_REPS"); return v && std::atoi(v) > 1 ? std::atoi(v) : 1; }();
         // the K split: four blocks a row, then the fixed-order reduce
+        // MAYA_HC_DOWN_REPS: the down pass (split + reduce) is a pure function of xn and the weights
         for (int rep = 0; rep < down_reps; ++rep) {
             gr_down_split_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
-            if (rep == down_reps - 1 && stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+            if (rep == down_reps - 1) stamp_at(1);
             gr_down_reduce_kernel<<<(kFusedGrMaxT * LR + 127) / 128, 128, 0, st>>>(m);
-            if (rep == down_reps - 1 && stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 2, stream);
+            if (rep == down_reps - 1) stamp_at(2);
         }
         gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
         const cudaError_t e2 = cudaGetLastError();
@@ -440,7 +447,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             gr_down_multi_kernel<<<DOWN_BLOCKS + 1, THREADS, (size_t) ct * TILE * sizeof(float), st>>>(c);
         }
     }
-    if (stamp_buf) gpu_stamp(stamp_buf, stamp_i0 + 1, stream);
+    stamp_at(1);
     gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
