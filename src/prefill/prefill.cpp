@@ -848,13 +848,15 @@ int64_t Prefill::chunk() const { return impl_->T; }
 bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t* next_tokens, int64_t n, int64_t cell0,
                        std::string& err) {
     Impl& m = *impl_;
-    // OFF BY DEFAULT, and that is the finding, not a preference: this batched pass computes the draft layer's K/V
-    // from its own Q8_0/FP16 products, and measured on a 4095-token prompt it writes garbage - the drafter's pool
-    // comes out as one repeated fp16 pattern (0x7e00) and its attention then has no history at all, so its draft is
-    // never right and the acceptance is 0 of N for every window.  With this off the drafter falls back to its own
-    // MtpDrafter::prefill and the pool holds real K/V (k_pool ad4b 333d 2f3c c277), the attention output becomes
-    // non-zero (0.1421 1.11) and the whole attention path is alive.  MAYA_MTP_BATCH=1 opts back in.
-    static const bool off = [] { const char* v = std::getenv("MAYA_MTP_BATCH"); return v == nullptr || v[0] != '1'; }();
+    // Batched draft KV: when MMQ is off (FP16 GEMM path via MAYA_PREFILL_MMQ=0), the batched pass matches
+    // MtpDrafter::prefill and is enabled by default (MAYA_MTP_BATCH=0 disables). When MMQ is active, keep
+    // MAYA_MTP_BATCH=1 opt-in because MMQ Q8_0 produced garbage K/V (0x7e00) on 4095-token prompts.
+    constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
+    static const bool f16_only = [] { const char* v = std::getenv("MAYA_MTP_BATCH_F16"); return v && v[0] == '1'; }();
+    const bool q8 = mmq_plan().any && !f16_only && mmq::built() && mmq::supported(kQ8_0);
+    static const bool env_off = [] { const char* v = std::getenv("MAYA_MTP_BATCH"); return v != nullptr && v[0] == '0'; }();
+    static const bool env_on = [] { const char* v = std::getenv("MAYA_MTP_BATCH"); return v != nullptr && v[0] == '1'; }();
+    const bool off = env_off || (q8 && !env_on);
     core::QsaState& st = mtp.kv_state_rw();
     if (off || n <= 0 || m.g == nullptr || m.region == nullptr || st.kv_mode != 0 || st.kv_hybrid ||
         mtp.device() != m.device) {
@@ -867,7 +869,6 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     const auto t0 = Clock::now();
     const core::ModelGeometry& g = *m.g;
     const int64_t Nn = g.n_embd, HCN = g.hc * g.n_embd, KV = g.n_head_kv * g.head_dim;
-    constexpr int kQ8_0 = 8;   // GGML_TYPE_Q8_0
     const float* w_ne = mtp.tensor_f32("pre_fc_norm_embedding.weight");
     const void* w_fe = mtp.tensor_q8("fc_embedding.weight");
     const float* w_nh = mtp.tensor_f32("pre_fc_norm_hidden.weight");
@@ -897,8 +898,7 @@ bool Prefill::draft_kv(core::MtpDrafter& mtp, const float* R_rows, const int32_t
     // mixed_h, K and V (KV each), the token id
     // E-9: the drafter's Q8_0 matrices through Q8_1 x Q8_0 MMQ - its own pass's integer dot products (mmvq), so
     // its K/V stay close to what the drafter computes itself; MAYA_MTP_BATCH_F16=1: FP16 GEMMs (the A/B)
-    static const bool f16_only = [] { const char* v = std::getenv("MAYA_MTP_BATCH_F16"); return v && v[0] == '1'; }();
-    const bool q8 = !f16_only && mmq::built() && mmq::supported(kQ8_0);
+
     const uint64_t per_row = 4 * (2 * Nn + 4 * HCN + LR + HC + Nn + 2 * KV + 1) + 2 * (Nn + 2 * HCN + LR + Nn) + 64 +
                              (q8 ? (uint64_t) mmq::q8_bytes(g.hc, Nn) + 4 * g.hc : 0);
     const int64_t B = std::min<int64_t>(n - r0, (int64_t) (m.region_bytes / per_row) & ~(int64_t) 63);

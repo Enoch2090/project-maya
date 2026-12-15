@@ -7452,7 +7452,8 @@ int main(int argc, char** argv) {
             for (int64_t t = 0; t < T; ++t) nxt[(size_t) t] = (int32_t) cur[(size_t) (p0 + t + 1)];
             // E-9: batched through the prompt path when it can (one GPU: a layer split's drafter is on the last stage)
             const bool loaded = !o.mtp.empty();   // (a --serve run may decode without a drafter: no --mtp)
-            const bool batched = loaded && !multi_gpu && sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e);
+            const bool batched = loaded && (multi_gpu ? stages.back()->sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e)
+                                                      : sp.draft_kv(mtp, R_rows, nxt.data(), T, p0, e));
             if (!e.empty() || (loaded && !batched && !mtp.prefill(R_rows, nxt.data(), T, p0, e))) return false;
             // progress for the server window: PP <position reached> <prompt tokens> <ms> <fresh tokens/s>
             const int64_t done = p0 + T;

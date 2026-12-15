@@ -2148,7 +2148,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         // is dispatched there)
 
         if (iq_exp_fast()) {
-            if (cap_entries <= 16 && L.n_embd <= 8192 && (L.n_embd % QK_K) == 0) {
+            if (cap_entries <= 80 && L.n_embd <= 8192 && (L.n_embd % QK_K) == 0) {
                 constexpr int NW = 8, LPR = 16, RPW = 32 / LPR;
                 const dim3 g1((unsigned) ((2 * L.n_ff + NW * RPW - 1) / (NW * RPW)), (unsigned) cap_groups);
                 const size_t sh = (size_t) (L.n_embd / 32) * 44;
@@ -2202,7 +2202,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                      static const bool dn_share = [] { const char* v = std::getenv("MAYA_DN_SHARE"); return v == nullptr || v[0] != '0'; }();
                      if (dn_share) {
                          if (iq_exp_fast()) {
-                             if (cap_entries <= 16 && L.n_ff <= 4096) {
+                             if (cap_entries <= 80 && L.n_ff <= 4096) {
                                  constexpr int NW = 16, LPR = 8, RPW = 32 / LPR;
                                  const dim3 gd1((unsigned) ((L.n_embd + NW * RPW - 1) / (NW * RPW)), (unsigned) cap_groups);
                                  const size_t sh = (size_t) (L.n_ff / 32) * 44 + 1024;

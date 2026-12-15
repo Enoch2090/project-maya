@@ -222,6 +222,11 @@ __global__ void route_t1_kernel(const float* __restrict__ logits, int32_t* __res
     __shared__ uint64_t s_key[16 * 16];
     __shared__ float s_red[16];
 
+    const int tok = int(blockIdx.x);
+    logits += (size_t) tok * 512;
+    ids += (size_t) tok * 10;
+    weights += (size_t) tok * 10;
+
     const int tid = int(threadIdx.x);
     const int warp = tid >> 5;
     const int lane = tid & 31;
@@ -313,11 +318,10 @@ void native_router_top10_multi(const float* logits, int32_t* ids, float* weights
         !valid(weights, (size_t) n_tok * 10 * 4))
         throw std::invalid_argument("native router (multi) requires a stream and aligned [n,512]/[n,10] buffers");
     static const bool router_old = [] { const char* v = std::getenv("MAYA_ROUTER_OLD"); return v != nullptr && std::atoi(v) != 0; }();
-    if (n_tok == 1 && !router_old) {
-        route_t1_kernel<<<1, 512, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
+    if (!router_old) {
+        route_t1_kernel<<<(unsigned) n_tok, 512, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights);
     } else if (n_tok <= 8) {
-        if (router_old) route_old<<<1, (unsigned) (32 * n_tok), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
-        else route<<<1, (unsigned) (32 * n_tok), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
+        route_old<<<1, (unsigned) (32 * n_tok), 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
     } else {
         route_old<<<(unsigned) n_tok, 32, 0, static_cast<cudaStream_t>(stream)>>>(logits, ids, weights, n_tok);
     }
