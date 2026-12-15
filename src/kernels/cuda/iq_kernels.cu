@@ -704,7 +704,7 @@ __global__ void __launch_bounds__(256) native_gu_q5k_entries_kernel(
 #pragma unroll
     for (int i = 0; i < kMaxEnt; ++i) acc[i] = 0.0f;
     for (int k = lane; k < nb * 16; k += 32) {
-        const int kbx = k / 16, iqs = k % 16;
+        const int kbx = k / 16, iqs = 2 * (k % 16);
         const block_q5_K* b = wr + kbx;
         int vl[2], vh[2];
         const int bq8_offset = QR5_K * ((iqs / 2) / (QI8_1 / 2));
@@ -809,7 +809,7 @@ __global__ void __launch_bounds__(256) native_down_entries_kernel(
     const int r = blockIdx.x * 8 + warp;
     if (r >= L.n_embd) return;
     const uint8_t* wr = (const uint8_t*) grp_ptr[g] + L.down_off + (size_t) r * L.d_row;
-    const int nb = (int) (L.n_ff / QK_K), hb = (int) (L.n_ff / 32);
+    const int nb = (int) (L.n_ff / Fmt<20>::qk), hb = (int) (L.n_ff / 32);
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     constexpr int kMaxEnt = 8;
     float acc[kMaxEnt];
@@ -850,7 +850,7 @@ __global__ void __launch_bounds__(256) native_down_entries_kernel(
             }
         } else {
             for (int e = e0; e < e1; ++e)
-                acc[e - e0] += vec_dot_iq4_nl_q8_1(wr, hq + (size_t) e * hb, kbx, iqs);
+                acc[e - e0] += vec_dot_iq4_nl_q8_1(wr, hq + (size_t) e * hb + kbx, kbx, iqs);
         }
     }
     for (int i = 0; i < e1 - e0; ++i) {
@@ -1271,10 +1271,39 @@ __device__ void dq_q5_0(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// Q5_K (llama.cpp's dequantize_row_q5_K): 256 values = 8 sub-blocks of 32; thread tid (0..31) handles lane tid across all 8 sub-blocks.
+template<typename dst_t>
+__device__ void dq_q5_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
+    const block_q5_K* x = (const block_q5_K*) vx + ibs;
+    const float2 dm = __half22float2(x->dm);
+    const uint8_t* qsc = x->scales;
+    const uint8_t qhl = x->qh[tid];
+#pragma unroll
+    for (int gi = 0; gi < 8; ++gi) {
+        int sc, m;
+        if (gi < 4) {
+            sc = qsc[gi] & 63;
+            m = qsc[gi + 4] & 63;
+        } else {
+            sc = (qsc[gi + 4] & 0xF) | ((qsc[gi - 4] >> 6) << 4);
+            m = (qsc[gi + 4] >> 4) | ((qsc[gi] >> 6) << 4);
+        }
+        const float d1 = dm.x * (float) sc;
+        const float m1 = dm.y * (float) m;
+        const int j64 = gi >> 1;
+        const int hi = gi & 1;
+        const uint8_t qbyte = x->qs[32 * j64 + tid];
+        const int nib = hi ? (qbyte >> 4) : (qbyte & 0xF);
+        const int q = nib | (((qhl >> gi) & 1) << 4);
+        yy[gi * 32 + tid] = cvt<dst_t>(d1 * (float) q - m1);
+    }
+}
+
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
         case 6: dq_q5_0(vx, ibs, y, tid); break;
+        case 13: dq_q5_k(vx, ibs, y, tid); break;
         case 16: dq_iq2_xxs(vx, ibs, y, tid); break;
         case 17: dq_iq2_xs(vx, ibs, y, tid); break;
         case 18: dq_iq3_xxs(vx, ibs, y, tid); break;
@@ -1377,7 +1406,7 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
     // (+ Q5_0: a routed down matrix of unsloth's Qwen3.8 UD-IQ2_XS; iq_supported() stays the i-quant set)
-    if (n % 256 != 0 || !(is_iq(t) || t == 6)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments\n"); std::exit(1); }
+    if (n % 256 != 0 || !(is_iq(t) || t == 6 || t == 13)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments (type %d)\n", t); std::exit(1); }
     dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
     check("iq_dequant_f16");
 }
@@ -1408,6 +1437,7 @@ void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream)
 }
 
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream) {
+    if (n_embd % 256 != 0 || !(is_iq(t) || t == 6 || t == 13)) { std::fprintf(stderr, "iq_dequant_gu_f16: unsupported type %d\n", t); std::exit(1); }
     const int64_t per_row = n_embd / 256;
     dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
                                                                                            (__half*) dst);
@@ -1496,9 +1526,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
             native_gu_q5k_entries_kernel<true><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
         else
             native_gu_q5k_entries_kernel<false><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
-        return true;
-    }
-    if (L.u_type >= 0 && L.u_type != L.gu_type) {
+    } else if (L.u_type >= 0 && L.u_type != L.gu_type) {
         // a mixed layer: the gate rows by their type, the up rows by theirs (two launches, the same products)
         const dim3 gh((unsigned) ((L.n_ff + GU_ROWS - 1) / GU_ROWS), (unsigned) cap_groups);
         if (!has_kernel(L.u_type) || L.gu_type == 42 || L.u_type == 42 ||

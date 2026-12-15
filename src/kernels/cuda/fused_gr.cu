@@ -245,7 +245,7 @@ __global__ void __launch_bounds__(NT) gr_norm_multi_t(GrMulti m) {
 }
 
 
-#if defined(__HIPCC__)
+#if defined(__HIPCC__) && !defined(__MUSACC__) && !defined(STRATA_USE_MUSA)
 constexpr int TILE = 1280;             // eight-token tile fits gfx1100's 64 KiB LDS limit
 #else
 constexpr int TILE = 2560;             // xn floats per token staged at a time: 320 chunks of 8, 10 per lane
@@ -260,7 +260,9 @@ constexpr int TQ = TILE / 8 / 32;      // uint4 weight chunks per lane per tile
 // dimension gives four blocks a row (D is four 2560-wide chunks) and 160 blocks; a second kernel adds the four
 // partials in a fixed order (not an atomic, so the value stays deterministic and the token stream stays
 // comparable).  research/mp22/hc_down_bench.mu measures the pair at 2.28x the single-block version.
-constexpr int kGrChunks = 4;        // D / TILE for this model (10240 / 2560)
+constexpr int kGrChunks = D / TILE; // must cover all D=10240 floats (4 on CUDA/MUSA, 8 on HIP)
+static_assert(D % TILE == 0, "TILE must divide D");
+constexpr int PART_STRIDE = LR + HC; // down (LR) + inject (HC) rows reduced across all kGrChunks
 
 // Same as gr_down_split_qouter_kernel with the two loops swapped: per token k the ten chunks are read back to
 // back, so the token's 10 KB x tile stays hot in L1 across all eight warps' rows (the block reads the same x as
@@ -272,8 +274,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_split_kouter_kernel(GrMulti m
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     const int chunk = blockIdx.y;
-    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC)) &&
-                        !(inject_block && chunk != 0);   // the inject rows are one chunk's worth
+    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
     const int base = chunk * TILE;
     const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
@@ -295,14 +296,13 @@ __global__ void __launch_bounds__(THREADS) gr_down_split_kouter_kernel(GrMulti m
         }
     }
     if (!active) return;
+    const int prow = inject_block ? (LR + row) : row;
 #pragma unroll
     for (int k = 0; k < kFusedGrMaxT; ++k) {
         if (k >= T) continue;
         const float v = warp_sum(acc[k]);
-        if (inject_block) {
-            if (lane == k && chunk == 0) m.a[k].inject_out[row] = v;
-        } else if (lane == k) {
-            m.a[0].partial[((size_t) chunk * kFusedGrMaxT + k) * LR + row] = v;
+        if (lane == k) {
+            m.a[0].partial[((size_t) chunk * kFusedGrMaxT + k) * PART_STRIDE + prow] = v;
         }
     }
 }
@@ -313,8 +313,7 @@ __global__ void __launch_bounds__(THREADS) gr_down_split_qouter_kernel(GrMulti m
     const bool inject_block = blockIdx.x == DOWN_BLOCKS;
     const int row = inject_block ? warp : blockIdx.x * WARPS + warp;
     const int chunk = blockIdx.y;
-    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC)) &&
-                        !(inject_block && chunk != 0);   // the inject rows are one chunk's worth
+    const bool active = !(inject_block && (m.a[0].w_inject == nullptr || warp >= HC));
     const int base = chunk * TILE;
     const uint16_t* wrow = (inject_block ? m.a[0].w_inject : m.a[0].w_down) + (size_t) (active ? row : 0) * D;
     const uint4* w4 = reinterpret_cast<const uint4*>(wrow);
@@ -335,28 +334,32 @@ __global__ void __launch_bounds__(THREADS) gr_down_split_qouter_kernel(GrMulti m
             if (k < T) acc[k] += dot8(wv[q], m.xn + (size_t) k * (size_t) D + base + j * 8);
     }
     if (!active) return;
+    const int prow = inject_block ? (LR + row) : row;
 #pragma unroll
     for (int k = 0; k < kFusedGrMaxT; ++k) {
         if (k >= T) continue;
         const float v = warp_sum(acc[k]);
-        if (inject_block) {
-            if (lane == k && chunk == 0) m.a[k].inject_out[row] = v;
-        } else if (lane == k) {
-            m.a[0].partial[((size_t) chunk * kFusedGrMaxT + k) * LR + row] = v;
+        if (lane == k) {
+            m.a[0].partial[((size_t) chunk * kFusedGrMaxT + k) * PART_STRIDE + prow] = v;
         }
     }
 }
 
 __global__ void gr_down_reduce_kernel(GrMulti m) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
-    if (i >= kFusedGrMaxT * LR) return;
-    const int k = i / LR, row = i - k * LR;
+    if (i >= kFusedGrMaxT * PART_STRIDE) return;
+    const int k = i / PART_STRIDE, row = i - k * PART_STRIDE;
     if (k >= m.T) return;
+    if (row >= LR && m.a[0].w_inject == nullptr) return;
     float s = 0.0f;
 #pragma unroll
-    for (int c = 0; c < kGrChunks; ++c) s += m.a[0].partial[((size_t) c * kFusedGrMaxT + k) * LR + row];
-    const float x = s / (float) HC;
-    m.a[k].lo[row] = x / (1.0f + __expf(-x));
+    for (int c = 0; c < kGrChunks; ++c) s += m.a[0].partial[((size_t) c * kFusedGrMaxT + k) * PART_STRIDE + row];
+    if (row < LR) {
+        const float x = s / (float) HC;
+        m.a[k].lo[row] = x / (1.0f + __expf(-x));
+    } else {
+        m.a[k].inject_out[row - LR] = s;
+    }
 }
 
 __global__ void __launch_bounds__(THREADS) gr_down_multi_kernel(GrMulti m) {
@@ -592,7 +595,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             if (down_old) gr_down_split_qouter_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
             else gr_down_split_kouter_kernel<<<dim3(DOWN_BLOCKS + 1, kGrChunks), THREADS, 0, st>>>(m);
             if (rep == down_reps - 1) stamp_at(1);
-            gr_down_reduce_kernel<<<(kFusedGrMaxT * LR + 127) / 128, 128, 0, st>>>(m);
+            gr_down_reduce_kernel<<<(kFusedGrMaxT * PART_STRIDE + 127) / 128, 128, 0, st>>>(m);
             if (rep == down_reps - 1) stamp_at(2);
         }
         // MAYA_HC_UP_OLD=1: runtime-T kernel (pre-2026-12-15); the compile-time-T twins are bitwise the same.

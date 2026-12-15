@@ -726,8 +726,7 @@ __global__ void __launch_bounds__(S * RGv) gdn_mixer_fused_kernel(
             }
         }
     }
-#pragma unroll
-    for (int r = 0; r < RPGv; ++r) base[r * row_stride] = s[r];
+    // Speculative window: leave `state` untouched; `record_commit` advances it by `n_keep` accepted tokens.
 }
 
 void gdn_mixer_fused(float* state, const float* history, const float* qkv, const float* conv_w, const float* x,

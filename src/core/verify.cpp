@@ -326,7 +326,7 @@ bool Verifier::init(const WeightTable& wt, const ModelGeometry& g, SessionState&
         tail_snap_ = b.take<float>(nQ * TS);
         logits_ = b.take<float>(T * (uint64_t) g.n_expert); w_ = b.take<float>(T * K); ids_ = b.take<int32_t>(T * K);
         shared_ = b.take<float>(T * N); parts_ = b.take<float>(T * K * N); hit_out_ = b.take<float>(T * K * N);
-        gr_partial_ = b.take<float>(4 * 8 * (uint64_t) g.hc_lr);   // the down K split's partials
+        gr_partial_ = b.take<float>(8 * 8 * (uint64_t) (g.hc_lr + g.hc));   // the down K split's partials (down + inject; up to 8 chunks)
         state_save_ = b.take<float>(1u << 20);   // 4 MB: a GDN layer's state slice, for the timing probe
         hit_slot_ = b.take<int32_t>(T * K); hit_dst_ = b.take<int32_t>(T * K); hit_count_ = b.take<int32_t>(4);
         plan_ = b.take<int32_t>(2 * ((uint64_t) plan_i32_ + 16));
@@ -973,11 +973,9 @@ bool Verifier::record_window(int T, cudaStream_t cs, std::string& err) {
             }
         }
         if (strata::kernels::cpu::expert_layout().native) {
-            // shared_expert_multi above quantised this very `xm` (its gate/up input) into xq_ - the same q8_1 of
-            // the same N values the routed experts want - so the window's rows are copied across instead of being
-            // quantised a second time.  One launch a layer off the serial chain.
-            (void) cudaMemcpyAsync(nat_xq_ + (size_t) tb * (N / 32) * 36, xq_,
-                                   (size_t) n * (size_t) (N / 32) * 36, cudaMemcpyDeviceToDevice, cs);
+            // shared_expert_multi overwrites xq_ with quantised swiglu(gate, up) for its down projection, so
+            // routed experts must quantise `xm` directly into nat_xq_.
+            quantize_q8_1_rows(xm, n, N, nat_xq_ + (size_t) tb * (N / 32) * 36, cs);
         }
         else
             quantize_q8_0_scaled(xm, hit_xq_ + (size_t) tb * (N / 32) * 34, hit_xs_ + (size_t) tb * (N / 32), (int64_t) n * N, cs);
@@ -1397,7 +1395,7 @@ bool Verifier::record_commit(std::string& err) {
             }
         }
         if (ok && ss.ple.ready() && ple_stage())
-            strata::kernels::native_ple_hist_restore(ss.ple.hist, ple_hist0_, ple_qn_, commit_ + 1, cs_);
+            strata::kernels::native_ple_hist_restore(ss.ple.hist, ple_hist0_, ple_qn_, commit_, cs_);
     } catch (const std::exception& e) {
         err = std::string("verify commit: ") + e.what();
         ok = false;
