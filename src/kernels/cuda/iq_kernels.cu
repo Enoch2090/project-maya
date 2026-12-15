@@ -1299,6 +1299,79 @@ __device__ void dq_q5_k(const void* vx, int64_t ibs, dst_t* yy, int tid) {
     }
 }
 
+// ---- Vectorized __half dequantizers: one warp (32 lanes) decodes one 256-value superblock.
+// Q5_K: lane -> sub-block gi = lane >> 2 (0..7), 8 contiguous columns c0 = (lane & 3) * 8.  Each lane
+// reads 8 qs bytes and 8 qh bytes as aligned uint2 and writes its 8 halfs as one aligned uint4; the
+// warp's 32 uint4 stores cover the whole 512-byte block contiguously.  Values are dq_q5_k's own.
+__device__ __forceinline__ uint32_t half2_bits(float a, float b) {
+    union { __half2 h; uint32_t u; } v;
+    v.h = __floats2half2_rn(a, b);
+    return v.u;
+}
+__device__ __forceinline__ void dq_q5_k_half_warp(const void* vx, int64_t ibs, __half* yy, int lane) {
+    const block_q5_K* x = (const block_q5_K*) vx + ibs;
+    const float2 dm = __half22float2(x->dm);
+    const uint8_t* qsc = x->scales;
+    const int gi = lane >> 2;
+    const int c0 = (lane & 3) * 8;
+    int sc, m;
+    if (gi < 4) {
+        sc = qsc[gi] & 63;
+        m = qsc[gi + 4] & 63;
+    } else {
+        sc = (qsc[gi + 4] & 0xF) | ((qsc[gi - 4] >> 6) << 4);
+        m = (qsc[gi + 4] >> 4) | ((qsc[gi] >> 6) << 4);
+    }
+    const float d1 = dm.x * (float) sc;
+    const float m1 = dm.y * (float) m;
+    const uint2 qsb = *reinterpret_cast<const uint2*>(x->qs + 32 * (gi >> 1) + c0);
+    const uint2 qhb = *reinterpret_cast<const uint2*>(x->qh + c0);
+    const uint32_t qsw[2] = {qsb.x, qsb.y};
+    const uint32_t qhw[2] = {qhb.x, qhb.y};
+    const int hi = gi & 1;
+    float v[8];
+#pragma unroll
+    for (int wi = 0; wi < 2; ++wi) {
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const int qb = (int) ((qsw[wi] >> (8 * j)) & 0xFFu);
+            const int nib = hi ? (qb >> 4) : (qb & 0xF);
+            const int bit = (int) ((qhw[wi] >> (8 * j + gi)) & 1u);
+            const int q = nib | (bit << 4);
+            v[4 * wi + j] = d1 * (float) q - m1;
+        }
+    }
+    uint4 out;
+    out.x = half2_bits(v[0], v[1]);
+    out.y = half2_bits(v[2], v[3]);
+    out.z = half2_bits(v[4], v[5]);
+    out.w = half2_bits(v[6], v[7]);
+    *reinterpret_cast<uint4*>(yy + gi * 32 + c0) = out;
+}
+// IQ4_NL: lane -> block ib = lane >> 2 (0..7), segment h = lane & 3: 0/1 the low nibbles of
+// qs[0..7] / qs[8..15] (values 0..15), 2/3 the high nibbles (values 16..31).  Each lane writes 8
+// contiguous halfs as one aligned uint4; the 4 lanes of a block cover its 32 values (64 bytes) in order.
+__device__ __forceinline__ void dq_iq4_nl_half_warp(const void* vx, int64_t ibs, __half* yy, int lane) {
+    const block_iq4_nl* x = (const block_iq4_nl*) vx + ibs * (QK_K / QK4_NL);
+    const int ib = lane >> 2;
+    const int h = lane & 3;
+    const bool high = h >= 2;
+    const uint8_t* q4 = x[ib].qs + (h & 1) * 8;
+    const float d = (float) x[ib].d;
+    float v[8];
+#pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const uint8_t qb = q4[j];
+        const int nib = high ? (qb >> 4) : (qb & 0xF);
+        v[j] = d * (float) kvalues_iq4nl[nib];
+    }
+    uint4 out;
+    out.x = half2_bits(v[0], v[1]);
+    out.y = half2_bits(v[2], v[3]);
+    out.z = half2_bits(v[4], v[5]);
+    out.w = half2_bits(v[6], v[7]);
+    *reinterpret_cast<uint4*>(yy + 32 * ib + 8 * h) = out;
+}
 template<typename dst_t>
 __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs, dst_t* y, int tid) {
     switch (ty) {
@@ -1319,29 +1392,76 @@ __device__ __forceinline__ void dq_dispatch(int ty, const void* vx, int64_t ibs,
     }
 }
 
-// flat: superblock i -> y + 256 i
-template<typename dst_t>
-__global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* __restrict__ y) {
-    const int64_t i = blockIdx.x;
-    dq_dispatch<dst_t>(ty, vx, i, y + i * QK_K, threadIdx.x);
+// flat: superblock i -> y + 256 i.  Each warp decodes one superblock; DQ_WARPS warps per CTA.
+constexpr int DQ_WARPS = 4;
+template<typename dst_t, int WARPS>
+__global__ void dequant_flat_kernel(int ty, const void* __restrict__ vx, dst_t* __restrict__ y, int64_t nb) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t i = (int64_t) blockIdx.x * WARPS + warp;
+    if (i < nb) dq_dispatch<dst_t>(ty, vx, i, y + i * QK_K, lane);
+}
+template<int WARPS>
+__global__ void dequant_q5k_flat_half_kernel(const void* __restrict__ vx, __half* __restrict__ y, int64_t nb) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t i = (int64_t) blockIdx.x * WARPS + warp;
+    if (i < nb) dq_q5_k_half_warp(vx, i, y + i * QK_K, lane);
+}
+template<int WARPS>
+__global__ void dequant_iq4nl_flat_half_kernel(const void* __restrict__ vx, __half* __restrict__ y, int64_t nb) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t i = (int64_t) blockIdx.x * WARPS + warp;
+    if (i < nb) dq_iq4_nl_half_warp(vx, i, y + i * QK_K, lane);
 }
 // gate/up: superblock i of a role matrix (n_embd/256 per row) -> interleaved row 2r + parity
-__global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int64_t per_row,
-                                  __half* __restrict__ y) {
-    const int64_t i = blockIdx.x;
+template<int WARPS>
+__global__ void dequant_gu_kernel(int ty, const void* __restrict__ gate, const void* __restrict__ up, int per_row,
+                                  int64_t total, __half* __restrict__ y) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint32_t i = blockIdx.x * (uint32_t) WARPS + (uint32_t) warp;
+    if (i >= (uint32_t) total) return;
     const int parity = blockIdx.y;
-    const int64_t r = i / per_row, c = i % per_row;
-    dq_dispatch<__half>(ty, parity ? up : gate, i, y + ((2 * r + parity) * per_row + c) * QK_K, threadIdx.x);
+    const uint32_t r = i / (uint32_t) per_row;
+    const uint32_t c = i - r * (uint32_t) per_row;
+    const int64_t off = ((2 * (int64_t) r + parity) * (int64_t) per_row + (int64_t) c) * QK_K;
+    dq_dispatch<__half>(ty, parity ? up : gate, (int64_t) i, y + off, lane);
+}
+template<int WARPS>
+__global__ void dequant_q5k_gu_kernel(const void* __restrict__ gate, const void* __restrict__ up, int per_row,
+                                      int64_t total, __half* __restrict__ y) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint32_t i = blockIdx.x * (uint32_t) WARPS + (uint32_t) warp;
+    if (i >= (uint32_t) total) return;
+    const int parity = blockIdx.y;
+    const uint32_t r = i / (uint32_t) per_row;
+    const uint32_t c = i - r * (uint32_t) per_row;
+    const int64_t off = ((2 * (int64_t) r + parity) * (int64_t) per_row + (int64_t) c) * QK_K;
+    dq_q5_k_half_warp(parity ? up : gate, (int64_t) i, y + off, lane);
+}
+template<int WARPS>
+__global__ void dequant_iq4nl_gu_kernel(const void* __restrict__ gate, const void* __restrict__ up, int per_row,
+                                        int64_t total, __half* __restrict__ y) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint32_t i = blockIdx.x * (uint32_t) WARPS + (uint32_t) warp;
+    if (i >= (uint32_t) total) return;
+    const int parity = blockIdx.y;
+    const uint32_t r = i / (uint32_t) per_row;
+    const uint32_t c = i - r * (uint32_t) per_row;
+    const int64_t off = ((2 * (int64_t) r + parity) * (int64_t) per_row + (int64_t) c) * QK_K;
+    dq_iq4_nl_half_warp(parity ? up : gate, (int64_t) i, y + off, lane);
 }
 
 // dequant_gu_kernel for a mixed layer: the gate blocks by tg, the up blocks by tu (the same interleaved rows)
+template<int WARPS>
 __global__ void dequant_gu2_kernel(int tg, int tu, const void* __restrict__ gate, const void* __restrict__ up,
-                                   int64_t per_row, __half* __restrict__ y) {
-    const int64_t i = blockIdx.x;
+                                   int per_row, int64_t total, __half* __restrict__ y) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint32_t i = blockIdx.x * (uint32_t) WARPS + (uint32_t) warp;
+    if (i >= (uint32_t) total) return;
     const int parity = blockIdx.y;
-    const int64_t r = i / per_row, c = i % per_row;
-    dq_dispatch<__half>(parity ? tu : tg, parity ? up : gate, i, y + ((2 * r + parity) * per_row + c) * QK_K,
-                        threadIdx.x);
+    const uint32_t r = i / (uint32_t) per_row;
+    const uint32_t c = i - r * (uint32_t) per_row;
+    const int64_t off = ((2 * (int64_t) r + parity) * (int64_t) per_row + (int64_t) c) * QK_K;
+    dq_dispatch<__half>(parity ? tu : tg, parity ? up : gate, (int64_t) i, y + off, lane);
 }
 
 bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11; }
@@ -1407,7 +1527,15 @@ void iq_mmvq(int t, const void* w, const void* x_q8_1, float* y, int n_in, int n
 void iq_dequant_f16(int t, const void* src, int64_t n, uint16_t* dst, void* stream) {
     // (+ Q5_0: a routed down matrix of unsloth's Qwen3.8 UD-IQ2_XS; iq_supported() stays the i-quant set)
     if (n % 256 != 0 || !(is_iq(t) || t == 6 || t == 13)) { std::fprintf(stderr, "iq_dequant_f16: bad arguments (type %d)\n", t); std::exit(1); }
-    dequant_flat_kernel<__half><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst);
+    const int64_t nb = n / 256;
+    const unsigned grid = (unsigned) ((nb + DQ_WARPS - 1) / DQ_WARPS);
+    const bool dst16 = (((uintptr_t) dst) & 15) == 0;
+    if (t == 13 && dst16 && (((uintptr_t) src) & 7) == 0)
+        dequant_q5k_flat_half_kernel<DQ_WARPS><<<grid, DQ_WARPS * 32, 0, (cudaStream_t) stream>>>(src, (__half*) dst, nb);
+    else if (t == 20 && dst16 && (((uintptr_t) src) & 1) == 0)
+        dequant_iq4nl_flat_half_kernel<DQ_WARPS><<<grid, DQ_WARPS * 32, 0, (cudaStream_t) stream>>>(src, (__half*) dst, nb);
+    else
+        dequant_flat_kernel<__half, DQ_WARPS><<<grid, DQ_WARPS * 32, 0, (cudaStream_t) stream>>>(t, src, (__half*) dst, nb);
     check("iq_dequant_f16");
 }
 
@@ -1432,15 +1560,28 @@ void iq_embed_rows(int t, const void* table, size_t row_bytes, const int32_t* to
 
 void iq_dequant_f32(int t, const void* src, int64_t n, float* dst, void* stream) {
     if (n % 256 != 0 || !is_iq(t)) { std::fprintf(stderr, "iq_dequant_f32: bad arguments\n"); std::exit(1); }
-    dequant_flat_kernel<float><<<(unsigned) (n / 256), 32, 0, (cudaStream_t) stream>>>(t, src, dst);
+    const int64_t nb = n / 256;
+    const unsigned grid = (unsigned) ((nb + DQ_WARPS - 1) / DQ_WARPS);
+    dequant_flat_kernel<float, DQ_WARPS><<<grid, DQ_WARPS * 32, 0, (cudaStream_t) stream>>>(t, src, dst, nb);
     check("iq_dequant_f32");
 }
 
 void iq_dequant_gu_f16(int t, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst, void* stream) {
     if (n_embd % 256 != 0 || !(is_iq(t) || t == 6 || t == 13)) { std::fprintf(stderr, "iq_dequant_gu_f16: unsupported type %d\n", t); std::exit(1); }
     const int64_t per_row = n_embd / 256;
-    dequant_gu_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(t, gate, up, per_row,
-                                                                                           (__half*) dst);
+    const int64_t total = n_ff * per_row;
+    const dim3 grid((unsigned) ((total + DQ_WARPS - 1) / DQ_WARPS), 2);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool dst16 = (((uintptr_t) dst) & 15) == 0;
+    if (t == 13 && dst16 && (((uintptr_t) gate) & 7) == 0 && (((uintptr_t) up) & 7) == 0)
+        dequant_q5k_gu_kernel<DQ_WARPS><<<grid, DQ_WARPS * 32, 0, s>>>(
+            gate, up, (int) per_row, total, (__half*) dst);
+    else if (t == 20 && dst16 && (((uintptr_t) gate) & 1) == 0 && (((uintptr_t) up) & 1) == 0)
+        dequant_iq4nl_gu_kernel<DQ_WARPS><<<grid, DQ_WARPS * 32, 0, s>>>(
+            gate, up, (int) per_row, total, (__half*) dst);
+    else
+        dequant_gu_kernel<DQ_WARPS><<<grid, DQ_WARPS * 32, 0, s>>>(
+            t, gate, up, (int) per_row, total, (__half*) dst);
     check("iq_dequant_gu_f16");
 }
 
@@ -1477,8 +1618,10 @@ void iq_dequant_gu_f16_mixed(int gate_type, int up_type, const void* gate, const
         return;
     }
     const int64_t per_row = n_embd / 256;
-    dequant_gu2_kernel<<<dim3((unsigned) (n_ff * per_row), 2), 32, 0, (cudaStream_t) stream>>>(
-        gate_type, up_type, gate, up, per_row, (__half*) dst);
+    const int64_t total = n_ff * per_row;
+    const dim3 grid((unsigned) ((total + DQ_WARPS - 1) / DQ_WARPS), 2);
+    dequant_gu2_kernel<DQ_WARPS><<<grid, DQ_WARPS * 32, 0, (cudaStream_t) stream>>>(
+        gate_type, up_type, gate, up, (int) per_row, total, (__half*) dst);
     check("iq_dequant_gu_f16_mixed");
 }
 
