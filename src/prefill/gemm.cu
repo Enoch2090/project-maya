@@ -420,6 +420,20 @@ void Gemm::f16(const uint16_t* X, const uint16_t* W, float* Y, int64_t T, int64_
        "cublasGemmEx f16");
 }
 
+void Gemm::f16_strided_batched(const uint16_t* X, int64_t stride_x, const uint16_t* W, int64_t stride_w, float* Y,
+                               int64_t stride_y, int64_t T, int64_t N, int64_t K, int batch_count, float beta) {
+    if (T <= 0 || N <= 0 || batch_count <= 0) return;
+    const float alpha = 1.0f;
+    cublasSetMathMode((cublasHandle_t) handle_, CUBLAS_TENSOR_OP_MATH);
+    ck(cublasGemmStridedBatchedEx((cublasHandle_t) handle_, CUBLAS_OP_T, CUBLAS_OP_N, (int) N, (int) T, (int) K,
+                                  &alpha, W, CUDA_R_16F, (int) K, (long long) stride_w,
+                                  X, CUDA_R_16F, (int) K, (long long) stride_x,
+                                  &beta, Y, CUDA_R_32F, (int) N, (long long) stride_y,
+                                  batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+       "cublasGemmStridedBatchedEx f16");
+    cublasSetMathMode((cublasHandle_t) handle_, CUBLAS_DEFAULT_MATH);
+}
+
 void Gemm::f32(const float* X, const float* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldx,
                int64_t ldw, int64_t ldy) {
     if (T <= 0 || N <= 0) return;

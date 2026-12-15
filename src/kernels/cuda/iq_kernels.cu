@@ -1676,6 +1676,42 @@ __global__ void dequant_gu2_kernel(int tg, int tu, const void* __restrict__ gate
     dq_dispatch<__half>(parity ? tu : tg, parity ? up : gate, (int64_t) i, y + off, lane);
 }
 
+struct IqPtrBatch {
+    const void* ptr[kIqDequantBatchMax] = {};
+};
+
+// FAST_MODE: 0 = generic dq_dispatch, 1 = Q5_K half_warp, 2 = IQ4_NL half_warp
+template<int WARPS, int FAST_MODE>
+__global__ void dequant_flat_batch_kernel(int ty, IqPtrBatch srcs, int64_t nb, __half* __restrict__ y_base,
+                                          size_t dst_stride) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int64_t i = (int64_t) blockIdx.x * WARPS + warp;
+    if (i >= nb) return;
+    const void* vx = srcs.ptr[blockIdx.y];
+    __half* dst = y_base + (size_t) blockIdx.y * dst_stride + i * QK_K;
+    if constexpr (FAST_MODE == 1) dq_q5_k_half_warp(vx, i, dst, lane);
+    else if constexpr (FAST_MODE == 2) dq_iq4_nl_half_warp(vx, i, dst, lane);
+    else dq_dispatch<__half>(ty, vx, i, dst, lane);
+}
+
+template<int WARPS, int FAST_MODE>
+__global__ void dequant_gu_batch_kernel(int tg, int tu, IqPtrBatch gates, IqPtrBatch ups, int per_row, int64_t total,
+                                        __half* __restrict__ y_base, size_t dst_stride) {
+    const int warp = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const uint32_t i = blockIdx.x * (uint32_t) WARPS + (uint32_t) warp;
+    if (i >= (uint32_t) total) return;
+    const int parity = blockIdx.y;
+    const int b = blockIdx.z;
+    const uint32_t r = i / (uint32_t) per_row;
+    const uint32_t c = i - r * (uint32_t) per_row;
+    const int64_t off = ((2 * (int64_t) r + parity) * (int64_t) per_row + (int64_t) c) * QK_K;
+    const void* vx = parity ? ups.ptr[b] : gates.ptr[b];
+    __half* dst = y_base + (size_t) b * dst_stride + off;
+    if constexpr (FAST_MODE == 1) dq_q5_k_half_warp(vx, (int64_t) i, dst, lane);
+    else if constexpr (FAST_MODE == 2) dq_iq4_nl_half_warp(vx, (int64_t) i, dst, lane);
+    else dq_dispatch<__half>(parity ? tu : tg, vx, (int64_t) i, dst, lane);
+}
+
 bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11; }
 
 }  // namespace
@@ -1835,6 +1871,65 @@ void iq_dequant_gu_f16_mixed(int gate_type, int up_type, const void* gate, const
     dequant_gu2_kernel<DQ_WARPS><<<grid, DQ_WARPS * 32, 0, (cudaStream_t) stream>>>(
         gate_type, up_type, gate, up, (int) per_row, total, (__half*) dst);
     check("iq_dequant_gu_f16_mixed");
+}
+
+static bool all_aligned(const void* const* ptrs, int count, uintptr_t mask) {
+    for (int i = 0; i < count; ++i)
+        if ((((uintptr_t) ptrs[i]) & mask) != 0) return false;
+    return true;
+}
+
+void iq_dequant_batch_f16(int t, const void* const* srcs, int count, int64_t n, uint16_t* dst_base,
+                          size_t dst_stride_elems, void* stream) {
+    if (count <= 0) return;
+    if (count > kIqDequantBatchMax || n % 256 != 0 || !(is_iq(t) || t == 6 || t == 13)) {
+        std::fprintf(stderr, "iq_dequant_batch_f16: bad arguments (type %d, count %d)\n", t, count);
+        std::exit(1);
+    }
+    IqPtrBatch batch;
+    for (int i = 0; i < count; ++i) batch.ptr[i] = srcs[i];
+    const int64_t nb = n / 256;
+    const dim3 grid((unsigned) ((nb + DQ_WARPS - 1) / DQ_WARPS), (unsigned) count);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool dst16 = (((uintptr_t) dst_base) & 15) == 0 && (dst_stride_elems & 7) == 0;
+    if (t == 13 && dst16 && all_aligned(srcs, count, 7))
+        dequant_flat_batch_kernel<DQ_WARPS, 1><<<grid, DQ_WARPS * 32, 0, s>>>(
+            t, batch, nb, (__half*) dst_base, dst_stride_elems);
+    else if (t == 20 && dst16 && all_aligned(srcs, count, 1))
+        dequant_flat_batch_kernel<DQ_WARPS, 2><<<grid, DQ_WARPS * 32, 0, s>>>(
+            t, batch, nb, (__half*) dst_base, dst_stride_elems);
+    else
+        dequant_flat_batch_kernel<DQ_WARPS, 0><<<grid, DQ_WARPS * 32, 0, s>>>(
+            t, batch, nb, (__half*) dst_base, dst_stride_elems);
+    check("iq_dequant_batch_f16");
+}
+
+void iq_dequant_gu_batch_f16(int gate_type, int up_type, const void* const* gates, const void* const* ups, int count,
+                             int64_t n_ff, int64_t n_embd, uint16_t* dst_base, size_t dst_stride_elems, void* stream) {
+    if (count <= 0) return;
+    if (up_type < 0) up_type = gate_type;
+    if (count > kIqDequantBatchMax || n_embd % 256 != 0 || !(is_iq(gate_type) || gate_type == 6 || gate_type == 13) ||
+        !(is_iq(up_type) || up_type == 6 || up_type == 13)) {
+        std::fprintf(stderr, "iq_dequant_gu_batch_f16: unsupported types %d/%d count %d\n", gate_type, up_type, count);
+        std::exit(1);
+    }
+    IqPtrBatch gb, ub;
+    for (int i = 0; i < count; ++i) { gb.ptr[i] = gates[i]; ub.ptr[i] = ups[i]; }
+    const int64_t per_row = n_embd / 256;
+    const int64_t total = n_ff * per_row;
+    const dim3 grid((unsigned) ((total + DQ_WARPS - 1) / DQ_WARPS), 2, (unsigned) count);
+    const cudaStream_t s = (cudaStream_t) stream;
+    const bool dst16 = (((uintptr_t) dst_base) & 15) == 0 && (dst_stride_elems & 7) == 0;
+    if (gate_type == up_type && gate_type == 13 && dst16 && all_aligned(gates, count, 7) && all_aligned(ups, count, 7))
+        dequant_gu_batch_kernel<DQ_WARPS, 1><<<grid, DQ_WARPS * 32, 0, s>>>(
+            gate_type, up_type, gb, ub, (int) per_row, total, (__half*) dst_base, dst_stride_elems);
+    else if (gate_type == up_type && gate_type == 20 && dst16 && all_aligned(gates, count, 1) && all_aligned(ups, count, 1))
+        dequant_gu_batch_kernel<DQ_WARPS, 2><<<grid, DQ_WARPS * 32, 0, s>>>(
+            gate_type, up_type, gb, ub, (int) per_row, total, (__half*) dst_base, dst_stride_elems);
+    else
+        dequant_gu_batch_kernel<DQ_WARPS, 0><<<grid, DQ_WARPS * 32, 0, s>>>(
+            gate_type, up_type, gb, ub, (int) per_row, total, (__half*) dst_base, dst_stride_elems);
+    check("iq_dequant_gu_batch_f16");
 }
 
 size_t native_expert_scratch_bytes(int64_t cap, int64_t n_ff) {

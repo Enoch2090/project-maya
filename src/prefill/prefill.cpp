@@ -89,6 +89,19 @@ inline int ring_slots(size_t T) {
     return (int64_t) T >= STREAM_ALL_MIN ? big : STAGE;
 }
 constexpr int DQ = 2;              // dequantized-expert ring (FP16 gate/up + down)
+constexpr int MOE_BATCH = kMoeBatchMax;
+constexpr int64_t MOE_PAD_CAP = 8192;
+inline bool moe_batch_on() {
+#if defined(STRATA_USE_MUSA)
+    static const bool on = [] {
+        const char* v = std::getenv("MAYA_PREFILL_MOE_BATCH");
+        return v == nullptr || std::atoi(v) != 0;
+    }();
+    return on;
+#else
+    return false;
+#endif
+}
 
 // F-1: MAYA_GR_UNFUSED=1 keeps the FP32 copy of the normalized rows (gr_norm + gr_mix), the A/B arm
 inline bool gr_unfused() {
@@ -324,6 +337,10 @@ struct Prefill::Impl {
     size_t grp_n = 0, grp_tk = 0;        // int32s allocated; T_max * K (the offset of slot, and of src past it)
     uint16_t* dq_gu[DQ] = {};
     uint16_t* dq_d[DQ] = {};
+    uint16_t* dq_buf = nullptr;
+    uint16_t* Xpad = nullptr;
+    float* Dmpad = nullptr;
+    int64_t pad_cap = 0;
     // MAYA_DEQ_OVERLAP: the experts' dequantization on its own stream, double-buffered (DQ slots), so it runs while
     // the muBLAS products of earlier experts execute.  The FP16 path reads the blob once, writes 9.8 MB of F16 and
     // has the GEMMs read that back: the dequant pass is serial otherwise.  MAYA_DEQ_OVERLAP=0: the old, same-stream
@@ -550,7 +567,12 @@ uint64_t moe_set_bytes(size_t T, int64_t n_expert) {
     if (mp.fallback) a.take<uint16_t>(T * K * N, ok);
     a.take<float>(T * K * 1280, ok);
     if (mp.fallback) a.take<uint16_t>(T * K * 640, ok);
-    a.take<float>(T * K * N, ok); a.take<float>(T * 640, ok);
+    a.take<float>(T * K * N, ok);
+    if (mp.fallback && moe_batch_on()) {
+        const size_t pcap = std::min<size_t>(T * K, (size_t) MOE_PAD_CAP);
+        a.take<uint16_t>(pcap * N, ok);
+        a.take<float>(pcap * N, ok);
+    } a.take<float>(T * 640, ok);
     a.take<float>(T * 640, ok); a.take<uint16_t>(T * 640, ok); a.take<float>(T * N, ok); a.take<float>(T, ok);
     if (mp.any && !wmma) {
         a.take<uint8_t>(mmq::q8_bytes((int64_t) (T * K), N), ok);
@@ -727,6 +749,16 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.GU = c.take<float>(T * K * 1280, ok);
         m.Hh = mp.fallback ? c.take<uint16_t>(T * K * 640, ok) : nullptr;
         m.Dm = c.take<float>(T * K * N, ok);
+        if (mp.fallback && moe_batch_on()) {
+            const size_t pcap = std::min<size_t>(T * K, (size_t) MOE_PAD_CAP);
+            m.pad_cap = (int64_t) pcap;
+            m.Xpad = c.take<uint16_t>(pcap * N, ok);
+            m.Dmpad = c.take<float>(pcap * N, ok);
+        } else {
+            m.pad_cap = 0;
+            m.Xpad = nullptr;
+            m.Dmpad = nullptr;
+        }
         m.sgate = c.take<float>(T * 640, ok); m.sup = c.take<float>(T * 640, ok); m.sh_h = c.take<uint16_t>(T * 640, ok);
         m.shared = c.take<float>(T * N, ok); m.sg = c.take<float>(T, ok);
         if (mp.any) {
@@ -739,7 +771,16 @@ bool Prefill::carve(size_t T, void* alloc) {
         }
         if (base == nullptr) ok = false;
     }
-    for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(1280 * 2560, ok); m.dq_d[i] = o.take<uint16_t>(2560 * 640, ok); }
+    if (mmq_plan().fallback && moe_batch_on()) {
+        m.dq_buf = o.take<uint16_t>((size_t) MOE_BATCH * 1280 * 2560, ok);
+        for (int i = 0; i < DQ; ++i) {
+            m.dq_gu[i] = m.dq_buf + (size_t) i * 1280 * 2560;
+            m.dq_d[i]  = m.dq_buf + (size_t) DQ * 1280 * 2560 + (size_t) i * 2560 * 640;
+        }
+    } else {
+        m.dq_buf = nullptr;
+        for (int i = 0; i < DQ; ++i) { m.dq_gu[i] = o.take<uint16_t>(1280 * 2560, ok); m.dq_d[i] = o.take<uint16_t>(2560 * 640, ok); }
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         m.ids_identity = o.take<int32_t>(T * K + MMQ_IDS_PAD, ok);
@@ -992,7 +1033,11 @@ uint64_t Prefill::bytes_needed(const core::ModelGeometry& g, const core::Session
     const int64_t max_blocks = ss.qsa_states[0].max_cells / s.idx_block + 2;
     o.take<uint8_t>((size_t) std::max({gdn_set_bytes(T), qsa_set_bytes(T, cap, max_blocks, 256, 32, s),
                                        moe_set_bytes(T, g.n_expert)}), ok);
-    for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
+    if (mmq_plan().fallback && moe_batch_on()) {
+        o.take<uint16_t>((size_t) MOE_BATCH * 1280 * 2560, ok);
+    } else {
+        for (int i = 0; i < DQ; ++i) { o.take<uint16_t>(1280 * 2560, ok); o.take<uint16_t>(2560 * 640, ok); }
+    }
     if (mmq_plan().any) {
         const MmqPlan& mp = mmq_plan();
         o.take<int32_t>(T * K + MMQ_IDS_PAD, ok);
@@ -2135,7 +2180,153 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
                         return true;
                     };
-                    if (!stream_all) {
+                    const bool use_moe_batch = !use_mmq && !deq_ov && lay.native && moe_batch_on() && m.dq_buf != nullptr && m.pad_cap > 0;
+                    if (use_moe_batch) {
+                        const auto& f = lay.fmt[(size_t) l];
+                        struct MoeItem { int32_t e; const uint8_t* blob; int slot; };
+                        auto run_items = [&](std::vector<MoeItem>& items) -> bool {
+                            if (items.empty()) return true;
+                            std::sort(items.begin(), items.end(), [&](const MoeItem& a, const MoeItem& b) {
+                                return m.cnt[(size_t) a.e] < m.cnt[(size_t) b.e];
+                            });
+                            size_t idx = 0;
+                            while (idx < items.size()) {
+                                int cnt_b = 1;
+                                int mx_ne = m.cnt[(size_t) items[idx].e];
+                                if (mx_ne <= m.pad_cap) {
+                                    while (cnt_b < MOE_BATCH && idx + (size_t) cnt_b < items.size()) {
+                                        const int next_mx = std::max(mx_ne, m.cnt[(size_t) items[idx + (size_t) cnt_b].e]);
+                                        if ((int64_t) (cnt_b + 1) * next_mx > m.pad_cap) break;
+                                        mx_ne = next_mx;
+                                        ++cnt_b;
+                                    }
+                                }
+                                if (cnt_b == 1) {
+                                    const MoeItem& it = items[idx];
+                                    const int64_t o0 = m.off[(size_t) it.e], ne = m.cnt[(size_t) it.e];
+                                    pt.mark(kPfDequant, cs);
+                                    if (f.mixed())
+                                        strata::kernels::iq_dequant_gu_f16_mixed(f.gu_type, f.u_type, it.blob, it.blob + f.up_off,
+                                                                                 f.n_ff, f.n_embd, m.dq_gu[0], m.cs);
+                                    else
+                                        strata::kernels::iq_dequant_gu_f16(f.gu_type, it.blob, it.blob + f.up_off, f.n_ff, f.n_embd,
+                                                                           m.dq_gu[0], m.cs);
+                                    strata::kernels::iq_dequant_f16(f.d_type, it.blob + f.down_off, g.n_embd * g.n_ff, m.dq_d[0], m.cs);
+                                    if (it.slot >= 0) cudaEventRecord(m.used[it.slot], m.cs);
+                                    pt.mark(kPfGemmGU, cs);
+                                    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[0], m.GU + o0 * 1280, ne, 1280, N);
+                                    swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
+                                    pt.mark(kPfGemmD, cs);
+                                    m.gemm.f16(m.Hh + o0 * 640, m.dq_d[0], m.Dm + o0 * N, ne, N, 640);
+                                } else {
+                                    const void* gates[MOE_BATCH];
+                                    const void* ups[MOE_BATCH];
+                                    const void* downs[MOE_BATCH];
+                                    MoeBatchSpan span;
+                                    for (int b = 0; b < cnt_b; ++b) {
+                                        const MoeItem& it = items[idx + (size_t) b];
+                                        gates[b] = it.blob;
+                                        ups[b]   = it.blob + f.up_off;
+                                        downs[b] = it.blob + f.down_off;
+                                        span.off[b] = m.off[(size_t) it.e];
+                                        span.cnt[b] = m.cnt[(size_t) it.e];
+                                    }
+                                    pt.mark(kPfDequant, cs);
+                                    strata::kernels::iq_dequant_gu_batch_f16(f.gu_type, f.u_type, gates, ups, cnt_b,
+                                                                             f.n_ff, f.n_embd, m.dq_buf, (size_t) 1280 * N, m.cs);
+                                    pt.mark(kPfGemmGU, cs);
+                                    moe_pad_f16(m.Xs, m.Xpad, span, cnt_b, mx_ne, N, m.cs);
+                                    m.gemm.f16_strided_batched(m.Xpad, (int64_t) mx_ne * N, m.dq_buf, (int64_t) 1280 * N,
+                                                               m.GU, (int64_t) mx_ne * 1280, mx_ne, 1280, N, cnt_b);
+                                    moe_swiglu_il_batched(m.GU, m.Hh, span, cnt_b, mx_ne, m.cs);
+                                    pt.mark(kPfDequant, cs);
+                                    strata::kernels::iq_dequant_batch_f16(f.d_type, downs, cnt_b, g.n_embd * g.n_ff,
+                                                                          m.dq_buf, (size_t) N * 640, m.cs);
+                                    for (int b = 0; b < cnt_b; ++b) {
+                                        const int sl = items[idx + (size_t) b].slot;
+                                        if (sl >= 0) cudaEventRecord(m.used[sl], m.cs);
+                                    }
+                                    pt.mark(kPfGemmD, cs);
+                                    m.gemm.f16_strided_batched(m.Hh, (int64_t) mx_ne * 640, m.dq_buf, (int64_t) N * 640,
+                                                               m.Dmpad, (int64_t) mx_ne * N, mx_ne, N, 640, cnt_b);
+                                    moe_unpad_f32(m.Dmpad, m.Dm, span, cnt_b, mx_ne, N, m.cs);
+                                }
+                                idx += (size_t) cnt_b;
+                            }
+                            return true;
+                        };
+                        if (!stream_all) {
+                            std::vector<MoeItem> res_items;
+                            std::vector<size_t> stream_js;
+                            for (size_t j = 0; j < order.size(); ++j) {
+                                const int32_t e = order[j];
+                                const bool resident = m.host_res && m.cache && m.host_res[(size_t) l * m.g->n_expert + e] >= 0;
+                                if (resident) {
+                                    ++stats_.experts_resident;
+                                    res_items.push_back({e, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1});
+                                } else {
+                                    stream_js.push_back(j);
+                                }
+                            }
+                            if (!run_items(res_items)) return false;
+                            for (size_t s0 = 0; s0 < stream_js.size(); s0 += (size_t) STAGE) {
+                                const size_t s1 = std::min(stream_js.size(), s0 + (size_t) STAGE);
+                                for (size_t si = s0; si < s1; ++si)
+                                    if (!stage_one(stream_js[si])) return false;
+                                std::vector<MoeItem> chunk_items;
+                                chunk_items.reserve(s1 - s0);
+                                for (size_t si = s0; si < s1; ++si) {
+                                    const size_t j = stream_js[si];
+                                    const int sl = stage_of[j];
+                                    pt.mark(kPfWaitCopy, cs);
+                                    cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
+                                    chunk_items.push_back({order[j], m.stage_dev[sl], sl});
+                                }
+                                if (!run_items(chunk_items)) return false;
+                            }
+                        } else {
+                            size_t k = seq_start[(size_t) l];
+                            const size_t kend = seq_start[(size_t) l + 1];
+                            std::vector<MoeItem> res_items;
+                            {
+                                size_t ks = k;
+                                for (size_t j = 0; j < order.size(); ++j) {
+                                    const int32_t e = order[j];
+                                    while (ks < kend && seq[ks].e < e) ++ks;
+                                    if (ks < kend && seq[ks].e == e) {
+                                        ++ks;
+                                    } else {
+                                        ++stats_.experts_resident;
+                                        res_items.push_back({e, m.cache->device_slot(m.host_res[(size_t) l * m.g->n_expert + e]), -1});
+                                    }
+                                }
+                            }
+                            if (!run_items(res_items)) return false;
+                            const size_t chunk_slots = (size_t) std::max(1, m.ring / 2);
+                            while (k < kend) {
+                                const size_t k1 = std::min(kend, k + chunk_slots);
+                                std::vector<MoeItem> chunk_items;
+                                chunk_items.reserve(k1 - k);
+                                for (size_t kk = k; kk < k1; ++kk) {
+                                    const int sl = (int) (kk % (size_t) m.ring);
+                                    pt.mark(kPfWaitCopy, cs);
+                                    wait_issued(kk);
+                                    pt.mark(kPfWaitCopyGpu, cs);
+                                    cudaStreamWaitEvent(m.cs, m.copied[sl], 0);
+                                    const int32_t e = seq[kk].e;
+                                    if (m.cnt[(size_t) e] > 0) {
+                                        chunk_items.push_back({e, m.stage_dev[sl], sl});
+                                    } else {
+                                        cudaEventRecord(m.used[sl], m.cs);
+                                    }
+                                }
+                                if (!run_items(chunk_items)) return false;
+                                k = k1;
+                                consumed = k;
+                                give_back(consumed);
+                            }
+                        }
+                    } else if (!stream_all) {
                         size_t staged = 0;
                         const size_t lookahead = STAGE - 1;
                         for (size_t j = 0; j < order.size(); ++j) {

@@ -475,6 +475,40 @@ __global__ void swiglu_il_kernel(const float* __restrict__ gu, uint16_t* __restr
     const float g = gu[r * 1280 + 2 * k], u = gu[r * 1280 + 2 * k + 1];
     h16[i] = hf(g / (1.0f + __expf(-g)) * u);
 }
+__global__ void moe_pad_f16_kernel(const uint4* __restrict__ X, uint4* __restrict__ Xpad, MoeBatchSpan span,
+                                   int max_ne, int K_vec) {
+    const int b = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ne = span.cnt[b];
+    if (idx >= ne * K_vec) return;
+    const int r = idx / K_vec;
+    const int c = idx - r * K_vec;
+    const int o0 = span.off[b];
+    Xpad[((size_t) b * max_ne + r) * K_vec + c] = X[(size_t) (o0 + r) * K_vec + c];
+}
+__global__ void moe_swiglu_il_batched_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, MoeBatchSpan span,
+                                             int max_ne) {
+    const int b = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ne = span.cnt[b];
+    if (idx >= ne * 640) return;
+    const int r = idx / 640;
+    const int k = idx - r * 640;
+    const size_t row = (size_t) b * max_ne + r;
+    const float g = gu[row * 1280 + 2 * k], u = gu[row * 1280 + 2 * k + 1];
+    h16[row * 640 + k] = hf(g / (1.0f + __expf(-g)) * u);
+}
+__global__ void moe_unpad_f32_kernel(const float4* __restrict__ Dpad, float4* __restrict__ D, MoeBatchSpan span,
+                                     int max_ne, int N_vec) {
+    const int b = blockIdx.y;
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    const int ne = span.cnt[b];
+    if (idx >= ne * N_vec) return;
+    const int r = idx / N_vec;
+    const int c = idx - r * N_vec;
+    const int o0 = span.off[b];
+    D[(size_t) (o0 + r) * N_vec + c] = Dpad[((size_t) b * max_ne + r) * N_vec + c];
+}
 __global__ void swiglu_split_kernel(const float* __restrict__ gu, uint16_t* __restrict__ h16, int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n * 640) return;
@@ -779,6 +813,28 @@ void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream)
     if (n <= 0) return;
     swiglu_il_kernel<<<blocks_for(n * 640), 256, 0, (cudaStream_t) stream>>>(gu, h16, n);
     check("swiglu_interleaved");
+}
+void moe_pad_f16(const uint16_t* X, uint16_t* Xpad, const MoeBatchSpan& span, int B, int max_ne, int K, void* stream) {
+    if (B <= 0 || max_ne <= 0) return;
+    const int kv = K / 8;
+    const unsigned gx = (unsigned) ((max_ne * kv + 255) / 256);
+    moe_pad_f16_kernel<<<dim3(gx, (unsigned) B), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const uint4*>(X), reinterpret_cast<uint4*>(Xpad), span, max_ne, kv);
+    check("moe_pad_f16");
+}
+void moe_swiglu_il_batched(const float* gu, uint16_t* h16, const MoeBatchSpan& span, int B, int max_ne, void* stream) {
+    if (B <= 0 || max_ne <= 0) return;
+    const unsigned gx = (unsigned) ((max_ne * 640 + 255) / 256);
+    moe_swiglu_il_batched_kernel<<<dim3(gx, (unsigned) B), 256, 0, (cudaStream_t) stream>>>(gu, h16, span, max_ne);
+    check("moe_swiglu_il_batched");
+}
+void moe_unpad_f32(const float* Dpad, float* D, const MoeBatchSpan& span, int B, int max_ne, int N_dim, void* stream) {
+    if (B <= 0 || max_ne <= 0) return;
+    const int nv = N_dim / 4;
+    const unsigned gx = (unsigned) ((max_ne * nv + 255) / 256);
+    moe_unpad_f32_kernel<<<dim3(gx, (unsigned) B), 256, 0, (cudaStream_t) stream>>>(
+        reinterpret_cast<const float4*>(Dpad), reinterpret_cast<float4*>(D), span, max_ne, nv);
+    check("moe_unpad_f32");
 }
 void swiglu_split(const float* gu, uint16_t* h16, int64_t n, void* stream) {
     if (n <= 0) return;

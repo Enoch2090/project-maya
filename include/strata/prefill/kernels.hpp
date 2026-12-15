@@ -53,6 +53,15 @@ void route(const float* logits, int32_t* ids, float* weights, int64_t T, int64_t
 void blob_dequant(const uint8_t* blob, uint16_t* gu16, uint16_t* down16, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, 2r]) * gu[n, 2r + 1])   (the interleaved expert gate/up)
 void swiglu_interleaved(const float* gu, uint16_t* h16, int64_t n, void* stream);
+/// Batched MoE pad/swiglu/unpad helpers for StridedBatchedEx (up to 32 experts per launch).
+constexpr int kMoeBatchMax = 32;
+struct MoeBatchSpan {
+    int32_t off[kMoeBatchMax] = {};
+    int32_t cnt[kMoeBatchMax] = {};
+};
+void moe_pad_f16(const uint16_t* X, uint16_t* Xpad, const MoeBatchSpan& span, int B, int max_ne, int K, void* stream);
+void moe_swiglu_il_batched(const float* gu, uint16_t* h16, const MoeBatchSpan& span, int B, int max_ne, void* stream);
+void moe_unpad_f32(const float* Dpad, float* D, const MoeBatchSpan& span, int B, int max_ne, int N_dim, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)
 void swiglu_pair(const float* g, const float* u, uint16_t* h16, int64_t n, void* stream);
 /// h16[n, r] = fp16(silu(gu[n, r]) * gu[n, 640 + r])   (the grouped WMMA products' gate|up rows -> FP16 H)

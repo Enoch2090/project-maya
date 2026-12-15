@@ -1132,6 +1132,174 @@ bool launch_tile(const float* q, const QsaAttnPools& pools, const int32_t* ids, 
     }
     return true;
 }
+
+// Fast GQA-shared per-(q, kvh) sparse WMMA attention (2 MUSA waves = 256 threads, BK = 16, 3 blocks/SM).
+// Zero sparse-union overhead: K and V are loaded once per KV head for all 12 Q heads in the group.
+constexpr int GQA_BK = 16;
+
+__global__ void __launch_bounds__(256, 3)
+prompt_attn_gqa_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_pool,
+                       const uint16_t* __restrict__ v_pool, const int32_t* __restrict__ page_table,
+                       const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                       int n_head, int n_kv_heads, int page_size, int cap, float scale_log2,
+                       float* __restrict__ out) {
+    using namespace mtmusa::wmma;
+    const int qi = blockIdx.x, kvh = blockIdx.y, tid = threadIdx.x;
+    const int wave = tid >> 7, tw = tid & 127, lane = tid & 31;
+    const int n_ids = __ldg(steps + (size_t)qi * kStepCount + kStepWidth);
+    if (n_ids <= 0) {
+        for (int i = tid; i < 12 * 256; i += 256)
+            out[((size_t)qi * n_head + kvh * 12) * 256 + i] = 0.0f;
+        return;
+    }
+
+    __shared__ __half qh[16][256];
+    __shared__ __half kv[GQA_BK][256];
+    __shared__ float part[2][16][GQA_BK];
+    __shared__ __half ph[16][GQA_BK];
+    __shared__ float s_mrow[16], s_lsum[16], s_alpha[16], s_qmax[16];
+    __shared__ long long s_row[GQA_BK];
+
+    const float* qb = q + ((size_t)qi * n_head + kvh * 12) * 256;
+    for (int h = (tid >> 5); h < 12; h += 8) {
+        float mx = 0.0f;
+        for (int d = lane; d < 256; d += 32) mx = fmaxf(mx, fabsf(qb[h * 256 + d]));
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        if (lane == 0) s_qmax[h] = (mx > 0.0f) ? mx : 1.0f;
+    }
+    if (tid < 16) { s_mrow[tid] = -INFINITY; s_lsum[tid] = 0.0f; }
+    __syncthreads();
+
+    for (int i = tid; i < 16 * 256; i += 256) {
+        const int h = i >> 8, d = i & 255;
+        qh[h][d] = (h < 12) ? __float2half_rn(qb[h * 256 + d] / s_qmax[h]) : __float2half(0.0f);
+    }
+    __syncthreads();
+
+    const int d0 = wave * 128;
+    fragment<accumulator, 16, 16, 16, float> acc[8];
+#pragma unroll
+    for (int d = 0; d < 8; ++d) fill_fragment(acc[d], 0.0f);
+
+    const int32_t* q_ids = ids + (size_t)qi * cap;
+
+    for (int c0 = 0; c0 < n_ids; c0 += GQA_BK) {
+        const int nb = (n_ids - c0) < GQA_BK ? (n_ids - c0) : GQA_BK;
+        if (tid < GQA_BK) {
+            long long r = -1;
+            if (tid < nb) {
+                const int cell = __ldg(q_ids + c0 + tid);
+                if (cell >= 0) {
+                    const int page = __ldg(page_table + cell / page_size);
+                    r = ((long long)page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+            }
+            s_row[tid] = r;
+        }
+        __syncthreads();
+
+        for (int idx = tid; idx < GQA_BK * 32; idx += 256) {
+            const int b = idx >> 5, c = idx & 31;
+            const long long row = (b < nb) ? s_row[b] : -1;
+            *reinterpret_cast<uint4*>(&kv[b][c * 8]) =
+                (row >= 0) ? __ldg(reinterpret_cast<const uint4*>(k_pool + row * 256) + c) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        {
+            fragment<accumulator, 16, 16, 16, float> qk;
+            fill_fragment(qk, 0.0f);
+            for (int k = 0; k < 8; ++k) {
+                fragment<matrix_a, 16, 16, 16, __half, row_major> fa;
+                fragment<matrix_b, 16, 16, 16, __half, col_major> fb;
+                load_matrix_sync(fa, &qh[0][d0 + k * 16], 256);
+                load_matrix_sync(fb, &kv[0][d0 + k * 16], 256);
+                mma_sync(qk, fa, fb, qk);
+            }
+            store_matrix_sync(&part[wave][0][0], qk, GQA_BK, mem_row_major);
+        }
+        __syncthreads();
+
+        if (tid < 192) {
+            const int r = tid >> 4, c = tid & 15;
+            const bool valid = (c < nb && s_row[c] >= 0);
+            const float sum_w = valid ? (part[0][r][c] + part[1][r][c]) : 0.0f;
+            const float x = valid ? (sum_w * s_qmax[r] * scale_log2) : -INFINITY;
+            float mx = x;
+            for (int o = 1; o < 16; o <<= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+            const float m_old = s_mrow[r];
+            const float m_new = fmaxf(m_old, mx);
+            const float alpha = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+            const float p = (x != -INFINITY && m_new != -INFINITY) ? exp2f(x - m_new) : 0.0f;
+            float lsum_t = p;
+            for (int o = 1; o < 16; o <<= 1) lsum_t += __shfl_xor_sync(0xffffffffu, lsum_t, o);
+            ph[r][c] = __float2half_rn(p);
+            if (c == 0) {
+                s_lsum[r] = fmaf(s_lsum[r], alpha, lsum_t);
+                s_mrow[r] = m_new;
+                s_alpha[r] = alpha;
+            }
+        } else {
+            const int idx = tid - 192;
+            const int r = 12 + (idx >> 4), c = idx & 15;
+            ph[r][c] = __float2half(0.0f);
+            if (c == 0) s_alpha[r] = 0.0f;
+        }
+        for (int idx = tid; idx < GQA_BK * 32; idx += 256) {
+            const int b = idx >> 5, c = idx & 31;
+            const long long row = (b < nb) ? s_row[b] : -1;
+            *reinterpret_cast<uint4*>(&kv[b][c * 8]) =
+                (row >= 0) ? __ldg(reinterpret_cast<const uint4*>(v_pool + row * 256) + c) : make_uint4(0, 0, 0, 0);
+        }
+        __syncthreads();
+
+        float a[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) a[j] = s_alpha[(lane >> 3) + 4 * j];
+#pragma unroll
+        for (int d = 0; d < 8; ++d)
+#pragma unroll
+            for (int j = 0; j < 4; ++j) { acc[d].x[2 * j] *= a[j]; acc[d].x[2 * j + 1] *= a[j]; }
+
+        fragment<matrix_a, 16, 16, 16, __half, row_major> fph;
+        load_matrix_sync(fph, &ph[0][0], GQA_BK);
+        for (int d = 0; d < 8; ++d) {
+            fragment<matrix_b, 16, 16, 16, __half, row_major> bv;
+            load_matrix_sync(bv, &kv[0][d0 + d * 16], 256);
+            mma_sync(acc[d], fph, bv, acc[d]);
+        }
+        __syncthreads();
+    }
+
+    float* scr = &part[wave][0][0];
+    for (int d = 0; d < 8; ++d) {
+        store_matrix_sync(scr, acc[d], 16, mem_row_major);
+        __syncthreads();
+        for (int idx = tw; idx < 12 * 16; idx += 128) {
+            const int r = idx >> 4, c = idx & 15;
+            const float l = s_lsum[r];
+            out[((size_t)qi * n_head + kvh * 12 + r) * 256 + d0 + d * 16 + c] = (l > 0.0f) ? (scr[r * 16 + c] / l) : 0.0f;
+        }
+        __syncthreads();
+    }
+}
+
+bool launch_gqa(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
+                const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
+    if (s.head_dim != 256 || s.n_head != 12 * s.n_head_kv || s.n_head_kv <= 0) return false;
+    if (pools.k_pool == nullptr || pools.v_pool == nullptr || pools.k_q != nullptr || pools.k_q4 != nullptr) return false;
+    if (pools.page_table == nullptr || ids == nullptr || steps == nullptr || cap <= 0) return false;
+    const float scale_log2 = 1.4426950408889634f / sqrtf(256.0f);
+    prompt_attn_gqa_kernel<<<dim3((unsigned)n_q, (unsigned)s.n_head_kv), 256, 0, st>>>(
+        q, (const uint16_t*)pools.k_pool, (const uint16_t*)pools.v_pool, pools.page_table, ids, steps,
+        (int)s.n_head, (int)s.n_head_kv, (int)s.page_size, (int)cap, scale_log2, attn);
+    const cudaError_t e = cudaGetLastError();
+    if (e != cudaSuccess) {
+        std::fprintf(stderr, "qsa_prompt_attn_gqa: %s\n", cudaGetErrorString(e));
+        std::exit(1);
+    }
+    return true;
+}
 #endif  // defined(STRATA_USE_MUSA)
 
 }  // namespace
@@ -1140,14 +1308,15 @@ bool qsa_prompt_attn_batch(const float* q, const QsaAttnPools& pools, const int3
                            int64_t cap, const QsaShapes& s, float* attn, int64_t n_q, void* stream) {
     if (n_q <= 0) return true;
 #if defined(STRATA_USE_MUSA)
-    // MUSA: the PTX tensor-core kernels above are compiled out (MUSA has no mma.sync/cp.async and the compat
-    // header maps it onto __HIPCC__), so the prompt path was falling back to the FP32 decode kernel.  This is the
-    // MUSA tile kernel (mtmusa::wmma m16n16k16, one K/V read per Q_TILE queries).  MAYA_PROMPT_ATTN_TILE=0
-    // disables it (the A/B: the caller then runs qsa_decode_attn_batch, as before).
     {
+        static const bool gqa_on = [] {
+            const char* v = std::getenv("MAYA_PROMPT_ATTN_GQA");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (gqa_on && launch_gqa(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream)) return true;
         static const bool tile_on = [] {
             const char* v = std::getenv("MAYA_PROMPT_ATTN_TILE");
-            return v == nullptr || std::atoi(v) != 0;
+            return v != nullptr && std::atoi(v) != 0;
         }();
         if (tile_on && launch_tile(q, pools, ids, steps, cap, s, attn, n_q, (cudaStream_t) stream)) return true;
         return false;

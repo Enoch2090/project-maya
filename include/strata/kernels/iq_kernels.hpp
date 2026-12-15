@@ -35,6 +35,13 @@ void iq_embed_rows(int ggml_type, const void* table, size_t row_bytes, const int
 void iq_dequant_gu_f16(int ggml_type, const void* gate, const void* up, int64_t n_ff, int64_t n_embd, uint16_t* dst,
                        void* stream);
 
+/// Batched FP16 dequantization for up to `kIqDequantBatchMax` experts in one launch (used by prefill MoE).
+constexpr int kIqDequantBatchMax = 32;
+void iq_dequant_batch_f16(int ggml_type, const void* const* srcs, int count, int64_t n, uint16_t* dst_base,
+                          size_t dst_stride_elems, void* stream);
+void iq_dequant_gu_batch_f16(int gate_type, int up_type, const void* const* gates, const void* const* ups, int count,
+                             int64_t n_ff, int64_t n_embd, uint16_t* dst_base, size_t dst_stride_elems, void* stream);
+
 /// The grouped WMMA launches' by-value weight table (the Volta prompt experts, MAYA_PF_WMMA): expert e's gate/up
 /// matrix at gu[e], its down matrix at dn[e].  The prompt path's group size (16) is the table's capacity.
 constexpr int kGroupedWeightTableMax = 16;
