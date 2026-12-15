@@ -863,105 +863,125 @@ __global__ void __launch_bounds__(256) native_down_entries_kernel(
 
 
 // Single-entry fast path for Q5_K gate/up (T=1, cap_entries <= 16): stages the group's single Q8_1
-// activation row in shared memory once per block (16 rows/block) and drops the multi-entry acc[8] array.
-template<int NW>
+// activation row (biased u8, 16-byte sums, block scales) in shared memory, loads 16-byte qs/qh chunks via __ldg
+// with 8 lanes/block (LPR=16, 2 rows/warp), and avoids warp shuffles on qh.
+template<int NW, int LPR>
 __launch_bounds__(NW * 32, 2)
 __global__ void native_gu_q5k_e1_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_tok,
     const block_q8_1* __restrict__ xq, NativeExpertLayout L, float* __restrict__ gate, float* __restrict__ up) {
+    static_assert(32 % LPR == 0 && LPR >= 8);
+    constexpr int RPW = 32 / LPR;
     const int g = blockIdx.y;
     if (g >= *n_groups) return;
     const int e0 = grp_start[g], e1 = grp_start[g + 1];
     if (e1 <= e0) return;
 
-    const int nb = (int) (L.n_embd / QK_K), xb = (int) (L.n_embd / 32);
+    const int nb8 = (int) (L.n_embd >> 5), nblk = (int) (L.n_embd >> 8);
     extern __shared__ char shraw[];
-    float* s_d8 = reinterpret_cast<float*>(shraw);
-    unsigned* s_ub = reinterpret_cast<unsigned*>(s_d8 + xb);
-    int* s_sb = reinterpret_cast<int*>(s_ub + xb * 8);
+    uint4* s_ub4 = reinterpret_cast<uint4*>(shraw);
+    int* s_su16 = reinterpret_cast<int*>(s_ub4 + nb8 * 2);
+    float* s_d8 = reinterpret_cast<float*>(s_su16 + nb8 * 2);
 
     const int tid = (int) threadIdx.x, warp = tid >> 5, lane = tid & 31;
-    const int row = (int) blockIdx.x * NW + warp;
-    const bool row_ok = row < 2 * L.n_ff;
-    const bool is_up = row >= L.n_ff;
+    const int r_in_w = lane / LPR, l_in_r = lane & (LPR - 1);
+    const int row = ((int) blockIdx.x * NW + warp) * RPW + r_in_w;
+    const bool row_ok = row < 2 * (int) L.n_ff;
+    const bool is_up = row >= (int) L.n_ff;
     const int r = is_up ? row - (int) L.n_ff : row;
     const block_q5_K* wr = row_ok
         ? (const block_q5_K*) ((const uint8_t*) grp_ptr[g] + (is_up ? L.up_off : 0) + (size_t) r * L.gu_row)
         : nullptr;
+    const bool aligned16 = (((uintptr_t) wr & 15) == 0);
+    const int c = l_in_r & 7, chunk = c >> 1, half_idx = c & 1;
+    const int b_step = LPR >> 3, b_init = l_in_r >> 3;
+    const int sh0 = 2 * chunk, sh1 = 2 * chunk + 1;
 
     for (int e = e0; e < e1; ++e) {
-        const block_q8_1* x = xq + (size_t) ent_tok[e] * xb;
-        for (int i = tid; i < xb; i += NW * 32) s_d8[i] = __low2float(x[i].ds);
-        for (int i = tid; i < xb * 8; i += NW * 32) {
-            const int blk = i >> 3, j = i & 7;
-            s_ub[i] = (unsigned) ((const int*) x[blk].qs)[j] ^ 0x80808080u;
+        const block_q8_1* x = xq + (size_t) ent_tok[e] * nb8;
+        for (int i = tid; i < nb8 * 2; i += NW * 32) {
+            const int blk = i >> 1, h = i & 1;
+            const int* q8 = (const int*) x[blk].qs + h * 4;
+            const unsigned u0 = (unsigned) q8[0] ^ 0x80808080u;
+            const unsigned u1 = (unsigned) q8[1] ^ 0x80808080u;
+            const unsigned u2 = (unsigned) q8[2] ^ 0x80808080u;
+            const unsigned u3 = (unsigned) q8[3] ^ 0x80808080u;
+            s_ub4[i] = make_uint4(u0, u1, u2, u3);
+            unsigned s = iq_udot(u0, kIqOnes, 0u);
+            s = iq_udot(u1, kIqOnes, s);
+            s = iq_udot(u2, kIqOnes, s);
+            s = iq_udot(u3, kIqOnes, s);
+            s_su16[i] = (int) s - 2048;
         }
+        for (int i = tid; i < nb8; i += NW * 32) s_d8[i] = __low2float(x[i].ds);
         __syncthreads();
-        for (int i = tid; i < xb * 4; i += NW * 32) {
-            const int blk = i >> 2, j = i & 3;
-            const int sb0 = (int) iq_udot(s_ub[blk * 8 + j], kIqOnes, 0u) - 512;
-            const int sb1 = (int) iq_udot(s_ub[blk * 8 + j + 4], kIqOnes, 0u) - 512;
-            s_sb[i] = sb0 + sb1;
-        }
-        __syncthreads();
+
+        float acc = 0.0f;
         if (row_ok) {
-            float acc = 0.0f;
-            for (int k = lane; k < nb * 16; k += 32) {
-                const int kbx = k >> 4, k16 = k & 15;
-                const int bq8_offset = QR5_K * (k16 / 4);
-                const int o = k16 & 3;
-                const block_q5_K* b = wr + kbx;
-                const int* ql = (const int*) (b->qs + 16 * bq8_offset + 4 * o);
-                const int vl0 = ql[0], vl1 = ql[4];
-                const int base16 = lane & 16;
-                const int own = (lane & 8) ? 0 : ((const int*) b->qh)[lane & 7];
-                const unsigned mask = __activemask();
-                const int vh0 = __shfl_sync(mask, own, base16 + o, 32) >> bq8_offset;
-                const int vh1 = __shfl_sync(mask, own, base16 + o + 4, 32) >> bq8_offset;
-                const uint16_t* scales = (const uint16_t*) b->scales;
-                const int j = bq8_offset / 2, jm = j & 1;
-                const uint32_t s0 = scales[jm + 0], s2v = scales[jm + 2], s4 = scales[jm + 4];
-                const uint32_t hi = (uint32_t) -(int32_t) (j >= 2);
+            for (int b = b_init; b < nblk; b += b_step) {
+                const block_q5_K* blk = wr + b;
+                uint4 ql4, qh4;
+                if (aligned16) {
+                    ql4 = __ldg(reinterpret_cast<const uint4*>(blk->qs + 32 * chunk + 16 * half_idx));
+                    qh4 = __ldg(reinterpret_cast<const uint4*>(blk->qh + 16 * half_idx));
+                } else {
+                    const uint32_t* pl = reinterpret_cast<const uint32_t*>(blk->qs + 32 * chunk + 16 * half_idx);
+                    const uint32_t* ph = reinterpret_cast<const uint32_t*>(blk->qh + 16 * half_idx);
+                    ql4 = make_uint4(__ldg(pl), __ldg(pl + 1), __ldg(pl + 2), __ldg(pl + 3));
+                    qh4 = make_uint4(__ldg(ph), __ldg(ph + 1), __ldg(ph + 2), __ldg(ph + 3));
+                }
+                const int x0 = (b * 8 + 2 * chunk) * 2 + half_idx;
+                const int x1 = (b * 8 + 2 * chunk + 1) * 2 + half_idx;
+                const uint4 ub0 = s_ub4[x0], ub1 = s_ub4[x1];
+                const unsigned ql[4] = {ql4.x, ql4.y, ql4.z, ql4.w};
+                const unsigned qh[4] = {qh4.x, qh4.y, qh4.z, qh4.w};
+                const unsigned u0[4] = {ub0.x, ub0.y, ub0.z, ub0.w};
+                const unsigned u1[4] = {ub1.x, ub1.y, ub1.z, ub1.w};
+                unsigned dot0 = 0, sv0 = 0, dot1 = 0, sv1 = 0;
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const unsigned v0 = (ql[j] & 0x0f0f0f0fu) | (((qh[j] >> sh0) << 4) & 0x10101010u);
+                    const unsigned v1 = ((ql[j] >> 4) & 0x0f0f0f0fu) | (((qh[j] >> sh1) << 4) & 0x10101010u);
+                    dot0 = iq_udot(v0, u0[j], dot0);
+                    sv0 = iq_udot(v0, kIqOnes, sv0);
+                    dot1 = iq_udot(v1, u1[j], dot1);
+                    sv1 = iq_udot(v1, kIqOnes, sv1);
+                }
+                const int dp0 = (int) dot0 - ((int) sv0 << 7);
+                const int dp1 = (int) dot1 - ((int) sv1 << 7);
+                const uint16_t* scales = (const uint16_t*) blk->scales;
+                const int jm = chunk & 1;
+                const uint32_t s0 = __ldg(scales + jm + 0);
+                const uint32_t s2v = __ldg(scales + jm + 2);
+                const uint32_t s4 = __ldg(scales + jm + 4);
+                const uint32_t hi = (uint32_t) -(int32_t) (chunk >= 2);
                 uint16_t aux[2];
                 aux[0] = (uint16_t) (((s0 & 0x3f3f) & ~hi) | ((((s4 >> 0) & 0x0f0f) | ((s0 & 0xc0c0) >> 2)) & hi));
                 aux[1] = (uint16_t) (((s2v & 0x3f3f) & ~hi) | ((((s4 >> 4) & 0x0f0f) | ((s2v & 0xc0c0) >> 2)) & hi));
                 const uint8_t* sc = (const uint8_t*) aux;
                 const uint8_t* mm = sc + 2;
-                const float2 dm5f = __half22float2(b->dm);
-                float sumf_d = 0.0f, sumf_m = 0.0f;
-                const int xbase = kbx * (QK_K / 32) + bq8_offset;
-#pragma unroll
-                for (int q = 0; q < QR5_K; ++q) {
-                    const int v0 = ((vl0 >> (4 * q)) & 0x0F0F0F0F) | (((vh0 >> q) << 4) & 0x10101010);
-                    const int v1 = ((vl1 >> (4 * q)) & 0x0F0F0F0F) | (((vh1 >> q) << 4) & 0x10101010);
-                    const int sv0 = (int) iq_udot((unsigned) v0, kIqOnes, 0u);
-                    const int sv1 = (int) iq_udot((unsigned) v1, kIqOnes, 0u);
-                    const int xb_idx = xbase + q;
-                    const unsigned ub0 = s_ub[xb_idx * 8 + o];
-                    const unsigned ub1 = s_ub[xb_idx * 8 + o + 4];
-                    const int dot1 = (int) iq_udot((unsigned) v0, ub0, 0u)
-                                   + (int) iq_udot((unsigned) v1, ub1, 0u)
-                                   - 128 * (sv0 + sv1);
-                    const int dot2 = s_sb[xb_idx * 4 + o];
-                    const float d8 = s_d8[xb_idx];
-                    sumf_d += d8 * (dot1 * sc[q]);
-                    sumf_m += d8 * (dot2 * mm[q]);
-                }
+                const uint32_t dm32 = __ldg(reinterpret_cast<const uint32_t*>(&blk->dm));
+                const float2 dm5f = __half22float2(*reinterpret_cast<const __half2*>(&dm32));
+                const float d8_0 = s_d8[b * 8 + 2 * chunk];
+                const float d8_1 = s_d8[b * 8 + 2 * chunk + 1];
+                const float sumf_d = d8_0 * (float) (dp0 * (int) sc[0]) + d8_1 * (float) (dp1 * (int) sc[1]);
+                const float sumf_m = d8_0 * (float) (s_su16[x0] * (int) mm[0]) + d8_1 * (float) (s_su16[x1] * (int) mm[1]);
                 acc += dm5f.x * sumf_d - dm5f.y * sumf_m;
             }
-#pragma unroll
-            for (int off = 16; off > 0; off >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-            if (lane == 0) (is_up ? up : gate)[(size_t) e * L.n_ff + r] = acc;
         }
+#pragma unroll
+        for (int off = 1; off < LPR; off <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off, 32);
+        if (l_in_r == 0 && row_ok) (is_up ? up : gate)[(size_t) e * L.n_ff + r] = acc;
         if (e + 1 < e1) __syncthreads();
     }
 }
 
-// Single-entry fast path for IQ4_NL down (T=1, cap_entries <= 16): stages the entry's q8_1 row and
-// 256-entry 2-nibble IQ4 codebook in shared memory, with 8 lanes/row (4 rows/warp, 32 rows/block).
+// Single-entry fast path for IQ4_NL down (T=1, cap_entries <= 16): stages the entry's q8_1 row,
+// precomputed half-block activation sums, and 256-entry 2-nibble IQ4 codebook (zero __byte_perm) in shared memory,
+// using __ldg(uint16_t*) loads and 8 lanes/row.
 template<int NW, int LPR>
-__launch_bounds__(NW * 32, 2)
+__launch_bounds__(NW * 32, 1)
 __global__ void native_down_iq4nl_e1_kernel(
     const unsigned long long* __restrict__ grp_ptr, const int32_t* __restrict__ grp_start,
     const int32_t* __restrict__ n_groups, const int32_t* __restrict__ ent_dst,
@@ -977,18 +997,18 @@ __global__ void native_down_iq4nl_e1_kernel(
     extern __shared__ char shraw[];
     float* s_dh = reinterpret_cast<float*>(shraw);
     unsigned* s_ub = reinterpret_cast<unsigned*>(s_dh + nb);
-    int* s_su = reinterpret_cast<int*>(s_ub + nb * 8);
-    uint16_t* s_tab = reinterpret_cast<uint16_t*>(s_su + nb * 8);
+    int* s_su2 = reinterpret_cast<int*>(s_ub + nb * 8);
+    uint32_t* s_tab32 = reinterpret_cast<uint32_t*>(s_su2 + nb * 2);
 
     const int tid = (int) threadIdx.x;
     for (int i = tid; i < 256; i += NW * 32) {
-        const uint8_t lo = (uint8_t) (kvalues_iq4nl[i & 15] + 128);
-        const uint8_t hi = (uint8_t) (kvalues_iq4nl[i >> 4] + 128);
-        s_tab[i] = (uint16_t) lo | ((uint16_t) hi << 8);
+        const uint32_t lo = (uint8_t) (kvalues_iq4nl[i & 15] + 128);
+        const uint32_t hi = (uint8_t) (kvalues_iq4nl[i >> 4] + 128);
+        s_tab32[i] = lo | (hi << 16);
     }
 
     const int warp = tid >> 5, lane = tid & 31;
-    const int r_in_w = lane / LPR, l_in_r = lane % LPR;
+    const int r_in_w = lane / LPR, l_in_r = lane & (LPR - 1);
     const int r = ((int) blockIdx.x * NW + warp) * RPW + r_in_w;
     const bool row_ok = r < (int) L.n_embd;
     const block_iq4_nl* wr = row_ok
@@ -999,36 +1019,47 @@ __global__ void native_down_iq4nl_e1_kernel(
         const block_q8_1* hrow = hq + (size_t) e * nb;
         for (int i = tid; i < nb * 8; i += NW * 32) {
             const int kbx = i >> 3, j = i & 7;
-            const unsigned ub = (unsigned) ((const int*) hrow[kbx].qs)[j] ^ 0x80808080u;
-            s_ub[i] = ub;
-            s_su[i] = (int) iq_udot(ub, kIqOnes, 0u) - 512;
+            s_ub[i] = (unsigned) ((const int*) hrow[kbx].qs)[j] ^ 0x80808080u;
         }
         for (int i = tid; i < nb; i += NW * 32) s_dh[i] = __low2float(hrow[i].ds);
         __syncthreads();
+        for (int k = tid; k < nb * 2; k += NW * 32) {
+            const int kbx = k >> 1, iqs = 2 * (k & 1);
+            unsigned su = iq_udot(s_ub[kbx * 8 + iqs + 0], kIqOnes, 0u);
+            su = iq_udot(s_ub[kbx * 8 + iqs + 1], kIqOnes, su);
+            su = iq_udot(s_ub[kbx * 8 + iqs + 4], kIqOnes, su);
+            su = iq_udot(s_ub[kbx * 8 + iqs + 5], kIqOnes, su);
+            s_su2[k] = -128 * ((int) su - 2048);
+        }
+        __syncthreads();
+
+        float acc = 0.0f;
         if (row_ok) {
-            float acc = 0.0f;
             for (int k = l_in_r; k < nb * 2; k += LPR) {
                 const int kbx = k >> 1, iqs = 2 * (k & 1);
-                const block_iq4_nl* b = wr + kbx;
-                int sumi = 0;
+                const uint16_t* p16 = reinterpret_cast<const uint16_t*>(wr + kbx);
+                const uint16_t dh = __ldg(p16);
+                unsigned dot = 0, sv = 0;
 #pragma unroll
                 for (int l = 0; l < 2; ++l) {
-                    const int q4 = get_int_b2(b->qs, iqs + l);
-                    const uint32_t t01 = (uint32_t) s_tab[q4 & 0xff] | ((uint32_t) s_tab[(q4 >> 8) & 0xff] << 16);
-                    const uint32_t t23 = (uint32_t) s_tab[(q4 >> 16) & 0xff] | ((uint32_t) s_tab[(q4 >> 24) & 0xff] << 16);
-                    const unsigned vbx = __byte_perm(t01, t23, 0x6420);
-                    const unsigned vby = __byte_perm(t01, t23, 0x7531);
-                    const int svx = (int) iq_udot(vbx, kIqOnes, 0u) - 512;
-                    const int svy = (int) iq_udot(vby, kIqOnes, 0u) - 512;
-                    sumi += (int) iq_udot(vbx, s_ub[kbx * 8 + iqs + l], 0u) - 128 * (svx + s_su[kbx * 8 + iqs + l])
-                          + (int) iq_udot(vby, s_ub[kbx * 8 + iqs + l + 4], 0u) - 128 * (svy + s_su[kbx * 8 + iqs + l + 4]) - 131072;
+                    const uint16_t w0 = __ldg(p16 + 1 + 2 * (iqs + l));
+                    const uint16_t w1 = __ldg(p16 + 2 + 2 * (iqs + l));
+                    const uint32_t p01 = s_tab32[w0 & 0xff] | (s_tab32[w0 >> 8] << 8);
+                    const uint32_t p23 = s_tab32[w1 & 0xff] | (s_tab32[w1 >> 8] << 8);
+                    const unsigned vbx = (p01 & 0x0000ffffu) | (p23 << 16);
+                    const unsigned vby = (p01 >> 16) | (p23 & 0xffff0000u);
+                    sv = iq_udot(vbx, kIqOnes, sv);
+                    sv = iq_udot(vby, kIqOnes, sv);
+                    dot = iq_udot(vbx, s_ub[kbx * 8 + iqs + l], dot);
+                    dot = iq_udot(vby, s_ub[kbx * 8 + iqs + l + 4], dot);
                 }
-                acc += __half2float(b->d) * s_dh[kbx] * (float) sumi;
+                const int sumi = (int) dot - ((int) sv << 7) + s_su2[k];
+                acc += __half2float(*reinterpret_cast<const __half*>(&dh)) * s_dh[kbx] * (float) sumi;
             }
-#pragma unroll
-            for (int off = 1; off < LPR; off <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off);
-            if (l_in_r == 0) out[(size_t) ent_dst[e] * L.n_embd + r] = acc;
         }
+#pragma unroll
+        for (int off = 1; off < LPR; off <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, off, 32);
+        if (l_in_r == 0 && row_ok) out[(size_t) ent_dst[e] * L.n_embd + r] = acc;
         if (e + 1 < e1) __syncthreads();
     }
 }
@@ -1051,9 +1082,18 @@ bool launch_gu_half(int ty, dim3 grid, cudaStream_t s, const unsigned long long*
 // swiglu + q8_1 in one kernel: `h` is kept (the caller's scratch) and `y` gets the quantised form the down
 // product reads.  The quantisation is quantize_q8_1_kernel's, block for block.
 __global__ void swiglu_quant_kernel(const float* __restrict__ gate, const float* __restrict__ up,
-                                    float* __restrict__ h, block_q8_1* __restrict__ y, float limit, long long n) {
+                                    float* __restrict__ h, block_q8_1* __restrict__ y, float limit, long long n,
+                                    const int32_t* __restrict__ n_groups, const int32_t* __restrict__ grp_start,
+                                    int64_t n_ff) {
+    if (n_groups != nullptr && *n_groups <= 0) return;
     const long long i = (long long) blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
+    if (n_groups != nullptr && grp_start != nullptr) {
+        const int ng = *n_groups;
+        const long long i0 = (long long) grp_start[0] * n_ff;
+        const long long i1 = (long long) grp_start[ng] * n_ff;
+        if (i < i0 || i >= i1) return;
+    }
     float hv;
     if (limit == INFINITY) {
         const float g = gate[i];
@@ -1838,11 +1878,11 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
         // is dispatched there)
 
         if (iq_exp_fast()) {
-            if (cap_entries <= 16 && L.n_embd <= 8192) {
-                constexpr int NW = 16;
-                const dim3 g1((unsigned) ((2 * L.n_ff + NW - 1) / NW), (unsigned) cap_groups);
-                const size_t sh = (size_t) (L.n_embd / 32) * 52;
-                native_gu_q5k_e1_kernel<NW><<<g1, NW * 32, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
+            if (cap_entries <= 16 && L.n_embd <= 8192 && (L.n_embd % QK_K) == 0) {
+                constexpr int NW = 8, LPR = 16, RPW = 32 / LPR;
+                const dim3 g1((unsigned) ((2 * L.n_ff + NW * RPW - 1) / (NW * RPW)), (unsigned) cap_groups);
+                const size_t sh = (size_t) (L.n_embd / 32) * 44;
+                native_gu_q5k_e1_kernel<NW, LPR><<<g1, NW * 32, sh, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             } else {
                 native_gu_q5k_entries_kernel<true><<<ggu, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_tok, X, L, gate, up);
             }
@@ -1882,7 +1922,7 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
     // One launch, not two: the swiglu result is quantised in the same kernel (a warp already holds one 32-value
     // block, which is what the q8_1 reduction needs).  This is the first of the per-layer fusions: the expert
     // path was gu, swiglu, quantise, down, and the middle two are the same data twice.
-    swiglu_quant_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, swiglu_limit, nh);
+    swiglu_quant_kernel<<<(unsigned) ((nh + 255) / 256), 256, 0, s>>>(gate, up, h, hq, swiglu_limit, nh, n_groups, grp_start, L.n_ff);
     const dim3 gd((unsigned) ((L.n_embd + 7) / 8), (unsigned) cap_groups);
     switch (L.d_type) {
         case 6: native_down_kernel<6><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out); break;
@@ -1893,9 +1933,9 @@ bool native_expert_grouped(const NativeExpertLayout& L, const unsigned long long
                      if (dn_share) {
                          if (iq_exp_fast()) {
                              if (cap_entries <= 16 && L.n_ff <= 4096) {
-                                 constexpr int NW = 8, LPR = 8, RPW = 32 / LPR;
+                                 constexpr int NW = 16, LPR = 8, RPW = 32 / LPR;
                                  const dim3 gd1((unsigned) ((L.n_embd + NW * RPW - 1) / (NW * RPW)), (unsigned) cap_groups);
-                                 const size_t sh = (size_t) (L.n_ff / 32) * 68 + 512;
+                                 const size_t sh = (size_t) (L.n_ff / 32) * 44 + 1024;
                                  native_down_iq4nl_e1_kernel<NW, LPR><<<gd1, NW * 32, sh, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
                              } else {
                                  native_down_entries_kernel<true><<<gd, 256, 0, s>>>(grp_ptr, grp_start, n_groups, ent_dst, hq, L, out);
