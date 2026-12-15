@@ -26,7 +26,12 @@ stagers) or, for the arena, pair it with `MAYA_ARENA_PIN_GB=0 MAYA_PREFILL_RING=
 `/usr/local/musa/include/mp_ext_61_intrinsics.hpp:32` implements `__dp4a` as a scalar loop for `__MUSA_ARCH__ > 310`
 (measured 3.56 lane-ops/cycle/SM). `__musa_dot8_u32` is a native 4-byte dot at 38.1 (10.7x); `__musa_dot8_s32` is not.
 Every dot product is rewritten as an exact integer identity `sum(a*b) = dot8_u32(a+128,b+128) - 128(sum a + sum b) - 4*128*128`
-so results stay bit-identical:
+so results stay bit-identical. This was not the first time on this card: the same repository's 2026-11-19 rounds
+R54, R57, R58 and R60 (commit `2380d776`) had already found `__dp4a` is emulated here, written the `dp4a_bias`
+identity into `glm_fast.cu` (`q6_idot` for Q6_K, `dw_rdna<22>` for IQ2_S, decode +4.29% and +1.12%), and noted in
+their comments that `__dp4a(int)` builds int4 then calls DOT8 while the unsigned overload calls `__musa_dot8_u32`
+directly. This round extended the same identity to Q5_K, IQ4_NL, shared expert and the output head, and added the
+shape dispatch and HOIST.
 - Q6_K multi-column GEMV (dense projections + output head): new `native_q6k_fast_kernel`, plus rows-per-warp
   dispatch (R2 for n_out >= 6144, R1 for 512..1023, R4 otherwise; `MAYA_MMVQ_FAST`, `MAYA_MMVQ_R2_MIN`).
   dense 8.75 -> 6.27 -> ~5.4 ms/token; head 1.46 -> 1.0 ms/token.
