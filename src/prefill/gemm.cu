@@ -434,6 +434,33 @@ void Gemm::f16_strided_batched(const uint16_t* X, int64_t stride_x, const uint16
     cublasSetMathMode((cublasHandle_t) handle_, CUBLAS_DEFAULT_MATH);
 }
 
+void Gemm::strided_batched_f16_gemm(bool trans_a, bool trans_b, int m, int n, int k, const void* A, int lda,
+                                    int64_t stride_a, const void* B, int ldb, int64_t stride_b, void* C, int ldc,
+                                    int64_t stride_c, bool c_f16, int batch_count) {
+    if (m <= 0 || n <= 0 || k <= 0 || batch_count <= 0) return;
+    cublasSetMathMode((cublasHandle_t) handle_, CUBLAS_TENSOR_OP_MATH);
+    const auto op_a = trans_a ? CUBLAS_OP_T : CUBLAS_OP_N;
+    const auto op_b = trans_b ? CUBLAS_OP_T : CUBLAS_OP_N;
+    if (c_f16) {
+        const __half alpha = __float2half(1.0f), beta = __float2half(0.0f);
+        ck(cublasGemmStridedBatchedEx((cublasHandle_t) handle_, op_a, op_b, m, n, k, &alpha,
+                                      A, CUDA_R_16F, lda, (long long) stride_a,
+                                      B, CUDA_R_16F, ldb, (long long) stride_b,
+                                      &beta, C, CUDA_R_16F, ldc, (long long) stride_c,
+                                      batch_count, CUBLAS_COMPUTE_16F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+           "cublasGemmStridedBatchedEx wy f16");
+    } else {
+        const float alpha = 1.0f, beta = 0.0f;
+        ck(cublasGemmStridedBatchedEx((cublasHandle_t) handle_, op_a, op_b, m, n, k, &alpha,
+                                      A, CUDA_R_16F, lda, (long long) stride_a,
+                                      B, CUDA_R_16F, ldb, (long long) stride_b,
+                                      &beta, C, CUDA_R_32F, ldc, (long long) stride_c,
+                                      batch_count, CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT_TENSOR_OP),
+           "cublasGemmStridedBatchedEx wy f32");
+    }
+    cublasSetMathMode((cublasHandle_t) handle_, CUBLAS_DEFAULT_MATH);
+}
+
 void Gemm::f32(const float* X, const float* W, float* Y, int64_t T, int64_t N, int64_t K, int64_t ldx,
                int64_t ldw, int64_t ldy) {
     if (T <= 0 || N <= 0) return;

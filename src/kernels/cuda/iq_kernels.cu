@@ -1712,6 +1712,170 @@ __global__ void dequant_gu_batch_kernel(int tg, int tu, IqPtrBatch gates, IqPtrB
     else dq_dispatch<__half>(parity ? tu : tg, vx, (int64_t) i, dst, lane);
 }
 
+
+// Coalesced uint4-smem IQ4_NL batch dequant: 32 superblocks (4,608 B = 288 uint4s) loaded coalesced into smem.
+template<int NSB, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) dequant_flat_iq4nl_u4_smem_kernel(
+    IqPtrBatch srcs, int64_t nb, __half* __restrict__ y_base, size_t dst_stride) {
+    constexpr int TH = WARPS * 32;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int b = blockIdx.y;
+    const int64_t i0 = (int64_t) blockIdx.x * NSB;
+    const int valid = (i0 + NSB <= nb) ? NSB : (int) (nb - i0);
+    if (valid <= 0) return;
+
+    __shared__ uint4 smem[NSB * 9];
+    __shared__ float slut[16];
+    if (tid < 16) slut[tid] = (float) kvalues_iq4nl[tid];
+    const uint4* src = reinterpret_cast<const uint4*>(static_cast<const uint8_t*>(srcs.ptr[b]) + i0 * 144);
+    const int n_u4 = valid * 9;
+    for (int idx = tid; idx < n_u4; idx += TH) smem[idx] = __ldg(src + idx);
+    __syncthreads();
+
+    __half* yb = y_base + (size_t) b * dst_stride;
+    const block_iq4_nl* sbx = reinterpret_cast<const block_iq4_nl*>(smem);
+    const int ib = lane >> 2, h = lane & 3;
+    const bool high = h >= 2;
+    for (int s = warp; s < valid; s += WARPS) {
+        const block_iq4_nl* x = sbx + s * 8;
+        const uint16_t* q16 = reinterpret_cast<const uint16_t*>(x[ib].qs + (h & 1) * 8);
+        const float d = (float) x[ib].d;
+        uint4 out;
+        uint32_t* op = reinterpret_cast<uint32_t*>(&out);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint16_t w = q16[j];
+            const uint8_t b0 = (uint8_t) (w & 0xFFu), b1 = (uint8_t) (w >> 8);
+            op[j] = half2_bits(d * slut[high ? (b0 >> 4) : (b0 & 0xF)],
+                               d * slut[high ? (b1 >> 4) : (b1 & 0xF)]);
+        }
+        *reinterpret_cast<uint4*>(yb + (i0 + s) * QK_K + 32 * ib + 8 * h) = out;
+    }
+}
+
+// Coalesced uint4-smem Q5_K gate/up batch dequant specialized for per_row == 10 (n_embd == 2560).
+template<int ROWS>
+__global__ void __launch_bounds__(256) dequant_gu_q5k_u4_smem_10_kernel(
+    IqPtrBatch gates, IqPtrBatch ups, int n_ff, __half* __restrict__ y_base, size_t dst_stride) {
+    constexpr int SB = ROWS * 10;
+    constexpr int U4_CNT = (SB * 176) / 16;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int parity = blockIdx.y, b = blockIdx.z;
+    const int r0 = blockIdx.x * ROWS;
+    const int r_cnt = (r0 + ROWS <= n_ff) ? ROWS : (n_ff - r0);
+    if (r_cnt <= 0) return;
+
+    __shared__ uint4 smem[U4_CNT];
+    const uint4* src = reinterpret_cast<const uint4*>(
+        static_cast<const block_q5_K*>(parity ? ups.ptr[b] : gates.ptr[b]) + (size_t) r0 * 10);
+    const int n_u4 = (r_cnt * 10 * 176) / 16;
+    for (int idx = tid; idx < n_u4; idx += 256) smem[idx] = __ldg(src + idx);
+    __syncthreads();
+
+    __half* yb = y_base + (size_t) b * dst_stride;
+    const int sb_cnt = r_cnt * 10;
+    const block_q5_K* sbx = reinterpret_cast<const block_q5_K*>(smem);
+    const int gi = lane >> 2, c0 = (lane & 3) * 8, hi = gi & 1;
+
+    for (int s = warp; s < sb_cnt; s += 8) {
+        const block_q5_K* x = sbx + s;
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&x->dm));
+        const uint32_t* sc_u = reinterpret_cast<const uint32_t*>(x->scales);
+        const uint32_t s0 = sc_u[0], s1 = sc_u[1], s2 = sc_u[2];
+        int sc, m;
+        if (gi < 4) { sc = (s0 >> (8 * gi)) & 63; m = (s1 >> (8 * gi)) & 63; }
+        else {
+            const int g4 = gi - 4;
+            sc = ((s2 >> (8 * g4)) & 0xF) | (((s0 >> (8 * g4 + 6)) & 3) << 4);
+            m = ((s2 >> (8 * g4 + 4)) & 0xF) | (((s1 >> (8 * g4 + 6)) & 3) << 4);
+        }
+        const float d1 = dm.x * (float) sc, m1 = dm.y * (float) m;
+        const uint2 qsb = *reinterpret_cast<const uint2*>(x->qs + 32 * (gi >> 1) + c0);
+        const uint2 qhb = *reinterpret_cast<const uint2*>(x->qh + c0);
+        const uint32_t qsw[2] = {qsb.x, qsb.y}, qhw[2] = {qhb.x, qhb.y};
+        uint4 out;
+        uint32_t* op = reinterpret_cast<uint32_t*>(&out);
+#pragma unroll
+        for (int wi = 0; wi < 2; ++wi) {
+            float vf[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int qb = (int) ((qsw[wi] >> (8 * j)) & 0xFFu);
+                const int nib = hi ? (qb >> 4) : (qb & 0xF);
+                const int bit = (int) ((qhw[wi] >> (8 * j + gi)) & 1u);
+                vf[j] = d1 * (float) (nib | (bit << 4)) - m1;
+            }
+            op[2 * wi] = half2_bits(vf[0], vf[1]);
+            op[2 * wi + 1] = half2_bits(vf[2], vf[3]);
+        }
+        const int r_loc = s / 10, c = s - r_loc * 10;
+        const int r = r0 + r_loc;
+        const int64_t off = ((2 * (int64_t) r + parity) * 10 + (int64_t) c) * QK_K;
+        *reinterpret_cast<uint4*>(yb + off + gi * 32 + c0) = out;
+    }
+}
+
+// Generic coalesced uint4-smem Q5_K gate/up batch dequant (any per_row).
+template<int NSB, int WARPS>
+__global__ void __launch_bounds__(WARPS * 32) dequant_gu_q5k_u4_smem_gen_kernel(
+    IqPtrBatch gates, IqPtrBatch ups, int per_row, int64_t total,
+    __half* __restrict__ y_base, size_t dst_stride) {
+    constexpr int TH = WARPS * 32;
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    const int parity = blockIdx.y, b = blockIdx.z;
+    const int64_t i0 = (int64_t) blockIdx.x * NSB;
+    const int valid = (i0 + NSB <= total) ? NSB : (int) (total - i0);
+    if (valid <= 0) return;
+
+    __shared__ uint4 smem[NSB * 11];
+    const uint4* src = reinterpret_cast<const uint4*>(
+        static_cast<const block_q5_K*>(parity ? ups.ptr[b] : gates.ptr[b]) + i0);
+    const int n_u4 = valid * 11;
+    for (int idx = tid; idx < n_u4; idx += TH) smem[idx] = __ldg(src + idx);
+    __syncthreads();
+
+    __half* yb = y_base + (size_t) b * dst_stride;
+    const block_q5_K* sbx = reinterpret_cast<const block_q5_K*>(smem);
+    const int gi = lane >> 2, c0 = (lane & 3) * 8, hi = gi & 1;
+
+    for (int s = warp; s < valid; s += WARPS) {
+        const block_q5_K* x = sbx + s;
+        const float2 dm = __half22float2(*reinterpret_cast<const __half2*>(&x->dm));
+        const uint32_t* sc_u = reinterpret_cast<const uint32_t*>(x->scales);
+        const uint32_t s0 = sc_u[0], s1 = sc_u[1], s2 = sc_u[2];
+        int sc, m;
+        if (gi < 4) { sc = (s0 >> (8 * gi)) & 63; m = (s1 >> (8 * gi)) & 63; }
+        else {
+            const int g4 = gi - 4;
+            sc = ((s2 >> (8 * g4)) & 0xF) | (((s0 >> (8 * g4 + 6)) & 3) << 4);
+            m = ((s2 >> (8 * g4 + 4)) & 0xF) | (((s1 >> (8 * g4 + 6)) & 3) << 4);
+        }
+        const float d1 = dm.x * (float) sc, m1 = dm.y * (float) m;
+        const uint2 qsb = *reinterpret_cast<const uint2*>(x->qs + 32 * (gi >> 1) + c0);
+        const uint2 qhb = *reinterpret_cast<const uint2*>(x->qh + c0);
+        const uint32_t qsw[2] = {qsb.x, qsb.y}, qhw[2] = {qhb.x, qhb.y};
+        uint4 out;
+        uint32_t* op = reinterpret_cast<uint32_t*>(&out);
+#pragma unroll
+        for (int wi = 0; wi < 2; ++wi) {
+            float vf[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int qb = (int) ((qsw[wi] >> (8 * j)) & 0xFFu);
+                const int nib = hi ? (qb >> 4) : (qb & 0xF);
+                const int bit = (int) ((qhw[wi] >> (8 * j + gi)) & 1u);
+                vf[j] = d1 * (float) (nib | (bit << 4)) - m1;
+            }
+            op[2 * wi] = half2_bits(vf[0], vf[1]);
+            op[2 * wi + 1] = half2_bits(vf[2], vf[3]);
+        }
+        const uint32_t i = (uint32_t) (i0 + s);
+        const uint32_t r = i / (uint32_t) per_row, c = i - r * (uint32_t) per_row;
+        const int64_t off = ((2 * (int64_t) r + parity) * (int64_t) per_row + (int64_t) c) * QK_K;
+        *reinterpret_cast<uint4*>(yb + off + gi * 32 + c0) = out;
+    }
+}
+
 bool is_iq(int t) { return t == 16 || t == 17 || t == 18 || t == 19 || t == 20 || t == 21 || t == 22 || t == 23 || t == 29 || t == 42 || t == 11; }
 
 }  // namespace
@@ -1895,6 +2059,9 @@ void iq_dequant_batch_f16(int t, const void* const* srcs, int count, int64_t n, 
     if (t == 13 && dst16 && all_aligned(srcs, count, 7))
         dequant_flat_batch_kernel<DQ_WARPS, 1><<<grid, DQ_WARPS * 32, 0, s>>>(
             t, batch, nb, (__half*) dst_base, dst_stride_elems);
+    else if (t == 20 && dst16 && all_aligned(srcs, count, 15))
+        dequant_flat_iq4nl_u4_smem_kernel<32, 8><<<dim3((unsigned) ((nb + 31) / 32), (unsigned) count), 256, 0, s>>>(
+            batch, nb, (__half*) dst_base, dst_stride_elems);
     else if (t == 20 && dst16 && all_aligned(srcs, count, 1))
         dequant_flat_batch_kernel<DQ_WARPS, 2><<<grid, DQ_WARPS * 32, 0, s>>>(
             t, batch, nb, (__half*) dst_base, dst_stride_elems);
@@ -1920,7 +2087,15 @@ void iq_dequant_gu_batch_f16(int gate_type, int up_type, const void* const* gate
     const dim3 grid((unsigned) ((total + DQ_WARPS - 1) / DQ_WARPS), 2, (unsigned) count);
     const cudaStream_t s = (cudaStream_t) stream;
     const bool dst16 = (((uintptr_t) dst_base) & 15) == 0 && (dst_stride_elems & 7) == 0;
-    if (gate_type == up_type && gate_type == 13 && dst16 && all_aligned(gates, count, 7) && all_aligned(ups, count, 7))
+    if (gate_type == up_type && gate_type == 13 && dst16 && per_row == 10 && all_aligned(gates, count, 15) &&
+        all_aligned(ups, count, 15))
+        dequant_gu_q5k_u4_smem_10_kernel<4><<<dim3((unsigned) ((n_ff + 3) / 4), 2, (unsigned) count), 256, 0, s>>>(
+            gb, ub, (int) n_ff, (__half*) dst_base, dst_stride_elems);
+    else if (gate_type == up_type && gate_type == 13 && dst16 && all_aligned(gates, count, 15) &&
+             all_aligned(ups, count, 15))
+        dequant_gu_q5k_u4_smem_gen_kernel<40, 8><<<dim3((unsigned) ((total + 39) / 40), 2, (unsigned) count), 256, 0, s>>>(
+            gb, ub, (int) per_row, total, (__half*) dst_base, dst_stride_elems);
+    else if (gate_type == up_type && gate_type == 13 && dst16 && all_aligned(gates, count, 7) && all_aligned(ups, count, 7))
         dequant_gu_batch_kernel<DQ_WARPS, 1><<<grid, DQ_WARPS * 32, 0, s>>>(
             gate_type, up_type, gb, ub, (int) per_row, total, (__half*) dst_base, dst_stride_elems);
     else if (gate_type == up_type && gate_type == 20 && dst16 && all_aligned(gates, count, 1) && all_aligned(ups, count, 1))

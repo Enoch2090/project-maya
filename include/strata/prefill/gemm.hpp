@@ -37,6 +37,11 @@ public:
     void f16_strided_batched(const uint16_t* X, int64_t stride_x, const uint16_t* W, int64_t stride_w, float* Y,
                              int64_t stride_y, int64_t T, int64_t N, int64_t K, int batch_count, float beta = 0.0f);
 
+    /// General column-major strided batched FP16 GEMM (C = A * B) for chunked WY GDN recurrence (`c_f16`: FP16 C, else FP32 C).
+    void strided_batched_f16_gemm(bool trans_a, bool trans_b, int m, int n, int k, const void* A, int lda,
+                                  int64_t stride_a, const void* B, int ldb, int64_t stride_b, void* C, int ldc,
+                                  int64_t stride_c, bool c_f16, int batch_count);
+
     /// Y[T, N] (fp32) = X[T, K] . W[N, K]^T with FP32 operands (row strides ldx / ldw; ldx = 0: K).
     /// The QSA indexer's block scores: a dense GEMM reads the pooled keys and the queries once per batch where the
     /// warp kernel re-reads both for every (query, block) pair.  FP32 arithmetic, not the warp kernel's order.

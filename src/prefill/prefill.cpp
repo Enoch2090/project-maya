@@ -301,6 +301,8 @@ struct Prefill::Impl {
     // GDN
     float *qkv = nullptr, *z = nullptr, *ab = nullptr, *gate = nullptr, *beta = nullptr, *hbuf = nullptr, *y = nullptr;
     uint16_t* y_h = nullptr;
+    uint8_t* gdn_wy_ws = nullptr;
+    size_t gdn_wy_ws_bytes = 0;
     // QSA
     float *Kc = nullptr, *Vc = nullptr, *Qf = nullptr, *q = nullptr, *idx_raw = nullptr, *q_idx = nullptr, *attn = nullptr;
     uint16_t* attn_h = nullptr;
@@ -456,6 +458,7 @@ uint64_t gdn_set_bytes(size_t T) {
     Alloc a; a.count_only = true; bool ok = true;
     a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<float>(T * 2 * HV, ok); a.take<float>(T * HV, ok);
     a.take<float>(T * HV, ok); a.take<float>(T * C, ok); a.take<float>(T * ZV, ok); a.take<uint16_t>(T * ZV, ok);
+    a.take<uint8_t>(gdn_wy_ws_bytes(T), ok);
     return a.used;
 }
 uint64_t qsa_set_bytes(size_t T, int64_t cap, int64_t max_blocks, int64_t sel_batch, int64_t attn_batch,
@@ -729,6 +732,8 @@ bool Prefill::carve(size_t T, void* alloc) {
         m.qkv = a.take<float>(T * C, ok); m.z = a.take<float>(T * ZV, ok); m.ab = a.take<float>(T * 2 * HV, ok);
         m.gate = a.take<float>(T * HV, ok); m.beta = a.take<float>(T * HV, ok); m.hbuf = a.take<float>(T * C, ok);
         m.y = a.take<float>(T * ZV, ok); m.y_h = a.take<uint16_t>(T * ZV, ok);
+        m.gdn_wy_ws_bytes = gdn_wy_ws_bytes(T);
+        m.gdn_wy_ws = a.take<uint8_t>(m.gdn_wy_ws_bytes, ok);
         Alloc b;
         b.base = base; b.cap = region; b.owned = &m.owned;
         m.Kc = b.take<float>(T * 512, ok); m.Vc = b.take<float>(T * 512, ok); m.Qf = b.take<float>(T * 12288, ok);
@@ -1668,7 +1673,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     gdn_conv(conv, m.qkv, (const float*) wc->data, m.hbuf, T, EPS, m.cs);
                     pfchk("hbuf (conv out)", m.hbuf, T * g.ssm_conv_channels);
                     pt.mark(kPfGdnRec, cs);
-                    gdn_recurrence(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, m.cs);
+                    gdn_recurrence_wy(state, m.hbuf, m.gate, m.beta, m.z, (const float*) wnm->data, EPS, m.y, m.y_h, T, &m.gemm, m.gdn_wy_ws, m.gdn_wy_ws_bytes, m.cs);
                     pfchk("y (GDN out)", m.y, T * g.ssm_value_dim); pfchk("gdn state", state, (int64_t) g.ssm_state_size * HV * g.ssm_state_size);
                     pt.mark(kPfGdnOut, cs);
                     if (!native_proj(m.gemm, wo, m.y_h, m.bo, T, v.name("ssm_out.weight"), err)) return false;
@@ -1977,10 +1982,20 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                     }
                     // the experts, in id order: resident ones from VRAM, the others through the staging ring
                     std::vector<int32_t> order;
-                    for (int32_t e = 0; e < m.g->n_expert; ++e) if (m.cnt[(size_t) e] > 0) order.push_back(e);
+                    int32_t max_cnt = 0;
+                    for (int32_t e = 0; e < m.g->n_expert; ++e) {
+                        const int32_t c = m.cnt[(size_t) e];
+                        if (c > 0) {
+                            order.push_back(e);
+                            if (c > max_cnt) max_cnt = c;
+                        }
+                    }
                     const strata::kernels::cpu::ExpertLayout& lay = strata::kernels::cpu::expert_layout();
                     const bool use_mmq = mmq_plan().any && mmq_plan().layer[(size_t) l];
                     const bool use_wmma = use_mmq && wmma_buffers();
+                    const bool use_moe_batch = !use_mmq && !deq_ov && lay.native && moe_batch_on() &&
+                                               m.dq_buf != nullptr && m.pad_cap > 0;
+                    const bool fused_gather_pad = use_moe_batch && (int64_t) max_cnt <= m.pad_cap;
                     const int mmq_gt = lay.native ? lay.fmt[(size_t) l].gu_type : 42;
                     const int mmq_dt = lay.native ? lay.fmt[(size_t) l].d_type : 42;
                     const size_t mmq_gub = use_mmq ? mmq::matrix_bytes(mmq_gt, 1280, N) : 0;
@@ -2008,7 +2023,7 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                             cudaMemcpyAsync(m.bounds_dev, m.bounds_host.data(), m.bounds_host.size() * 4,
                                             cudaMemcpyHostToDevice, m.cs);
                         }
-                    } else {
+                    } else if (!fused_gather_pad) {
                         gather_rows16(m.mixed_h, m.src_dev, m.Xs, T * K, N, m.cs);
                     }
                     // Stage ahead: the copy stream moves blobs host -> device while the compute stream works.
@@ -2180,7 +2195,6 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                         m.gemm.f16(m.Hh + o0 * 640, m.dq_d[q], m.Dm + o0 * N, ne, N, 640);
                         return true;
                     };
-                    const bool use_moe_batch = !use_mmq && !deq_ov && lay.native && moe_batch_on() && m.dq_buf != nullptr && m.pad_cap > 0;
                     if (use_moe_batch) {
                         const auto& f = lay.fmt[(size_t) l];
                         struct MoeItem { int32_t e; const uint8_t* blob; int slot; };
@@ -2214,7 +2228,15 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     strata::kernels::iq_dequant_f16(f.d_type, it.blob + f.down_off, g.n_embd * g.n_ff, m.dq_d[0], m.cs);
                                     if (it.slot >= 0) cudaEventRecord(m.used[it.slot], m.cs);
                                     pt.mark(kPfGemmGU, cs);
-                                    m.gemm.f16(m.Xs + o0 * N, m.dq_gu[0], m.GU + o0 * 1280, ne, 1280, N);
+                                    const uint16_t* x_in = m.Xs + o0 * N;
+                                    if (fused_gather_pad) {
+                                        MoeBatchSpan sp1;
+                                        sp1.off[0] = (int32_t) o0;
+                                        sp1.cnt[0] = (int32_t) ne;
+                                        moe_gather_pad_f16(m.mixed_h, m.src_dev, m.Xpad, sp1, 1, (int) ne, N, m.cs);
+                                        x_in = m.Xpad;
+                                    }
+                                    m.gemm.f16(x_in, m.dq_gu[0], m.GU + o0 * 1280, ne, 1280, N);
                                     swiglu_interleaved(m.GU + o0 * 1280, m.Hh + o0 * 640, ne, m.cs);
                                     pt.mark(kPfGemmD, cs);
                                     m.gemm.f16(m.Hh + o0 * 640, m.dq_d[0], m.Dm + o0 * N, ne, N, 640);
@@ -2235,7 +2257,10 @@ bool Prefill::run(const int64_t* tokens, int64_t n, int64_t pos0, std::string& e
                                     strata::kernels::iq_dequant_gu_batch_f16(f.gu_type, f.u_type, gates, ups, cnt_b,
                                                                              f.n_ff, f.n_embd, m.dq_buf, (size_t) 1280 * N, m.cs);
                                     pt.mark(kPfGemmGU, cs);
-                                    moe_pad_f16(m.Xs, m.Xpad, span, cnt_b, mx_ne, N, m.cs);
+                                    if (fused_gather_pad)
+                                        moe_gather_pad_f16(m.mixed_h, m.src_dev, m.Xpad, span, cnt_b, mx_ne, N, m.cs);
+                                    else
+                                        moe_pad_f16(m.Xs, m.Xpad, span, cnt_b, mx_ne, N, m.cs);
                                     m.gemm.f16_strided_batched(m.Xpad, (int64_t) mx_ne * N, m.dq_buf, (int64_t) 1280 * N,
                                                                m.GU, (int64_t) mx_ne * 1280, mx_ne, 1280, N, cnt_b);
                                     moe_swiglu_il_batched(m.GU, m.Hh, span, cnt_b, mx_ne, m.cs);

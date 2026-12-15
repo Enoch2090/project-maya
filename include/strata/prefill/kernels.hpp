@@ -11,6 +11,8 @@
 
 namespace strata::prefill {
 
+class Gemm;
+
 // ---- hyper-connection (n_embd 2560, hc 4, hc_lr 320)
 /// xn[t, c*2560 + d] = R[t,c,d] * rsqrt(mean_d R[t,c,:]^2 + eps) * w_norm[c*2560 + d]; also its BF16 image.
 void gr_norm(const float* R, const float* w_norm, float eps, float* xn, uint16_t* xn16, int64_t T, void* stream);
@@ -45,6 +47,10 @@ void gdn_conv(float* history, const float* qkv, const float* conv_w, float* h, i
 /// (FP32 and FP16 bits: the out projection is quantized).
 void gdn_recurrence(float* state, const float* h, const float* gate, const float* beta, const float* z,
                     const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, void* stream);
+size_t gdn_wy_ws_bytes(size_t T);
+void gdn_recurrence_wy(float* state, const float* h, const float* gate, const float* beta, const float* z,
+                       const float* gamma, float eps, float* y, uint16_t* y16, int64_t T, Gemm* gemm,
+                       void* wy_ws, size_t wy_ws_bytes, void* stream);
 
 // ---- MoE
 /// softmax over 512, top-10 (ties to the lower id), weights renormalised over the ten (the native router).
@@ -60,6 +66,8 @@ struct MoeBatchSpan {
     int32_t cnt[kMoeBatchMax] = {};
 };
 void moe_pad_f16(const uint16_t* X, uint16_t* Xpad, const MoeBatchSpan& span, int B, int max_ne, int K, void* stream);
+void moe_gather_pad_f16(const uint16_t* X_tok, const int32_t* src_dev, uint16_t* Xpad, const MoeBatchSpan& span,
+                        int B, int max_ne, int K, void* stream);
 void moe_swiglu_il_batched(const float* gu, uint16_t* h16, const MoeBatchSpan& span, int B, int max_ne, void* stream);
 void moe_unpad_f32(const float* Dpad, float* D, const MoeBatchSpan& span, int B, int max_ne, int N_dim, void* stream);
 /// h16[n, r] = fp16(silu(g[n, r]) * u[n, r])   (the shared expert, gate and up separate, width 640)

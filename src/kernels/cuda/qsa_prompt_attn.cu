@@ -1284,15 +1284,224 @@ prompt_attn_gqa_kernel(const float* __restrict__ q, const uint16_t* __restrict__
     }
 }
 
+
+// 32x32x16 WMMA GQA-shared prompt attention: 2 adjacent queries (24 Q heads <= 32) x 32 cells per step,
+// 4 MUSA waves (512 threads, 64 dims/wave), union kv/part smem (36,384 B -> 2 blocks/SM, loc=0).
+__global__ void __launch_bounds__(512, 2)
+prompt_attn_gqa_32x32_kernel(const float* __restrict__ q, const uint16_t* __restrict__ k_pool,
+                             const uint16_t* __restrict__ v_pool, const int32_t* __restrict__ page_table,
+                             const int32_t* __restrict__ ids, const int32_t* __restrict__ steps,
+                             int n_head, int n_kv_heads, int page_size, int cap, float scale_log2,
+                             float* __restrict__ out, int n_q) {
+    using namespace mtmusa::wmma;
+    constexpr int TH = 512, NWAVES = 4, DW = 64, DT = 2, KS = 4, BK = 32;
+
+    const int qi0 = blockIdx.x * 2, kvh = blockIdx.y, tid = threadIdx.x;
+    const int wave = tid >> 7, tw = tid & 127, subw = tw >> 5, lane = tid & 31;
+    const int n0 = __ldg(steps + (size_t)qi0 * kStepCount + kStepWidth);
+    const int n1 = (qi0 + 1 < n_q) ? __ldg(steps + (size_t)(qi0 + 1) * kStepCount + kStepWidth) : 0;
+    const int n_max = n0 > n1 ? n0 : n1;
+    if (n_max <= 0) {
+        for (int ql = 0; ql < 2; ++ql)
+            if (qi0 + ql < n_q)
+                for (int i = tid; i < 12 * 256; i += TH)
+                    out[((size_t)(qi0 + ql) * n_head + kvh * 12) * 256 + i] = 0.0f;
+        return;
+    }
+
+    __shared__ __half qh[32][256];      // 16 KB: rows 0..11 = q0, rows 16..27 = q1
+    __shared__ union {
+        __half kv[BK][264];             // 16.5 KB (8-half pad avoids bank conflicts)
+        float part[NWAVES][32][BK];     // 16 KB (reuses kv after QK finishes reading kv)
+    } u;
+    __shared__ __half ph[32][BK];       // 2 KB
+    __shared__ float s_mrow[32], s_lsum[32], s_alpha[32], s_qmax[32];
+    __shared__ long long s_row[2][BK];
+    __shared__ int s_same;
+
+    for (int idx = (tid >> 5); idx < 24; idx += 16) {
+        const int ql = (idx < 12) ? 0 : 1;
+        const int h = ql ? (idx - 12) : idx;
+        const int row = ql * 16 + h;
+        float mx = 0.0f;
+        if (qi0 + ql < n_q) {
+            const float* qb = q + ((size_t)(qi0 + ql) * n_head + kvh * 12 + h) * 256;
+            for (int d = lane; d < 256; d += 32) mx = fmaxf(mx, fabsf(qb[d]));
+            for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        }
+        if (lane == 0) s_qmax[row] = (mx > 0.0f) ? mx : 1.0f;
+    }
+    if (tid < 32) { s_mrow[tid] = -INFINITY; s_lsum[tid] = 0.0f; }
+    __syncthreads();
+    for (int i = tid; i < 32 * 256; i += TH) {
+        const int row = i >> 8, d = i & 255, ql = row >> 4, h = row & 15;
+        if (h < 12 && (qi0 + ql) < n_q) {
+            const float* qb = q + ((size_t)(qi0 + ql) * n_head + kvh * 12 + h) * 256;
+            qh[row][d] = __float2half_rn(qb[d] / s_qmax[row]);
+        } else {
+            qh[row][d] = __float2half(0.0f);
+        }
+    }
+    __syncthreads();
+
+    const int d0 = wave * DW;
+    fragment<accumulator, 32, 32, 16, float> acc[DT];
+#pragma unroll
+    for (int d = 0; d < DT; ++d) fill_fragment(acc[d], 0.0f);
+
+    for (int c0 = 0; c0 < n_max; c0 += BK) {
+        const int nb0 = (n0 > c0) ? ((n0 - c0) < BK ? (n0 - c0) : BK) : 0;
+        const int nb1 = (n1 > c0) ? ((n1 - c0) < BK ? (n1 - c0) : BK) : 0;
+        if (tid < 2 * BK) {
+            const int ql = tid >> 5, b = tid & 31, nbq = ql ? nb1 : nb0;
+            long long r = -1;
+            if (b < nbq) {
+                const int cell = __ldg(ids + (size_t)(qi0 + ql) * cap + c0 + b);
+                if (cell >= 0) {
+                    const int page = __ldg(page_table + cell / page_size);
+                    r = ((long long)page * n_kv_heads + kvh) * page_size + (cell % page_size);
+                }
+            }
+            s_row[ql][b] = r;
+        }
+        if (tid == 0) s_same = 1;
+        __syncthreads();
+        if (tid < BK && s_row[0][tid] != s_row[1][tid]) s_same = 0;
+        __syncthreads();
+
+        const int n_passes = s_same ? 1 : 2;
+        for (int pass = 0; pass < n_passes; ++pass) {
+            for (int idx = tid; idx < BK * 32; idx += TH) {
+                const int b = idx >> 5, c = idx & 31;
+                const long long row = s_row[pass][b];
+                *reinterpret_cast<uint4*>(&u.kv[b][c * 8]) =
+                    (row >= 0) ? __ldg(reinterpret_cast<const uint4*>(k_pool + row * 256) + c) : make_uint4(0, 0, 0, 0);
+            }
+            __syncthreads();
+            fragment<accumulator, 32, 32, 16, float> qk;
+            fill_fragment(qk, 0.0f);
+            for (int k = 0; k < KS; ++k) {
+                fragment<matrix_a, 32, 32, 16, __half, row_major> fa;
+                fragment<matrix_b, 32, 32, 16, __half, col_major> fb;
+                load_matrix_sync(fa, &qh[0][d0 + k * 16], 256);
+                load_matrix_sync(fb, &u.kv[0][d0 + k * 16], 264);
+                mma_sync(qk, fa, fb, qk);
+            }
+            __syncthreads();
+            store_matrix_sync(&u.part[wave][0][0], qk, BK, mem_row_major);
+            __syncthreads();
+            const int r_start = s_same ? 0 : (pass * 16);
+            const int r_end   = s_same ? 32 : (pass * 16 + 16);
+            for (int row = r_start + (tid >> 5); row < r_end; row += 16) {
+                const int ql = row >> 4, h = row & 15;
+                if (h < 12) {
+                    const int nbq = ql ? nb1 : nb0;
+                    const bool valid = (lane < nbq && s_row[ql][lane] >= 0);
+                    const float sum_w = valid ? (u.part[0][row][lane] + u.part[1][row][lane] + u.part[2][row][lane] + u.part[3][row][lane]) : 0.0f;
+                    const float x = valid ? (sum_w * s_qmax[row] * scale_log2) : -INFINITY;
+                    float mx = x;
+                    for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+                    const float m_old = s_mrow[row], m_new = fmaxf(m_old, mx);
+                    const float alpha = (m_old == -INFINITY) ? 0.0f : exp2f(m_old - m_new);
+                    const float p = (x != -INFINITY && m_new != -INFINITY) ? exp2f(x - m_new) : 0.0f;
+                    float lsum_t = p;
+                    for (int o = 16; o > 0; o >>= 1) lsum_t += __shfl_xor_sync(0xffffffffu, lsum_t, o);
+                    ph[row][lane] = __float2half_rn(p);
+                    if (lane == 0) { s_lsum[row] = fmaf(s_lsum[row], alpha, lsum_t); s_mrow[row] = m_new; s_alpha[row] = alpha; }
+                } else {
+                    ph[row][lane] = __float2half(0.0f);
+                    if (lane == 0) s_alpha[row] = 0.0f;
+                }
+            }
+            __syncthreads();
+        }
+
+        {
+            float a[4];
+            const int r0 = (subw >> 1) * 4 + (lane >> 3);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) a[j] = s_alpha[r0 + 8 * j];
+#pragma unroll
+            for (int d = 0; d < DT; ++d)
+#pragma unroll
+                for (int j = 0; j < 4; ++j) { acc[d].x[2 * j] *= a[j]; acc[d].x[2 * j + 1] *= a[j]; }
+        }
+
+        for (int pass = 0; pass < n_passes; ++pass) {
+            for (int idx = tid; idx < BK * 32; idx += TH) {
+                const int b = idx >> 5, c = idx & 31;
+                const long long row = s_row[pass][b];
+                *reinterpret_cast<uint4*>(&u.kv[b][c * 8]) =
+                    (row >= 0) ? __ldg(reinterpret_cast<const uint4*>(v_pool + row * 256) + c) : make_uint4(0, 0, 0, 0);
+            }
+            if (!s_same) {
+                if (pass == 0) {
+                    for (int idx = tid; idx < 16 * 32; idx += TH) {
+                        const int r = idx >> 5, c = idx & 31;
+                        qh[12 + (idx >> 8)][idx & 255] = ph[16 + r][c];
+                        ph[16 + r][c] = __float2half(0.0f);
+                    }
+                } else {
+                    for (int idx = tid; idx < 16 * 32; idx += TH) {
+                        const int r = idx >> 5, c = idx & 31;
+                        ph[16 + r][c] = qh[12 + (idx >> 8)][idx & 255];
+                        qh[12 + (idx >> 8)][idx & 255] = __float2half(0.0f);
+                        ph[r][c] = __float2half(0.0f);
+                    }
+                }
+            }
+            __syncthreads();
+            for (int k = 0; k < 2; ++k) {
+                fragment<matrix_a, 32, 32, 16, __half, row_major> fph;
+                load_matrix_sync(fph, &ph[0][k * 16], BK);
+                for (int d = 0; d < DT; ++d) {
+                    fragment<matrix_b, 32, 32, 16, __half, row_major> bv;
+                    load_matrix_sync(bv, &u.kv[k * 16][d0 + d * 32], 264);
+                    mma_sync(acc[d], fph, bv, acc[d]);
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    {
+        const int r0 = (subw >> 1) * 4 + (lane >> 3);
+        const int col0 = (subw & 1) * 8 + (lane & 7);
+        for (int d = 0; d < DT; ++d) {
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int row = r0 + 8 * j;
+                const int ql = row >> 4, h = row & 15;
+                if (h < 12 && (qi0 + ql) < n_q) {
+                    const float invl = (s_lsum[row] > 0.0f) ? (1.0f / s_lsum[row]) : 0.0f;
+                    const size_t base = ((size_t)(qi0 + ql) * n_head + kvh * 12 + h) * 256 + d0 + d * 32 + col0;
+                    out[base]      = acc[d].x[2 * j] * invl;
+                    out[base + 16] = acc[d].x[2 * j + 1] * invl;
+                }
+            }
+        }
+    }
+}
+
 bool launch_gqa(const float* q, const QsaAttnPools& pools, const int32_t* ids, const int32_t* steps, int64_t cap,
                 const QsaShapes& s, float* attn, int64_t n_q, cudaStream_t st) {
     if (s.head_dim != 256 || s.n_head != 12 * s.n_head_kv || s.n_head_kv <= 0) return false;
     if (pools.k_pool == nullptr || pools.v_pool == nullptr || pools.k_q != nullptr || pools.k_q4 != nullptr) return false;
     if (pools.page_table == nullptr || ids == nullptr || steps == nullptr || cap <= 0) return false;
     const float scale_log2 = 1.4426950408889634f / sqrtf(256.0f);
-    prompt_attn_gqa_kernel<<<dim3((unsigned)n_q, (unsigned)s.n_head_kv), 256, 0, st>>>(
-        q, (const uint16_t*)pools.k_pool, (const uint16_t*)pools.v_pool, pools.page_table, ids, steps,
-        (int)s.n_head, (int)s.n_head_kv, (int)s.page_size, (int)cap, scale_log2, attn);
+    static const int gqa_mode = [] {
+        const char* v = std::getenv("MAYA_PROMPT_ATTN_GQA");
+        return v ? std::atoi(v) : 1;
+    }();
+    if (gqa_mode == 2) {
+        prompt_attn_gqa_kernel<<<dim3((unsigned)n_q, (unsigned)s.n_head_kv), 256, 0, st>>>(
+            q, (const uint16_t*)pools.k_pool, (const uint16_t*)pools.v_pool, pools.page_table, ids, steps,
+            (int)s.n_head, (int)s.n_head_kv, (int)s.page_size, (int)cap, scale_log2, attn);
+    } else {
+        prompt_attn_gqa_32x32_kernel<<<dim3((unsigned)((n_q + 1) / 2), (unsigned)s.n_head_kv), 512, 0, st>>>(
+            q, (const uint16_t*)pools.k_pool, (const uint16_t*)pools.v_pool, pools.page_table, ids, steps,
+            (int)s.n_head, (int)s.n_head_kv, (int)s.page_size, (int)cap, scale_log2, attn, (int)n_q);
+    }
     const cudaError_t e = cudaGetLastError();
     if (e != cudaSuccess) {
         std::fprintf(stderr, "qsa_prompt_attn_gqa: %s\n", cudaGetErrorString(e));

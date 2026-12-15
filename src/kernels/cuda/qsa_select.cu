@@ -50,17 +50,43 @@ __global__ void __launch_bounds__(SCORE_WARPS * 32) block_scores_kernel(const fl
     }
 }
 
+__device__ __forceinline__ int topk_warp_excl_sum(int v, int lane) {
+    int x = v;
+#pragma unroll
+    for (int o = 1; o < 32; o <<= 1) {
+        const int n = __shfl_up_sync(0xffffffffu, x, o);
+        if (lane >= o) x += n;
+    }
+    return x - v;
+}
+
+__device__ __forceinline__ int topk_block_excl_sum_256(int v, int* s_warp) {
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int ws = topk_warp_excl_sum(v, lane);
+    if (lane == 31) s_warp[warp] = ws + v;
+    __syncthreads();
+    if (warp == 0) {
+        const int wt = (lane < 8) ? s_warp[lane] : 0;
+        const int wp = topk_warp_excl_sum(wt, lane);
+        if (lane < 8) s_warp[lane] = wp;
+    }
+    __syncthreads();
+    const int r = s_warp[warp] + ws;
+    __syncthreads();
+    return r;
+}
+
 __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restrict__ scores,
                                                             const int32_t* __restrict__ steps, int64_t max_blocks,
                                                             int64_t cap, int32_t* __restrict__ ids) {
-    __shared__ int hist[256];
-    __shared__ int s_a[TOPK_T], s_b[TOPK_T];
+    __shared__ int hist[8][256];
+    __shared__ int s_warp[16];
     __shared__ int s_digit, s_above;
     const int64_t qi = blockIdx.x;
     const int32_t* st = steps + qi * kStepCount;
-    const int64_t n_kv = st[kStepNKv], n_bid = st[kStepNBid], width = st[kStepWidth];
+    const int64_t n_kv = __ldg(st + kStepNKv), n_bid = __ldg(st + kStepNBid), width = __ldg(st + kStepWidth);
     int32_t* out = ids + qi * cap;
-    const int t = threadIdx.x;
+    const int t = threadIdx.x, warp = t >> 5, lane = t & 31;
     if (n_kv <= width) {                               // everything is selected: the identity, ascending
         for (int64_t j = t; j < n_kv; j += TOPK_T) out[j] = (int32_t) j;
         return;
@@ -69,26 +95,33 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
     const int64_t nb = n_bid + 1;                      // blocks 0..n_bid, the last possibly empty
     const int64_t per = (nb + TOPK_T - 1) / TOPK_T;
     const int64_t b0 = (int64_t) t * per, b1 = (b0 + per < nb) ? b0 + per : nb;
-    auto weight = [&](int64_t b) -> int { return b < n_bid ? R : (int) (n_kv - n_bid * R); };
-    // ---- radix select: the largest key thr with (cells with key >= thr) >= width, 8 bits at a time
+    const int tail_w = (int) (n_kv - n_bid * R);
+    // ---- radix select: coalesced __ldg histogram passes + 8-warp private histograms
     uint32_t prefix = 0;
-    int above = 0;                                     // cells strictly above the digits fixed so far
+    int above = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        for (int i = t; i < 256; i += TOPK_T) hist[i] = 0;
-        __syncthreads();
+        for (int i = lane; i < 256; i += 32) hist[warp][i] = 0;
+        __syncwarp();
         const uint32_t hi_mask = shift == 24 ? 0u : (0xffffffffu << (shift + 8));
-        for (int64_t b = b0; b < b1; ++b) {
-            const int w = weight(b);
-            if (w == 0) continue;
-            const uint32_t k = order_key(sc[b]);
-            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[(k >> shift) & 255], w);
+        for (int64_t b = t; b < n_bid; b += TOPK_T) {
+            const uint32_t k = order_key(__ldg(sc + b));
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[warp][(k >> shift) & 255], R);
         }
+        if (t == 0 && tail_w > 0) {
+            const uint32_t k = order_key(__ldg(sc + n_bid));
+            if ((k & hi_mask) == (prefix & hi_mask)) atomicAdd(&hist[0][(k >> shift) & 255], tail_w);
+        }
+        __syncthreads();
+        int sum = 0;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) sum += hist[w][t];
+        hist[0][t] = sum;
         __syncthreads();
         if (t == 0) {
             int cum = above, d = 255;
             for (; d > 0; --d) {
-                if (cum + hist[d] >= width) break;
-                cum += hist[d];
+                if (cum + hist[0][d] >= width) break;
+                cum += hist[0][d];
             }
             s_digit = d;
             s_above = cum;
@@ -96,50 +129,28 @@ __global__ void __launch_bounds__(TOPK_T) block_topk_kernel(const float* __restr
         __syncthreads();
         prefix |= (uint32_t) s_digit << shift;
         above = s_above;
-        __syncthreads();
     }
     const uint32_t thr = prefix;
-    const int64_t eq_budget = width - above;          // cells equal to thr that fit, lowest index first
-    // ---- per-thread counts of cells above and at the threshold, then their exclusive prefixes
+    const int64_t eq_budget = width - above;
     int gt = 0, eq = 0;
     for (int64_t b = b0; b < b1; ++b) {
-        const int w = weight(b);
+        const int w = (b < n_bid) ? R : tail_w;
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = order_key(__ldg(sc + b));
         if (k > thr) gt += w;
         else if (k == thr) eq += w;
     }
-    s_a[t] = gt;
-    s_b[t] = eq;
-    __syncthreads();
-    if (t == 0) {
-        int ag = 0, ae = 0;
-        for (int i = 0; i < TOPK_T; ++i) {
-            const int g = s_a[i], e = s_b[i];
-            s_a[i] = ag; s_b[i] = ae;
-            ag += g; ae += e;
-        }
-    }
-    __syncthreads();
-    const int64_t eq_before = s_b[t];
+    const int64_t eq_before = topk_block_excl_sum_256(eq, s_warp);
     int64_t my_eq = eq_budget - eq_before;
     if (my_eq < 0) my_eq = 0;
     if (my_eq > eq) my_eq = eq;
     const int sel = gt + (int) my_eq;
-    __syncthreads();
-    s_a[t] = sel;
-    __syncthreads();
-    if (t == 0) {
-        int a = 0;
-        for (int i = 0; i < TOPK_T; ++i) { const int c = s_a[i]; s_a[i] = a; a += c; }
-    }
-    __syncthreads();
-    int64_t wpos = s_a[t];
+    int64_t wpos = topk_block_excl_sum_256(sel, s_warp);
     int64_t eq_left = my_eq;
     for (int64_t b = b0; b < b1; ++b) {
-        const int w = weight(b);
+        const int w = (b < n_bid) ? R : tail_w;
         if (w == 0) continue;
-        const uint32_t k = order_key(sc[b]);
+        const uint32_t k = order_key(__ldg(sc + b));
         if (k > thr) {
             for (int c = 0; c < w; ++c) out[wpos++] = (int32_t) (b * R + c);
         } else if (k == thr) {
