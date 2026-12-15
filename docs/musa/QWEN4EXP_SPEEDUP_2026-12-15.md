@@ -22,16 +22,18 @@ stagers) or, for the arena, pair it with `MAYA_ARENA_PIN_GB=0 MAYA_PREFILL_RING=
 
 ## What was changed (all rewrites, not knob tuning)
 
-### 1. `__dp4a` is software on MUSA mp_22 — native byte-dot instead (`6b21e26e`, `dedc02ac`, `2cbad5fa`, `239d5a1c`, `fd49f95d`)
-`/usr/local/musa/include/mp_ext_61_intrinsics.hpp:32` implements `__dp4a` as a scalar loop for `__MUSA_ARCH__ > 310`
-(measured 3.56 lane-ops/cycle/SM). `__musa_dot8_u32` is a native 4-byte dot at 38.1 (10.7x); `__musa_dot8_s32` is not.
-Every dot product is rewritten as an exact integer identity `sum(a*b) = dot8_u32(a+128,b+128) - 128(sum a + sum b) - 4*128*128`
-so results stay bit-identical. This was not the first time on this card: the same repository's 2026-11-19 rounds
-R54, R57, R58 and R60 (commit `2380d776`) had already found `__dp4a` is emulated here, written the `dp4a_bias`
-identity into `glm_fast.cu` (`q6_idot` for Q6_K, `dw_rdna<22>` for IQ2_S, decode +4.29% and +1.12%), and noted in
-their comments that `__dp4a(int)` builds int4 then calls DOT8 while the unsigned overload calls `__musa_dot8_u32`
-directly. This round extended the same identity to Q5_K, IQ4_NL, shared expert and the output head, and added the
-shape dispatch and HOIST.
+### 1. Signed `__dp4a` is slow on MUSA mp_22; use the unsigned byte-dot with a bias identity (`6b21e26e`, `dedc02ac`, `2cbad5fa`, `239d5a1c`, `fd49f95d`)
+On mp_22 `__MUSA_ARCH__` is 220, so `mp_ext_61_intrinsics.hpp`'s `> 310` scalar-loop branch is not compiled. The
+signed overload `__dp4a(int)` builds two int4 vectors (4 extracts + 4 sign extends each) and calls `__musa_dot8_s32`,
+which itself runs at 3.70 lane-ops/cycle/SM (the signed path measures 3.68). The unsigned overload `__dp4a(unsigned)`
+calls `__musa_dot8_u32` directly at 46.7, the same as a bare `__musa_dot8_u32`; FP32 FMA is 45 and half2 9.5. Every
+signed dot is rewritten as the exact integer identity
+`sum(a*b) = dot8_u32(a+128,b+128) - 128(sum a + sum b) - 4*128*128` so results stay bit-identical. This was not the
+first time on this card: the same repository's 2026-11-19 rounds R54, R57, R58 and R60 (commit `2380d776`) had
+already found the signed path is slow, written the `dp4a_bias` identity into `glm_fast.cu` (`q6_idot` for Q6_K,
+`dw_rdna<22>` for IQ2_S, decode +4.29% and +1.12%), and noted in their comments that `__dp4a(int)` builds int4 then
+calls the signed dot while the unsigned overload calls `__musa_dot8_u32` directly. This round extended the same
+identity to Q5_K, IQ4_NL, shared expert and the output head, and added the shape dispatch and HOIST.
 - Q6_K multi-column GEMV (dense projections + output head): new `native_q6k_fast_kernel`, plus rows-per-warp
   dispatch (R2 for n_out >= 6144, R1 for 512..1023, R4 otherwise; `MAYA_MMVQ_FAST`, `MAYA_MMVQ_R2_MIN`).
   dense 8.75 -> 6.27 -> ~5.4 ms/token; head 1.46 -> 1.0 ms/token.
