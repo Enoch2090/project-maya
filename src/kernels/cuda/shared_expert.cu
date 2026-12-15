@@ -197,6 +197,44 @@ __global__ void scale_rows_sigmoid_kernel(float* __restrict__ out, const float* 
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out[(size_t) t * n + i] *= __fdividef(1.0f, 1.0f + __expf(-raw_g[t]));
 }
+// Single-token fused scalar gate dot + sigmoid + output row scaling: matches bf16_gemv_fp32_mmvf's exact
+// paired FMA order and block reduction, eliminating two serial 1-block/1-thread launches.
+__device__ __forceinline__ float warp_sum_f(float v) {
+#pragma unroll
+    for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 32);
+    return v;
+}
+__global__ void __launch_bounds__(256, 1)
+shexp_gate_scale_t1_kernel(const float* __restrict__ x, const uint16_t* __restrict__ w_gi,
+                           float* __restrict__ out, float* __restrict__ g, int n) {
+    const int t = threadIdx.x;
+    const uint32_t* w2 = reinterpret_cast<const uint32_t*>(w_gi);
+    const float2* x2 = reinterpret_cast<const float2*>(x);
+    __shared__ float partials[32];
+    if (t < 32) partials[t] = 0.0f;
+    __syncthreads();
+    float acc = 0.0f;
+    for (int p = t; p < n / 2; p += 256) {
+        const uint32_t w = w2[p];
+        const float2 iv = x2[p];
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) w), iv.x, acc);
+        acc = __fmaf_rn(f32_from_bf16((uint16_t) (w >> 16)), iv.y, acc);
+    }
+    acc = warp_sum_f(acc);
+    if ((t & 31) == 0) partials[t >> 5] = acc;
+    __syncthreads();
+    if (t < 32) {
+        acc = warp_sum_f(partials[t]);
+        if (t == 0) {
+            const float sg = __fdividef(1.0f, 1.0f + __expf(-acc));
+            partials[0] = sg;
+            if (g != nullptr) g[0] = sg;
+        }
+    }
+    __syncthreads();
+    const float sg = partials[0];
+    for (int i = t; i < n; i += 256) out[i] *= sg;
+}
 }  // namespace
 
 void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, const NativeSharedWeights& nw,
@@ -230,7 +268,11 @@ void shared_expert_multi(int n_tok, const float* x, const uint16_t* x_bf16, cons
     native_mmvq(nw.down_type, nw.down_data, nw.q8_1, out, (int) n_ff, (int) n_embd, n_tok, stream);
     st(5);
     static const bool batch = [] { const char* v = std::getenv("MAYA_DEC_BATCH"); return v == nullptr || std::atoi(v) != 0; }();
-    if (native_bf16 && batch && n_tok > 1) {   // one gemv for all rows; sigmoid fused into the row scaling
+    if (native_bf16 && batch && n_tok == 1 && (n_embd & 1) == 0 &&
+        (reinterpret_cast<uintptr_t>(x) & 7u) == 0 && (reinterpret_cast<uintptr_t>(gate_inp_bf16) & 3u) == 0) {
+        shexp_gate_scale_t1_kernel<<<1, 256, 0, cs>>>(x, gate_inp_bf16, out, g, (int) n_embd);
+        st(6);
+    } else if (native_bf16 && batch && n_tok >= 1) {   // one gemv for all rows; sigmoid fused into the row scaling
         bf16_gemv_fp32_mmvf_multi(x, n_embd, gate_inp_bf16, g, 1, n_embd, 1, n_tok, stream);
         st(6);
         scale_rows_sigmoid_kernel<<<dim3((unsigned) ((n_embd + THREADS - 1) / THREADS), (unsigned) n_tok), THREADS, 0,

@@ -1687,6 +1687,133 @@ __global__ void native_iq4_nl_c1_kernel(const IQ4NLBlock* __restrict__ w, const 
     if (l_in_r == 0) y[row] = acc;
 }
 
+__device__ __forceinline__ void q6k_stage_c1(const Q81Block* __restrict__ x, int nb8, int tid, int nthreads,
+                                             uint4* __restrict__ s_ub4, int* __restrict__ s_su16,
+                                             float* __restrict__ s_dx) {
+    for (int i = tid; i < nb8 * 2; i += nthreads) {
+        const int b8 = i >> 1;
+        const int h = i & 1;
+        const int* q = reinterpret_cast<const int*>(x[b8].qs) + h * 4;
+        const unsigned u0 = (unsigned) q[0] ^ 0x80808080u;
+        const unsigned u1 = (unsigned) q[1] ^ 0x80808080u;
+        const unsigned u2 = (unsigned) q[2] ^ 0x80808080u;
+        const unsigned u3 = (unsigned) q[3] ^ 0x80808080u;
+        s_ub4[i] = make_uint4(u0, u1, u2, u3);
+        unsigned s = q6k_udot(u0, 0x01010101u, 0u);
+        s = q6k_udot(u1, 0x01010101u, s);
+        s = q6k_udot(u2, 0x01010101u, s);
+        s = q6k_udot(u3, 0x01010101u, s);
+        s_su16[i] = -32 * ((int) s - 2048);
+    }
+    for (int i = tid; i < nb8; i += nthreads) s_dx[i] = __low2float(x[i].ds);
+    __syncthreads();
+}
+
+__device__ __forceinline__ float q6k_c1_block_dot(const Q6KBlock* __restrict__ B, int c, int qh_chunk, int shift,
+                                                  int sc_off, const uint4& ub0, const uint4& ub1, int su0, int su1,
+                                                  float d8a, float d8b) {
+    const uint4 ql4 = *reinterpret_cast<const uint4*>(B->ql + 16 * c);
+    const uint4 qh4 = *reinterpret_cast<const uint4*>(B->qh + 16 * qh_chunk);
+    const unsigned vl[4] = {ql4.x, ql4.y, ql4.z, ql4.w};
+    const unsigned vh[4] = {qh4.x >> shift, qh4.y >> shift, qh4.z >> shift, qh4.w >> shift};
+    const unsigned u0a[4] = {ub0.x, ub0.y, ub0.z, ub0.w};
+    const unsigned u1a[4] = {ub1.x, ub1.y, ub1.z, ub1.w};
+    unsigned dot0 = 0, sumc0 = 0, dot1 = 0, sumc1 = 0;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const unsigned code0 = ((vl[j] >> 0) & 0x0f0f0f0fu) | ((vh[j] << 4) & 0x30303030u);
+        const unsigned code1 = ((vl[j] >> 4) & 0x0f0f0f0fu) | (((vh[j] >> 4) << 4) & 0x30303030u);
+        dot0 = q6k_udot(code0, u0a[j], dot0);
+        sumc0 = q6k_udot(code0, 0x01010101u, sumc0);
+        dot1 = q6k_udot(code1, u1a[j], dot1);
+        sumc1 = q6k_udot(code1, 0x01010101u, sumc1);
+    }
+    const int dp0 = (int) dot0 - ((int) sumc0 << 7) + su0;
+    const int dp1 = (int) dot1 - ((int) sumc1 << 7) + su1;
+    const int8_t* sc = B->scales + sc_off;
+    return __half2float(B->d) * (d8a * (float) (dp0 * (int) sc[0]) + d8b * (float) (dp1 * (int) sc[4]));
+}
+
+// Single-column Q6_K GEMV fast path: stages the single Q8_1 activation row (biased u8, 16-byte word sums,
+// block scales) in shared memory, loads 16-byte ql/qh chunks, and uses __musa_dot8_u32.
+template<int NW, int LPR>
+__launch_bounds__(NW * WARP, 1)
+__global__ void native_q6k_c1_kernel(const Q6KBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                     float* __restrict__ y, int n_in, int n_out) {
+    static_assert(WARP % LPR == 0 && LPR >= 8);
+    constexpr int RPW = WARP / LPR;
+    const int nb8 = n_in >> 5, nblk = n_in >> 8, tid = int(threadIdx.x);
+    extern __shared__ char shraw[];
+    uint4* s_ub4 = reinterpret_cast<uint4*>(shraw);
+    int* s_su16 = reinterpret_cast<int*>(s_ub4 + nb8 * 2);
+    float* s_dx = reinterpret_cast<float*>(s_su16 + nb8 * 2);
+    q6k_stage_c1(x, nb8, tid, NW * WARP, s_ub4, s_su16, s_dx);
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const int r_in_w = lane / LPR, l_in_r = lane & (LPR - 1);
+    const int row = (int(blockIdx.x) * NW + warp) * RPW + r_in_w;
+    const int c = l_in_r & 7, qh_chunk = (c >> 2) * 2 + (c & 1), shift = 2 * ((c >> 1) & 1);
+    const int bq8 = 4 * (c >> 2) + ((c >> 1) & 1), half_idx = c & 1, sc_off = 8 * (c >> 2) + (c & 3);
+    const int b_step = LPR >> 3, b_init = l_in_r >> 3;
+
+    float acc = 0.0f;
+    if (row < n_out) {
+        const Q6KBlock* wr = w + (std::size_t) row * nblk;
+        for (int b = b_init; b < nblk; b += b_step) {
+            const int x_base0 = (b * 8 + bq8) * 2 + half_idx;
+            const int x_base1 = (b * 8 + bq8 + 2) * 2 + half_idx;
+            acc += q6k_c1_block_dot(wr + b, c, qh_chunk, shift, sc_off, s_ub4[x_base0], s_ub4[x_base1],
+                                    s_su16[x_base0], s_su16[x_base1], s_dx[b * 8 + bq8], s_dx[b * 8 + bq8 + 2]);
+        }
+    }
+#pragma unroll
+    for (int o = 1; o < LPR; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o, WARP);
+    if (l_in_r == 0 && row < n_out) y[row] = acc;
+}
+
+template<int NW, int LPR>
+__launch_bounds__(NW * WARP, 1)
+__global__ void native_q6k_pair_c1_kernel(const Q6KBlock* __restrict__ wg, const Q6KBlock* __restrict__ wu,
+                                          const Q81Block* __restrict__ x, float* __restrict__ yg,
+                                          float* __restrict__ yu, int n_in, int n_out) {
+    static_assert(WARP % LPR == 0 && LPR >= 8);
+    constexpr int RPW = WARP / LPR;
+    const int nb8 = n_in >> 5, nblk = n_in >> 8, tid = int(threadIdx.x);
+    extern __shared__ char shraw[];
+    uint4* s_ub4 = reinterpret_cast<uint4*>(shraw);
+    int* s_su16 = reinterpret_cast<int*>(s_ub4 + nb8 * 2);
+    float* s_dx = reinterpret_cast<float*>(s_su16 + nb8 * 2);
+    q6k_stage_c1(x, nb8, tid, NW * WARP, s_ub4, s_su16, s_dx);
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const int r_in_w = lane / LPR, l_in_r = lane & (LPR - 1);
+    const int row = (int(blockIdx.x) * NW + warp) * RPW + r_in_w;
+    const int c = l_in_r & 7, qh_chunk = (c >> 2) * 2 + (c & 1), shift = 2 * ((c >> 1) & 1);
+    const int bq8 = 4 * (c >> 2) + ((c >> 1) & 1), half_idx = c & 1, sc_off = 8 * (c >> 2) + (c & 3);
+    const int b_step = LPR >> 3, b_init = l_in_r >> 3;
+
+    float accg = 0.0f, accu = 0.0f;
+    if (row < n_out) {
+        const Q6KBlock* wgr = wg + (std::size_t) row * nblk;
+        const Q6KBlock* wur = wu + (std::size_t) row * nblk;
+        for (int b = b_init; b < nblk; b += b_step) {
+            const int x_base0 = (b * 8 + bq8) * 2 + half_idx;
+            const int x_base1 = (b * 8 + bq8 + 2) * 2 + half_idx;
+            const uint4 ub0 = s_ub4[x_base0], ub1 = s_ub4[x_base1];
+            const int su0 = s_su16[x_base0], su1 = s_su16[x_base1];
+            const float d8a = s_dx[b * 8 + bq8], d8b = s_dx[b * 8 + bq8 + 2];
+            accg += q6k_c1_block_dot(wgr + b, c, qh_chunk, shift, sc_off, ub0, ub1, su0, su1, d8a, d8b);
+            accu += q6k_c1_block_dot(wur + b, c, qh_chunk, shift, sc_off, ub0, ub1, su0, su1, d8a, d8b);
+        }
+    }
+#pragma unroll
+    for (int o = 1; o < LPR; o <<= 1) {
+        accg += __shfl_xor_sync(0xffffffffu, accg, o, WARP);
+        accu += __shfl_xor_sync(0xffffffffu, accu, o, WARP);
+    }
+    if (l_in_r == 0 && row < n_out) { yg[row] = accg; yu[row] = accu; }
+}
+
 template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
@@ -2017,9 +2144,26 @@ void native_q6_k_mmvq(const void* weights, const void* x_q8_1, float* y,
         const char* v = std::getenv("MAYA_MMVQ_WIDE");
         return v != nullptr && std::atoi(v) != 0;
     }();
+    static const int fast_mode = [] {
+        const char* v = std::getenv("MAYA_MMVQ_FAST");
+        return v != nullptr ? std::atoi(v) : 1;
+    }();
     if (row_shape && wide) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_q6k_wide_kernel<<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_out, (int) (n_in / 256));
+    } else if (row_shape && fast_mode == 1 && n_in / 32 <= 512) {
+        const int nb8 = n_in >> 5;
+        const size_t shbytes = (size_t) nb8 * 2 * sizeof(uint4) + (size_t) nb8 * 2 * sizeof(int) + (size_t) nb8 * sizeof(float);
+        if (n_out <= 1024 || n_in >= 4096) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);
+            native_q6k_c1_kernel<8, 32><<<blocks, 8 * WARP, shbytes, s>>>(w, x, y, n_in, n_out);
+        } else if (n_out >= 65536) {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 15) / 16);
+            native_q6k_c1_kernel<8, 16><<<blocks, 8 * WARP, shbytes, s>>>(w, x, y, n_in, n_out);
+        } else {
+            const unsigned blocks = unsigned((std::size_t(n_out) + 31) / 32);
+            native_q6k_c1_kernel<16, 16><<<blocks, 16 * WARP, shbytes, s>>>(w, x, y, n_in, n_out);
+        }
     } else if (row_shape) {
         const unsigned blocks = unsigned((std::size_t(n_out) + WARPS - 1) / WARPS);
         native_mmvq_row_kernel<Q6KTraits><<<blocks, WARPS * WARP, 0, s>>>(w, x, y, n_in, n_out);
@@ -2081,15 +2225,26 @@ bool native_q6k_pair_mmvq(const void* w_gate, const void* w_up, const void* x_q8
         const char* v = std::getenv("MAYA_MMVQ_FAST");
         return v != nullptr ? std::atoi(v) : 1;
     }();
-    if (fast_mode != 1 || n_in <= 0 || n_in % 256 != 0 || n_out <= 0 || n_out % WARPS != 0 || ncols < 2 || ncols > 8)
+    if (fast_mode != 1 || n_in <= 0 || n_in % 256 != 0 || n_out <= 0 || ncols < 1 || ncols > 8)
         return false;
     if (w_gate == nullptr || w_up == nullptr || x_q8_1 == nullptr || y_gate == nullptr || y_up == nullptr) return false;
     const auto* wg = reinterpret_cast<const Q6KBlock*>(w_gate);
     const auto* wu = reinterpret_cast<const Q6KBlock*>(w_up);
     const auto* xq = reinterpret_cast<const Q81Block*>(x_q8_1);
+    const auto s = static_cast<cudaStream_t>(stream);
+    if (ncols == 1) {
+        if (n_in / 32 > 512) return false;
+        const int nb8 = n_in >> 5;
+        const size_t shbytes = (size_t) nb8 * 2 * sizeof(uint4) + (size_t) nb8 * 2 * sizeof(int) + (size_t) nb8 * sizeof(float);
+        const unsigned blocks = unsigned((std::size_t(n_out) + 7) / 8);
+        native_q6k_pair_c1_kernel<8, 32><<<blocks, 8 * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out);
+        const cudaError_t e = cudaGetLastError();
+        if (e != cudaSuccess) throw std::runtime_error(std::string("native_q6k_pair_mmvq: ") + cudaGetErrorString(e));
+        return true;
+    }
+    if (n_out % WARPS != 0) return false;
     const unsigned blocks = unsigned(n_out / WARPS);
     const size_t shbytes = sizeof(Q81Block) * (size_t) ncols * 8;
-    const auto s = static_cast<cudaStream_t>(stream);
     switch (ncols) {
         case 2: native_q6k_fast2_kernel<2, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;
         case 3: native_q6k_fast2_kernel<3, WARPS><<<blocks, WARPS * WARP, shbytes, s>>>(wg, wu, xq, y_gate, y_up, n_in, n_out); break;

@@ -520,6 +520,60 @@ __global__ void __launch_bounds__(THREADS) gr_up_multi_kernel(GrMulti m) {
     }
 }
 
+template<int NW, int LPR, int COLS>
+__global__ void __launch_bounds__(NW * 32) gr_up_t1_kernel(FusedGrArgs a) {
+    __shared__ __align__(16) float s_lo[LR];
+    __shared__ float s_g[HC][COLS];
+    __shared__ float s_bo[COLS];
+    __shared__ float s_gw[HC];
+    __shared__ float s_rs[HC];
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const int d0 = blockIdx.x * COLS;
+
+    for (int i = t; i < LR; i += NW * 32) s_lo[i] = a.lo[i];
+    if (t < COLS && a.apply) s_bo[t] = a.bo_prev[d0 + t];
+    if (t < HC) {
+        s_rs[t] = a.rs[t];
+        s_gw[t] = a.apply ? 2.0f * sigmoidf_(a.inj_prev[t] / (float) HC) : 0.0f;
+    }
+    __syncthreads();
+
+    constexpr int RPW = 32 / LPR;
+    constexpr int RPB = NW * RPW;
+    constexpr int Q = (LR / 8) / LPR;
+    const int r_in_w = lane / LPR, l_in_r = lane & (LPR - 1);
+    const int r0 = warp * RPW + r_in_w;
+
+    for (int r = r0; r < HC * COLS; r += RPB) {
+        const int c = r / COLS, dd = r - c * COLS, i = c * N + d0 + dd;
+        const uint4* w4 = reinterpret_cast<const uint4*>(a.w_up + (size_t) i * LR);
+        float acc = 0.0f;
+#pragma unroll
+        for (int q = 0; q < Q; ++q) {
+            const int j = l_in_r + q * LPR;
+            acc += dot8(__ldg(w4 + j), s_lo + j * 8);
+        }
+#pragma unroll
+        for (int o = LPR >> 1; o > 0; o >>= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o, 32);
+        if (l_in_r == 0) {
+            float rv = a.R[i];
+            if (a.apply) {
+                rv = fmaf(s_bo[dd], s_gw[c], rv);
+                a.R_out[i] = rv;
+            }
+            const float x = rv * a.w_norm[i] * s_rs[c];
+            s_g[c][dd] = x * sigmoidf_(acc);
+        }
+    }
+    __syncthreads();
+    for (int col = t; col < COLS; col += NW * 32) {
+        float s = 0.0f;
+#pragma unroll
+        for (int c = 0; c < HC; ++c) s += s_g[c][col];
+        a.mixed[d0 + col] = s / (float) HC;
+    }
+}
+
 template <int TT>
 __global__ void __launch_bounds__(THREADS) gr_up_multi_t(GrMulti m) {
     __shared__ __align__(16) float lo[kFusedGrMaxT][LR];
@@ -654,7 +708,7 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
             gr_up_multi_kernel<<<UPM_BLOCKS, THREADS, 0, st>>>(m);
         } else {
             switch (n_tok) {
-                case 1: gr_up_multi_t<1><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
+                case 1: gr_up_t1_kernel<8, 8, 8><<<N / 8, THREADS, 0, st>>>(m.a[0]); break;
                 case 2: gr_up_multi_t<2><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
                 case 3: gr_up_multi_t<3><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
                 case 4: gr_up_multi_t<4><<<UPM_BLOCKS, THREADS, 0, st>>>(m); break;
