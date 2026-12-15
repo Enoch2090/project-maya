@@ -978,6 +978,109 @@ __global__ void resident_plan_kernel(const int32_t* __restrict__ ids, int n, int
     }
 }
 
+
+// Single-token (T=1, n == k <= 32) warp fast path: avoids O(n^2) shared-memory scans, Hillis-Steele barriers,
+// and atomicAdd when top-k expert IDs are distinct (falling back in-warp if any duplicate appears).
+__global__ void resident_plan_t1_kernel(const int32_t* __restrict__ ids, int n, int k, const int32_t* __restrict__ res,
+                                        int n_expert, const uint8_t* cache_base, const unsigned long long* slot_off,
+                                        long long blob, int32_t* __restrict__ pl, long long capx, uint32_t* skip,
+                                        uint32_t ring) {
+    const int t = threadIdx.x;
+    int32_t* counts = pl;
+    int32_t* start = pl + 4;
+    int32_t* dst = start + capx + 1;
+    int32_t* tok = dst + capx;
+    const long long ptr_off = ((4 + (capx + 1) + 2 * capx) + 1) & ~1ll;
+    unsigned long long* ptr = (unsigned long long*) (pl + ptr_off);
+    int32_t* start2 = pl + ptr_off + 4 * capx;
+
+    if (n <= 0 || n > 32 || n_expert > 1024) {
+        if (t == 0) { counts[0] = 0; counts[1] = 0; counts[2] = 0; start[0] = 0; start2[0] = 0; *skip = 0; }
+        return;
+    }
+
+    const int32_t e = (t < n) ? ids[t] : -1;
+    const int32_t s = (t < n && e >= 0 && e < n_expert) ? res[e] : -1;
+    const bool bad = (t < n) && (s < 0);
+    if (__any_sync(0xffffffffu, bad)) {
+        if (t == 0) *skip = 0;
+        return;
+    }
+
+    bool dup = false;
+    for (int j = 0; j < n; ++j) {
+        const int32_t ej = __shfl_sync(0xffffffffu, e, j);
+        if (t < n && j < t && ej == e) dup = true;
+    }
+    if (__any_sync(0xffffffffu, dup)) {
+        __shared__ int32_t s_ids[32], s_slot[32], s_rank[32], s_first[32];
+        __shared__ int32_t s_flag[32], s_group[32], s_cnt[32], s_start[33], s_fent[32];
+        if (t < n) { s_ids[t] = e; s_slot[t] = s; }
+        s_cnt[t] = 0;
+        __syncwarp();
+        if (t < n) {
+            int rank = 0, first = t;
+            for (int j = 0; j < t; ++j)
+                if (s_ids[j] == e) { if (rank == 0) first = j; ++rank; }
+            s_rank[t] = rank;
+            s_first[t] = first;
+            s_flag[t] = (rank == 0) ? 1 : 0;
+        }
+        __syncwarp();
+        if (t == 0) {
+            int gacc = 0;
+            for (int i = 0; i < n; ++i) { gacc += s_flag[i]; s_flag[i] = gacc; }
+        }
+        __syncwarp();
+        const int groups = s_flag[n - 1];
+        if (t < n) {
+            const int f = s_first[t];
+            const int g = (f == 0) ? 0 : s_flag[f - 1];
+            s_group[t] = g;
+            if (s_rank[t] == 0) s_fent[g] = t;
+            atomicAdd((unsigned int*) &s_cnt[g], 1u);
+        }
+        __syncwarp();
+        if (t == 0) {
+            int acc = 0;
+            for (int g = 0; g < groups; ++g) { s_start[g] = acc; acc += s_cnt[g]; }
+        }
+        __syncwarp();
+        if (t < n) {
+            const int g = s_group[t];
+            const int pos = s_start[g] + s_rank[t];
+            dst[pos] = t;
+            tok[pos] = t / k;
+        }
+        if (t < groups) {
+            start[t] = s_start[t];
+            const uint32_t slot = (uint32_t) s_slot[s_fent[t]];
+            ptr[t] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+        }
+        if (t == 0) {
+            counts[0] = groups; counts[1] = n; counts[2] = 0;
+            start[groups] = n;
+            start2[0] = n;
+            *skip = ring;
+        }
+        return;
+    }
+
+    if (t < n) {
+        start[t] = t;
+        dst[t] = t;
+        tok[t] = 0;
+        const uint32_t slot = (uint32_t) s;
+        ptr[t] = (unsigned long long) (cache_base + (slot_off ? (size_t) slot_off[slot] : (size_t) slot * (size_t) blob));
+    }
+    if (t == 0) {
+        counts[0] = n; counts[1] = n; counts[2] = 0;
+        start[n] = n;
+        start2[0] = n;
+        *skip = ring;
+    }
+}
+
 __global__ void record_u32x3_kernel(const volatile uint32_t* a, const volatile uint32_t* b, const volatile uint32_t* c,
                                         uint32_t* out) {
     if (threadIdx.x == 0) { out[0] = *a; out[1] = *b; out[2] = *c; }
@@ -1012,6 +1115,9 @@ void resident_plan(const int32_t* ids, int n_entries, int k, const int32_t* res_
     if (plan_old)
         resident_plan_kernel_old<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base,
                                                                        slot_off, blob, plan, capx, skip, ring);
+    else if (n_entries == k && n_entries > 0 && n_entries <= 32)
+        resident_plan_t1_kernel<<<1, 32, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base,
+                                                                     slot_off, blob, plan, capx, skip, ring);
     else
         resident_plan_kernel<<<1, 128, 0, (cudaStream_t) stream>>>(ids, n_entries, k, res_layer, n_expert, cache_base,
                                                                    slot_off, blob, plan, capx, skip, ring);

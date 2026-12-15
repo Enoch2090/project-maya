@@ -1630,6 +1630,63 @@ void launch_multi_n(const void* weights, const void* x_q8_1, float* y, int n_in,
     }
 }
 
+
+// Single-column IQ4_NL GEMV fast path: stages the single Q8_1 activation row (biased u8, word sums, block scales)
+// and the 256-entry 2-nibble IQ4 codebook in shared memory, then maps 16 lanes per output row with __musa_dot8_u32.
+template<int NW, int LPR>
+__launch_bounds__(NW * WARP, 2)
+__global__ void native_iq4_nl_c1_kernel(const IQ4NLBlock* __restrict__ w, const Q81Block* __restrict__ x,
+                                        float* __restrict__ y, int n_in, int n_out) {
+    static_assert(WARP % LPR == 0);
+    constexpr int RPW = WARP / LPR;
+    const int nb = n_in / 32;
+    extern __shared__ char shraw[];
+    float* s_dx = reinterpret_cast<float*>(shraw);
+    unsigned* s_ub = reinterpret_cast<unsigned*>(s_dx + nb);
+    int* s_su = reinterpret_cast<int*>(s_ub + nb * 8);
+    uint16_t* s_tab = reinterpret_cast<uint16_t*>(s_su + nb * 8);
+
+    const int tid = int(threadIdx.x);
+    for (int i = tid; i < 256; i += NW * WARP) {
+        const uint8_t lo = (uint8_t) (iq4nl_values[i & 15] + 128);
+        const uint8_t hi = (uint8_t) (iq4nl_values[i >> 4] + 128);
+        s_tab[i] = (uint16_t) lo | ((uint16_t) hi << 8);
+    }
+    for (int i = tid; i < nb * 8; i += NW * WARP) {
+        const int kbx = i >> 3, j = i & 7;
+        const unsigned ub = (unsigned) reinterpret_cast<const int*>(x[kbx].qs)[j] ^ 0x80808080u;
+        s_ub[i] = ub;
+        s_su[i] = (int) __musa_dot8_u32(ub, 0x01010101u, 0u) - 512;
+    }
+    for (int i = tid; i < nb; i += NW * WARP) s_dx[i] = __low2float(x[i].ds);
+    __syncthreads();
+
+    const int warp = tid >> 5, lane = tid & 31;
+    const int r_in_w = lane / LPR, l_in_r = lane % LPR;
+    const int row = (int(blockIdx.x) * NW + warp) * RPW + r_in_w;
+    if (row >= n_out) return;
+    const IQ4NLBlock* wr = w + (std::size_t) row * nb;
+    float acc = 0.0f;
+
+    for (int k = l_in_r; k < nb * 4; k += LPR) {
+        const int kbx = k >> 2, iq = k & 3;
+        const IQ4NLBlock* b = wr + kbx;
+        const int q4 = load_int_b2(b->qs, iq);
+        const uint32_t t01 = (uint32_t) s_tab[q4 & 0xff] | ((uint32_t) s_tab[(q4 >> 8) & 0xff] << 16);
+        const uint32_t t23 = (uint32_t) s_tab[(q4 >> 16) & 0xff] | ((uint32_t) s_tab[(q4 >> 24) & 0xff] << 16);
+        const unsigned vbx = __byte_perm(t01, t23, 0x6420);
+        const unsigned vby = __byte_perm(t01, t23, 0x7531);
+        const int svx = (int) __musa_dot8_u32(vbx, 0x01010101u, 0u) - 512;
+        const int svy = (int) __musa_dot8_u32(vby, 0x01010101u, 0u) - 512;
+        const int sumi = (int) __musa_dot8_u32(vbx, s_ub[kbx * 8 + iq], 0u) - 128 * (svx + s_su[kbx * 8 + iq])
+                       + (int) __musa_dot8_u32(vby, s_ub[kbx * 8 + iq + 4], 0u) - 128 * (svy + s_su[kbx * 8 + iq + 4]) - 131072;
+        acc += __half2float(b->d) * s_dx[kbx] * (float) sumi;
+    }
+#pragma unroll
+    for (int o = 1; o < LPR; o <<= 1) acc += __shfl_xor_sync(0xffffffffu, acc, o, WARP);
+    if (l_in_r == 0) y[row] = acc;
+}
+
 template<typename F>
 void launch_multi(const void* weights, const void* x_q8_1, float* y, int n_in, int n_out, int ncols,
                   void* stream) {
@@ -2050,14 +2107,26 @@ bool native_q6k_pair_mmvq(const void* w_gate, const void* w_up, const void* x_q8
 void native_iq4_nl_mmvq(const void* weights, const void* x_q8_1, float* y,
                        int n_in, int n_out, int ncols, void* stream) {
     static const bool iq4_old = [] { const char* v = std::getenv("MAYA_MMVQ_IQ4_OLD"); return v != nullptr && std::atoi(v) != 0; }();
-    if (ncols > 1 && !iq4_old) {   // multi-column: decode each weight block once (bitwise the single-column result)
+    if (!iq4_old) {
         validate_shape(n_in, ncols, 32);
         if (n_out <= 0) throw std::invalid_argument("native MMVQ requires n_out > 0");
         validate_pointer(weights);
         validate_pointer(x_q8_1);
         validate_pointer(y);
         validate_stream(stream);
-        launch_multi<IQ4NLFastTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        if (ncols == 1) {
+            if (n_in / 32 <= 256) {
+                constexpr int NW = 4, LPR = 16, RPW = WARP / LPR;
+                const unsigned blocks = unsigned((std::size_t(n_out) + NW * RPW - 1) / (NW * RPW));
+                const std::size_t shbytes = std::size_t(n_in / 32) * 68 + 512;
+                native_iq4_nl_c1_kernel<NW, LPR><<<blocks, NW * WARP, shbytes, static_cast<cudaStream_t>(stream)>>>(
+                    static_cast<const IQ4NLBlock*>(weights), static_cast<const Q81Block*>(x_q8_1), y, n_in, n_out);
+            } else {
+                launch_multi_n<IQ4NLFastTraits, 1>(weights, x_q8_1, y, n_in, n_out, static_cast<cudaStream_t>(stream));
+            }
+        } else {
+            launch_multi<IQ4NLFastTraits>(weights, x_q8_1, y, n_in, n_out, ncols, stream);
+        }
         launch_check();
         return;
     }

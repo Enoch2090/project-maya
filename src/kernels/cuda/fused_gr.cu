@@ -245,6 +245,55 @@ __global__ void __launch_bounds__(NT) gr_norm_multi_t(GrMulti m) {
 }
 
 
+
+// Single-token (T=1) per-stream RMSNorm: launches dim3(T, HC) blocks so all HC=4 streams normalize in parallel.
+template <int NT>
+__global__ void __launch_bounds__(NT) gr_norm_stream_t(GrMulti m) {
+    constexpr int WARPS_NT = NT / 32;
+    constexpr int QN = N / (NT * 4);
+    static_assert(QN * NT * 4 == N, "stream norm NT");
+    __shared__ float part[WARPS_NT];
+    __shared__ float s_rs;
+    const FusedGrArgs& a = m.a[blockIdx.x];
+    const int c = (int) blockIdx.y;
+    const int off = c * N;
+    float* xn = m.xn + (size_t) blockIdx.x * D + off;
+    const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+    const float gw = a.apply ? 2.0f * sigmoidf_(a.inj_prev[c] / (float) HC) : 0.0f;
+    float ss = 0.0f;
+    float4 vn[QN];
+#pragma unroll
+    for (int q = 0; q < QN; ++q) {
+        const int d = t * 4 + q * NT * 4;
+        float4 r = *reinterpret_cast<const float4*>(a.R + off + d);
+        if (a.apply) {
+            const float4 b = *reinterpret_cast<const float4*>(a.bo_prev + d);
+            r.x = fmaf(b.x, gw, r.x); r.y = fmaf(b.y, gw, r.y);
+            r.z = fmaf(b.z, gw, r.z); r.w = fmaf(b.w, gw, r.w);
+        }
+        const float4 g = *reinterpret_cast<const float4*>(a.w_norm + off + d);
+        ss += r.x * r.x + r.y * r.y + r.z * r.z + r.w * r.w;
+        vn[q] = make_float4(r.x * g.x, r.y * g.y, r.z * g.z, r.w * g.w);
+    }
+    const float v = warp_sum(ss);
+    if (lane == 0) part[warp] = v;
+    __syncthreads();
+    if (t == 0) {
+        float s = 0.0f;
+        for (int w = 0; w < WARPS_NT; ++w) s += part[w];
+        s_rs = rsqrtf(s / (float) N + a.eps);
+        a.rs[c] = s_rs;
+    }
+    __syncthreads();
+    const float s = s_rs;
+#pragma unroll
+    for (int q = 0; q < QN; ++q) {
+        const int d = t * 4 + q * NT * 4;
+        *reinterpret_cast<float4*>(xn + d) = make_float4(vn[q].x * s, vn[q].y * s, vn[q].z * s, vn[q].w * s);
+    }
+}
+
+
 #if defined(__HIPCC__) && !defined(__MUSACC__) && !defined(STRATA_USE_MUSA)
 constexpr int TILE = 1280;             // eight-token tile fits gfx1100's 64 KiB LDS limit
 #else
@@ -555,7 +604,8 @@ void fused_gr_read_multi(const FusedGrArgs* a, int n_tok, float* xn_scratch, voi
     static const int norm_nt = [] { const char* v = std::getenv("MAYA_HC_NORM_NT"); return v ? std::atoi(v) : 512; }();
     // T=1 keeps the 256-thread kernel: with one block the 640-thread form measured +5..9 ms/window slower on
     // the single-token windows (only one block; 20-warp reduction), while T>1 gains ~20-24% per layer.
-    if (norm_nt == 256 || n_tok == 1) gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+    if (norm_nt == 256) gr_norm_multi_kernel<<<n_tok, THREADS, 0, st>>>(m);
+    else if (n_tok == 1) gr_norm_stream_t<320><<<dim3(1, HC), 320, 0, st>>>(m);
     else if (norm_nt == 640) gr_norm_multi_t<640><<<n_tok, 640, 0, st>>>(m);
     else gr_norm_multi_t<512><<<n_tok, 512, 0, st>>>(m);
     stamp_at(0);
